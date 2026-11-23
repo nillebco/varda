@@ -1208,11 +1208,12 @@ pub struct DockerProvider {
 /// Default docker forward-proxy image for [`EgressMode::Proxy`]/`Strict` egress.
 /// A tinyproxy-compatible image: varda mounts a generated tinyproxy config that
 /// default-denies and allow-lists exactly the declared egress hosts. Override per
-/// sandbox with `egress_proxy_image`.
-pub const DEFAULT_EGRESS_PROXY_IMAGE: &str = "vimagick/tinyproxy";
+/// sandbox with `egress_proxy_image`. Built locally from `Dockerfile.egress-proxy`
+/// (`make egress-proxy-image`) — Alpine's tinyproxy, native on every arch.
+pub const DEFAULT_EGRESS_PROXY_IMAGE: &str = "varda-egress-proxy:latest";
 
 /// Hard memory cap for the egress-proxy sidecar. tinyproxy idles at ~20 MiB, but the
-/// 1.11.0 build in the default image has been seen ballooning to 6+ GB under an
+/// 1.11.0 build in the former default image (`vimagick/tinyproxy`) was seen ballooning to 6+ GB under an
 /// `npm install` and triggering a VM-wide OOM (no swap in Colima) that took the
 /// proxy — the box's only route out — down for good. Capped, a runaway proxy is
 /// killed inside its own cgroup and brought back by the restart policy instead.
@@ -1859,8 +1860,9 @@ fn tinyproxy_conf(hosts: &[String]) -> String {
 /// `docker create` args for the egress-proxy sidecar. No `--rm`: it conflicts with
 /// `--restart`, and teardown already `rm -f`s the container. The restart policy is
 /// what keeps a session alive when the proxy dies (OOM or crash) — without it the
-/// sandbox keeps running with no route out. The `docker cp`-ed config lives in the
-/// container's own layer, so it survives the restart.
+/// sandbox keeps running with no route out. `on-failure`, not `unless-stopped`: an
+/// OOM kill exits 137 and is restarted, but orphans are not revived on every daemon
+/// restart. The `docker cp`-ed config lives in the container's layer, so it survives.
 fn egress_proxy_create_args<'a>(
     container: &'a str,
     network: &'a str,
@@ -1869,7 +1871,7 @@ fn egress_proxy_create_args<'a>(
     vec![
         "create",
         "--restart",
-        "unless-stopped",
+        "on-failure",
         "--memory",
         EGRESS_PROXY_MEMORY,
         "--memory-swap",
@@ -7675,7 +7677,7 @@ mod tests {
     fn egress_proxy_is_memory_capped_and_restarts() {
         let args = egress_proxy_create_args("varda-eproxy-x", "varda-enet-x", "img");
         let after = |flag: &str| args.iter().position(|a| *a == flag).map(|i| args[i + 1]);
-        assert_eq!(after("--restart"), Some("unless-stopped"));
+        assert_eq!(after("--restart"), Some("on-failure"));
         assert_eq!(after("--memory"), Some(EGRESS_PROXY_MEMORY));
         assert_eq!(after("--memory-swap"), Some(EGRESS_PROXY_MEMORY));
         // `--rm` is rejected by docker alongside `--restart`.

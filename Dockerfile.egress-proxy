@@ -1,0 +1,26 @@
+# varda-egress-proxy — the allow-listing forward-proxy sidecar for docker
+# sandboxes in `strict`/`proxy` egress mode (DEFAULT_EGRESS_PROXY_IMAGE).
+#
+# Replaces `vimagick/tinyproxy`, which was last built in 2021 (tinyproxy 1.11.0,
+# exposed to CVE-2023-49606), is amd64-only (emulated on Apple-silicon Colima VMs),
+# and was seen ballooning to 6+ GB under `npm install`, OOM-killing the whole VM.
+# Built locally from the official Alpine image so it is native on every arch and
+# tracks Alpine's patched tinyproxy.
+#
+# varda supplies the command (`tinyproxy -d -c /etc/varda-proxy/tinyproxy.conf`)
+# and `docker cp`s the generated config + filter into /etc/varda-proxy.
+#
+# Build into every docker context that runs sandboxes (see `make egress-proxy-image`):
+#   docker build -f Dockerfile.egress-proxy -t varda-egress-proxy:latest .
+
+FROM alpine:3.22
+
+# Do NOT create /etc/varda-proxy here: varda `docker cp`s its config DIR to that
+# path, and an existing directory makes docker nest it one level deeper
+# (/etc/varda-proxy/egress-proxy/…) — tinyproxy then exits "Could not open config".
+RUN apk add --no-cache tinyproxy
+
+# The Alpine package creates an unprivileged `tinyproxy` user; the proxy listens
+# on 8888, so it never needs root.
+USER tinyproxy
+EXPOSE 8888
