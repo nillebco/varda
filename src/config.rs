@@ -1835,6 +1835,42 @@ pub fn resident_egress_allowlist_for_agent(agent: &str) -> Result<&'static [&'st
     }
 }
 
+/// The extra LLM endpoint a resident is configured to talk to through its own
+/// base-URL override: the host of `ANTHROPIC_BASE_URL` for the Claude family, of
+/// `OPENAI_BASE_URL` for Codex/OpenAI (e.g. an OpenCode Go gateway).
+///
+/// Read ONLY from the agent's central config env (`agent_env`), never from
+/// sandbox/route/`.varda` env, so a repo cannot widen the resident's egress. The
+/// endpoint already receives everything the resident sends, so allowing its host
+/// adds no exfiltration route. Only an `https://` URL with a plain host counts
+/// (no userinfo); GitHub hosts are never accepted, since they are push routes.
+pub fn resident_base_url_host(agent: &str, agent_env: &BTreeMap<String, String>) -> Option<String> {
+    let a = agent.to_ascii_lowercase();
+    let key = if a.contains("claude") {
+        "ANTHROPIC_BASE_URL"
+    } else if a.contains("codex") || a.contains("openai") {
+        "OPENAI_BASE_URL"
+    } else {
+        return None;
+    };
+    let rest = agent_env.get(key)?.trim().strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(h, port)| if port.chars().all(|c| c.is_ascii_digit()) { h } else { authority })
+        .to_ascii_lowercase();
+    let valid = !host.is_empty()
+        && host.contains('.')
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    let github = ["github.com", "githubusercontent.com", "ghcr.io"]
+        .iter()
+        .any(|g| host == *g || host.ends_with(&format!(".{g}")));
+    (valid && !github).then_some(host)
+}
+
 /// Inspect a workspace's `.git/config` (and any submodule configs under
 /// `.git/modules`) for a pre-seeded push credential: a remote URL with an EMBEDDED
 /// credential (`https://x-access-token:TOKEN@…`, `https://user:pass@…`) or a
@@ -2230,6 +2266,7 @@ pub fn enforce_resident_launch(
     effective_env: &BTreeMap<String, String>,
     forward_ssh_agent: bool,
     orchestration: &crate::orchestration::OrchestrationPolicy,
+    agent_env: &BTreeMap<String, String>,
 ) -> Result<()> {
     // G2 — isolating sandbox. A resident about to launch un-sandboxed is refused.
     if sandbox_name == DEFAULT_SANDBOX_PROVIDER || sandbox.primitive == "local" {
@@ -2273,9 +2310,12 @@ pub fn enforce_resident_launch(
     // is a case-insensitive EXACT host comparison: no wildcard/suffix, so
     // `api.openai.com.attacker.com` is denied.
     let resident_allowlist = resident_egress_allowlist_for_agent(resident_agent)?;
+    let base_url_host = resident_base_url_host(resident_agent, agent_env);
     for host in &sandbox.egress {
         let allowed = resident_allowlist
             .iter()
+            .copied()
+            .chain(base_url_host.as_deref())
             .any(|a| a.eq_ignore_ascii_case(host));
         if !allowed {
             bail!(
@@ -5087,6 +5127,52 @@ mod resident_tests {
     }
 
     #[test]
+    fn resident_allows_its_own_base_url_host_from_agent_env_only() {
+        let ws = tmp("base-url");
+        let mounts = vec![format!("{}:/workspace:rw", ws.display())];
+        let mut sandbox = isolating_sandbox();
+        sandbox.egress = vec!["api.anthropic.com".into(), "opencode.ai".into()];
+        let agent_env = BTreeMap::from([(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            "https://opencode.ai/inference/go/anthropic".to_owned(),
+        )]);
+        let run = |effective: &BTreeMap<String, String>, agent: &BTreeMap<String, String>| {
+            enforce_resident_launch(
+                "claude-resident",
+                "orchestration",
+                &sandbox,
+                &mounts,
+                &ws,
+                &[env_cred("ANTHROPIC_AUTH_TOKEN")],
+                effective,
+                false,
+                &resident_policy(),
+                agent,
+            )
+        };
+        run(&agent_env, &agent_env).expect("the agent's own base-URL host is an approved endpoint");
+        // The same value arriving only through sandbox/route/.varda env must not count.
+        let err = run(&agent_env, &no_env()).unwrap_err().to_string();
+        assert!(err.contains("opencode.ai"), "{err}");
+    }
+
+    #[test]
+    fn resident_base_url_host_parsing() {
+        let env = |v: &str| BTreeMap::from([("ANTHROPIC_BASE_URL".to_owned(), v.to_owned())]);
+        let host = |v: &str| resident_base_url_host("claude-resident", &env(v));
+        assert_eq!(host("https://opencode.ai/inference/go/anthropic").as_deref(), Some("opencode.ai"));
+        assert_eq!(host("https://Gateway.Example.com:8443").as_deref(), Some("gateway.example.com"));
+        assert_eq!(host("http://opencode.ai"), None);
+        assert_eq!(host("https://user:pw@opencode.ai"), None);
+        assert_eq!(host("https://github.com/x"), None);
+        assert_eq!(host("https://raw.githubusercontent.com"), None);
+        assert_eq!(host("https://localhost"), None);
+        assert_eq!(resident_base_url_host("codex", &env("https://opencode.ai")), None);
+        let openai = BTreeMap::from([("OPENAI_BASE_URL".to_owned(), "https://llm.example.org/v1".to_owned())]);
+        assert_eq!(resident_base_url_host("codex", &openai).as_deref(), Some("llm.example.org"));
+    }
+
+    #[test]
     fn happy_path_passes_every_gate() {
         let ws = tmp("happy");
         let mounts = vec![format!("{}:/workspace:rw", ws.display())];
@@ -5100,6 +5186,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .expect("a well-formed sandboxed-resident route must pass");
     }
@@ -5122,6 +5209,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("isolating sandbox"), "{err}");
@@ -5144,6 +5232,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
     }
 
@@ -5275,6 +5364,7 @@ mod resident_tests {
                 &no_env(),
                 false,
                 &resident_policy(),
+                &no_env(),
             )
             .unwrap_or_else(|e| panic!("docker proxy-enforced resident ({mode:?}) must pass: {e}"));
         }
@@ -5303,6 +5393,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("github.com"), "{err}");
@@ -5329,6 +5420,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -5369,6 +5461,7 @@ mod resident_tests {
             &no_env(),
             true,
             &resident_policy(),
+            &no_env(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("SSH agent"), "{err}");
@@ -5383,6 +5476,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("push credential"), "{err}");
@@ -5401,6 +5495,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("read-write"), "{err}");
@@ -5423,6 +5518,7 @@ mod resident_tests {
             &no_env(),
             false,
             &disabled,
+            &no_env(),
         )
         .unwrap_err();
         assert!(
@@ -5442,6 +5538,7 @@ mod resident_tests {
             &no_env(),
             false,
             &allows_local,
+            &no_env(),
         )
         .unwrap_err();
         assert!(
@@ -5500,6 +5597,7 @@ mod resident_tests {
                 &env_map(pairs),
                 false,
                 &resident_policy(),
+                &no_env(),
             )
             .unwrap_err();
             assert!(
@@ -5518,6 +5616,7 @@ mod resident_tests {
             &env_map(&[("ANTHROPIC_API_KEY", "sk"), ("RUST_LOG", "info")]),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .expect("a benign env map must pass");
     }
@@ -5578,6 +5677,7 @@ mod resident_tests {
                 &no_env(),
                 false,
                 &resident_policy(),
+                &no_env(),
             )
             .unwrap_err();
             assert!(
@@ -5620,6 +5720,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .unwrap_err();
         assert!(
@@ -5651,6 +5752,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .unwrap_err();
         assert!(
@@ -5678,6 +5780,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .unwrap_err();
         assert!(
@@ -5711,6 +5814,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .unwrap_err();
         assert!(
@@ -5744,6 +5848,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .unwrap_err();
         assert!(
@@ -5776,6 +5881,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .unwrap_err();
         assert!(
@@ -5862,6 +5968,7 @@ mod resident_tests {
             &no_env(),
             false,
             &resident_policy(),
+            &no_env(),
         )
         .expect("a workspace with a clean, credential-free remote must pass");
     }

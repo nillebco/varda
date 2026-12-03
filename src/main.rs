@@ -5183,6 +5183,9 @@ fn resolve_resident_launch(config: &config::Config, workspace: &Path) -> Result<
         &effective_env,
         config.defaults.forward_ssh_agent,
         &orchestration,
+        // Agent env ONLY (central config): the resident's own LLM base-URL host may
+        // join its egress allowlist; `.varda`/route env must never widen it.
+        &agent_config.env,
     )?;
 
     Ok(ResidentLaunch {
