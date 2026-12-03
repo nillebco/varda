@@ -36,6 +36,8 @@ header = "x-api-key"            # where to put it (default Authorization: Bearer
 mode = "reverse"                # reverse | mitm
 ```
 
+Also: `command = "..."` instead of `fnox` for minted secrets (host-side, central config only, optional `ttl_seconds`); `paths = [...]` prefixes per secret; `placeholder_prefix` when a client validates the token format. Docker boxes under `egress_mode = "proxy"` reach the injector through the tinyproxy sidecar (upstream rule per secret host) or the injector replaces the sidecar. Feeds send Basic auth: decode, substitute, re-encode.
+
 Repo-committed `.varda` may only narrow (hardening floor, #417), never add secrets.
 
 ## Steps (filed as varda tasks)
