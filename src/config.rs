@@ -2074,9 +2074,9 @@ pub fn resident_egress_allowlist_for_agent(agent: &str) -> Result<&'static [&'st
 /// Read ONLY from the agent's central config env (`agent_env`), never from
 /// sandbox/route/`.varda` env, so a repo cannot widen the resident's egress. The
 /// sandbox must separately list the exact host in its egress policy. Only an
-/// HTTPS URL with an ASCII DNS-style host (never an IP literal) and no userinfo
-/// counts. GitHub push
-/// and package endpoints are excluded.
+/// HTTPS URL with an ASCII DNS-style host (never an IP literal, in any
+/// inet_aton spelling) and no userinfo counts. GitHub push and package
+/// endpoints are excluded.
 pub fn resident_base_url_host(agent: &str, agent_env: &BTreeMap<String, String>) -> Option<String> {
     let a = agent.to_ascii_lowercase();
     let key = if a.contains("claude") {
@@ -2110,13 +2110,20 @@ pub fn resident_base_url_host(agent: &str, agent_env: &BTreeMap<String, String>)
                 && !label.ends_with('-')
                 && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
-        // A DNS name's TLD is never all digits: this rejects dotted-quad IPv4
-        // literals (`140.82.112.3`, a GitHub IP) that would otherwise pass as a
-        // "DNS-style host" and open direct-IP egress.
-        && host
-            .rsplit('.')
-            .next()
-            .is_some_and(|tld| !tld.bytes().all(|byte| byte.is_ascii_digit()));
+        // A DNS name's TLD is never a numeric IPv4 part: this rejects dotted-quad
+        // IPv4 literals (`140.82.112.3`, a GitHub IP) AND the inet_aton/WHATWG
+        // shorthand forms whose last label is decimal/octal (all digits) or hex
+        // (`0x…`) — `140.82.112.0x3`, `0x8e.0x52.0x70.0x03`, `127.1`. Every IPv4
+        // literal has a numeric last label, and resolvers (`getaddrinfo`) still
+        // turn these into a direct IP, so approving one would open direct-IP
+        // egress. `host` is already ASCII-lowercased, so `0X…` is covered too.
+        && host.rsplit('.').next().is_some_and(|tld| {
+            let decimal_or_octal = tld.bytes().all(|byte| byte.is_ascii_digit());
+            let hex = tld
+                .strip_prefix("0x")
+                .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            !decimal_or_octal && !hex
+        });
     let github = ["github.com", "githubusercontent.com", "ghcr.io"]
         .iter()
         .any(|g| host == *g || host.ends_with(&format!(".{g}")));
@@ -5472,11 +5479,26 @@ mod resident_tests {
             "https://140.82.112.3:443/v1",
             "https://10.0.0.1.",
             "https://gateway.example.123",
+            // inet_aton/WHATWG IPv4 shorthand whose LAST label is hex (or the
+            // whole host is hex/octal parts) still resolves to a direct IP, so it
+            // is an IP literal too — not a DNS host. `140.82.112.0x3` is GitHub.
+            "https://140.82.112.0x3",
+            "https://140.82.112.0x3:443/v1",
+            "https://127.0.0.0x1",
+            "https://0x8e.0x52.0x70.0x03",
+            "https://127.1",
+            "https://0x7f.1",
+            "https://gateway.example.0x1",
         ] {
             assert_eq!(host(invalid), None, "{invalid}");
         }
         // Numeric labels are fine anywhere but the TLD.
         assert_eq!(host("https://1.example.com").as_deref(), Some("1.example.com"));
+        // A hex-looking NON-TLD label is still a DNS name (TLD is alphabetic).
+        assert_eq!(
+            host("https://0xdead.example.com").as_deref(),
+            Some("0xdead.example.com")
+        );
         assert_eq!(resident_base_url_host("codex", &env("https://opencode.ai")), None);
         let openai = BTreeMap::from([("OPENAI_BASE_URL".to_owned(), "https://llm.example.org/v1".to_owned())]);
         assert_eq!(resident_base_url_host("codex", &openai).as_deref(), Some("llm.example.org"));
