@@ -287,14 +287,20 @@ impl Drop for StagingDir {
 }
 
 /// Keep the [`KEEP`] most recently leased entries; delete older ones unless a
-/// running session still holds their lease.
+/// running session still holds their lease. Also removes orphaned staging dirs.
 fn prune(root: &Path) -> Result<()> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.len() == 64
+        if name.starts_with(".staging-") && entry.file_type()?.is_dir() {
+            // A crashed or SIGKILLed run never reached the atomic rename, so its
+            // staging dir is orphaned. Safe to remove: prune holds the exclusive
+            // cache lock, so no populate is live. Ignore errors — a concurrently
+            // dropping timeout future may be removing the same dir.
+            let _ = fs::remove_dir_all(entry.path());
+        } else if name.len() == 64
             && name.bytes().all(|byte| byte.is_ascii_hexdigit())
             && entry.file_type()?.is_dir()
         {
@@ -441,6 +447,21 @@ mod tests {
             assert!(root.join(key).is_dir(), "recent entry {key} kept");
         }
         drop(pinned);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn prune_removes_orphaned_staging_dirs() {
+        let root = scratch("staging-orphan");
+        // A staging dir left behind by a crashed/killed run (never renamed).
+        let orphan = root.join(format!(".staging-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(orphan.join(CRATES_DIR).join("serde-1.0.0")).unwrap();
+        let calls = AtomicUsize::new(0);
+        let ready = prepare_entry(&root, b"lock", fake_populate(&calls))
+            .await
+            .unwrap();
+        assert!(!orphan.exists(), "orphaned staging dir is cleaned up by prune");
+        drop(ready);
         fs::remove_dir_all(root).unwrap();
     }
 
