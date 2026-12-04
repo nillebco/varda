@@ -70,6 +70,13 @@ pub struct RunningSidecar {
     pub token: Zeroizing<String>,
     pub log_path: PathBuf,
     child: Option<tokio::process::Child>,
+    /// Process group id captured at spawn (the leader's pid, since the command
+    /// is started with `process_group(0)`). `Child::id()` returns `None` once
+    /// the leader is reaped — by `try_wait` in `wait_ready`, or by tokio's
+    /// kill-on-drop orphan queue after a mid-session crash — but the group can
+    /// still hold grandchildren (git, gh, …) that must be killed, so the group
+    /// kill keys on this saved id, not on `child.id()`.
+    pgid: Option<u32>,
 }
 
 impl std::fmt::Debug for RunningSidecar {
@@ -168,12 +175,14 @@ impl RunningSidecar {
                 log_path.display()
             )
         })?;
+        let pgid = child.id();
         let mut sidecar = Self {
             config: config.clone(),
             port,
             token,
             log_path,
             child: Some(child),
+            pgid,
         };
         let ready = Duration::from_secs(config.ready_timeout_secs.unwrap_or(DEFAULT_READY_SECS));
         if let Err(error) = sidecar.wait_ready(ready).await {
@@ -227,8 +236,9 @@ impl RunningSidecar {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        let Some(pid) = child.id() else {
-            // Already reaped.
+        // The saved pgid, NOT `child.id()`: the leader may already be reaped
+        // (early exit, crash) while its group still holds grandchildren.
+        let Some(pid) = self.pgid else {
             return;
         };
         signal_group(pid, Signal::Term, &mut child);
@@ -247,8 +257,9 @@ impl RunningSidecar {
 impl Drop for RunningSidecar {
     fn drop(&mut self) {
         // Backstop for a cancelled session: no async here, so SIGKILL the group.
+        // Saved pgid: the leader may be reaped already, its grandchildren not.
         if let Some(mut child) = self.child.take()
-            && let Some(pid) = child.id()
+            && let Some(pid) = self.pgid
         {
             signal_group(pid, Signal::Kill, &mut child);
         }
@@ -720,6 +731,7 @@ while True:
             token: Zeroizing::new("T0K".to_owned()),
             log_path: PathBuf::new(),
             child: None,
+            pgid: None,
         };
         let env = guest_env(std::slice::from_ref(&sidecar), GUEST_MSB_HOST);
         assert_eq!(
@@ -789,6 +801,7 @@ while True:
             token: mint_token(),
             log_path: PathBuf::new(),
             child: None,
+            pgid: None,
         };
         let token = sidecar.token.to_string();
         // Offline box (no egress, no broker): the sidecar alone must open `host`.
@@ -939,6 +952,62 @@ while True:
         .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(format!("{error:#}").contains("exited before it was ready"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sidecar that spawns a child and then exits (crash, or a daemonizing
+    /// launcher) must still have its process group killed: `wait_ready` reaps
+    /// the leader via `try_wait`, after which `Child::id()` is `None` — the
+    /// group kill must not depend on it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn early_exit_with_a_grandchild_still_kills_the_group() {
+        let dir = temp_dir("orphan");
+        let pid_file = dir.join("grandchild.pid");
+        let config = SidecarConfig {
+            name: "crash".to_owned(),
+            command: vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                format!("sleep 300 & echo $! > {}; exit 3", pid_file.display()),
+            ],
+            token_env: "TOK".to_owned(),
+            url_path: String::new(),
+            mcp: false,
+            ready_timeout_secs: Some(1),
+        };
+        let error = tokio::time::timeout(
+            Duration::from_secs(15),
+            RunningSidecar::start(&config, &ctx(&dir)),
+        )
+        .await
+        .expect("bounded")
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("exited before it was ready"));
+        // The leader is dead and reaped; the grandchild it left in the group
+        // must not survive the failed start.
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            // A killed orphan can linger as a zombie until init reaps it.
+            let zombie = std::process::Command::new("ps")
+                .args(["-o", "state=", "-p", &pid.to_string()])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().starts_with('Z'))
+                .unwrap_or(false);
+            if !alive(pid) || zombie {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild {pid} survived the sidecar's early exit"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
