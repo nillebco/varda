@@ -5902,13 +5902,22 @@ fn prompt_task_selection() -> Result<Option<PathBuf>> {
 }
 
 fn resolve_task_for_show(task_path: &Path) -> Result<PathBuf> {
-    if task_path.exists() {
+    resolve_task_for_show_with(task_path, || {
+        config::load_config(&config::config_file()?)
+    })
+}
+
+/// A path is shown without loading the config, but a bare id never short-cuts to a
+/// same-named file in the cwd (#1635): `task show 12` must show task 12.
+fn resolve_task_for_show_with(
+    task_path: &Path,
+    load_config: impl FnOnce() -> Result<config::Config>,
+) -> Result<PathBuf> {
+    if !task::is_bare_task_id(task_path) && task_path.exists() {
         return Ok(task_path.to_path_buf());
     }
 
-    let config_path = config::config_file()?;
-    let config = config::load_config(&config_path)?;
-    task::resolve_task_reference(&config, task_path)
+    task::resolve_task_reference(&load_config()?, task_path)
 }
 
 fn resolve_recap_path(recap_path: &str, task_path: &Path) -> PathBuf {
@@ -10409,6 +10418,30 @@ planner_agent: codex
         git_ok(repo, &["add", "README.md"]);
         git_ok(repo, &["commit", "-m", "seed"]);
         fs::create_dir_all(repo.join(".varda/tasks")).expect(".varda task store should exist");
+    }
+
+    #[test]
+    fn task_show_does_not_let_a_planted_file_shadow_a_task_id() {
+        // Unique id per process: the planted file lives in the test's cwd.
+        let id = 9_100_000_000u64 + u64::from(std::process::id());
+        let root = std::env::temp_dir().join(format!("varda-show-shadow-{}", uuid::Uuid::new_v4()));
+        let config = launcher_test_config(&root);
+        let task_dir = root.join("operations/tasks/project");
+        fs::create_dir_all(&task_dir).unwrap();
+        let task_path = task_dir.join(format!("{id}-real.md"));
+        fs::write(&task_path, format!("---\nid: {id}\nstatus: ready\n---\n\n# Real\n")).unwrap();
+        let planted = PathBuf::from(id.to_string());
+        fs::write(&planted, format!("---\nid: {id}\n---\n\n# Planted\n")).unwrap();
+
+        let by_id = resolve_task_for_show_with(&planted, || Ok(config.clone()));
+        let explicit_ref = PathBuf::from(format!("./{id}"));
+        let explicit = resolve_task_for_show_with(&explicit_ref, || {
+            anyhow::bail!("an explicit path must not need the config")
+        });
+        fs::remove_file(&planted).ok();
+        fs::remove_dir_all(&root).ok();
+        assert_eq!(by_id.unwrap(), task_path, "a bare id must show the task, not the planted file");
+        assert_eq!(explicit.unwrap(), explicit_ref);
     }
 
     fn launcher_test_config(root: &Path) -> config::Config {

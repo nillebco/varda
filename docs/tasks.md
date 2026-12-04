@@ -389,7 +389,7 @@ You can also show by numeric task ID:
 varda task show 1
 ```
 
-Any command that accepts a `<TASK>` argument accepts either an existing task file path or a numeric task ID from `varda task list`.
+Any command that accepts a `<TASK>` argument accepts either an existing task file path or a numeric task ID from `varda task list`. A bare number is always read as a task ID, even if a file with that name exists in the current directory: wrappers run `varda task … <id>` inside repos that a sandbox can write, so a planted `./12` must not stand in for task 12. To name such a file, write `./12`.
 
 When `varda task run` starts, it reads the task's `project` field and uses that path to select the route and allowed agents.
 
