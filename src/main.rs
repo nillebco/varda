@@ -6487,21 +6487,78 @@ fn record_resident_workspace(
     task_path: &Path,
     workspace: &Path,
 ) -> Result<()> {
+    let path = resident_workspaces_path(config);
+    let parent = path
+        .parent()
+        .with_context(|| format!("resident workspace record {} has no parent", path.display()))?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create {}", parent.display()))?;
+
+    // Serialize concurrent `orchestrate` processes: the load → insert → replace
+    // below is a read-modify-write, so without the lock two writers would drop
+    // each other's entries. The lock is released when `lock` drops.
+    let lock_path = path.with_extension("json.lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open {}", lock_path.display()))?;
+    lock.lock()
+        .with_context(|| format!("failed to lock {}", lock_path.display()))?;
+
+    // Holding the lock, no other writer is mid-write: any leftover temp file is
+    // from a crashed run and is safe to remove.
+    remove_stale_record_temps(&path);
+
     let mut records = load_resident_workspaces(config)?;
     records.insert(
         canonical_or_self(task_path).display().to_string(),
         canonical_or_self(workspace),
     );
-    let path = resident_workspaces_path(config);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
+    let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    let written = (|| -> Result<()> {
+        use std::io::Write;
+        let mut file = fs::File::create(&tmp)
+            .with_context(|| format!("failed to create {}", tmp.display()))?;
+        file.write_all(serde_json::to_string_pretty(&records)?.as_bytes())
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to fsync {}", tmp.display()))?;
+        fs::rename(&tmp, &path).with_context(|| {
+            format!("failed to write resident workspace record {}", path.display())
+        })
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&tmp, serde_json::to_string_pretty(&records)?)
-        .with_context(|| format!("failed to write {}", tmp.display()))?;
-    fs::rename(&tmp, &path)
-        .with_context(|| format!("failed to write resident workspace record {}", path.display()))
+    written?;
+    // Persist the rename itself (the directory entry). Not possible on Windows,
+    // where a directory cannot be opened as a file.
+    #[cfg(unix)]
+    fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("failed to fsync {}", parent.display()))?;
+    Ok(())
+}
+
+/// Remove `resident-workspaces.json.<uuid>.tmp` leftovers next to `record`.
+/// Only called while holding the record lock.
+fn remove_stale_record_temps(record: &Path) {
+    let (Some(dir), Some(name)) = (record.parent(), record.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if file_name.starts_with(&prefix) && file_name.ends_with(".tmp") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The orchestration workspace a RESIDENT task's launch must be validated against
@@ -10715,6 +10772,52 @@ deny_sandboxes = ["local"]
             panic!("expected a project-resolved sandbox");
         };
         assert!(sandbox.egress.iter().any(|host| host == "github.com"));
+    }
+
+    #[test]
+    fn resident_workspace_record_survives_concurrent_writers_and_cleans_temps() {
+        // #1623 review: the record was an unlocked load → insert → rename, so
+        // concurrent `orchestrate` runs dropped each other's entries, and a crash
+        // left `*.tmp` files behind forever.
+        let root = resident_tmp("record-concurrent");
+        let mut config = resident_config(&root, "docker", "");
+        config.defaults.operations_dir = root.join("operations").display().to_string();
+        let record = resident_workspaces_path(&config);
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let stale = record.with_extension("json.deadbeef.tmp");
+        fs::write(&stale, "{").unwrap();
+
+        let writers: Vec<_> = (0..16)
+            .map(|n| {
+                let config = config.clone();
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    let task = root.join(format!("{n}-resident-orchestrator.md"));
+                    record_resident_workspace(&config, &task, &root.join(format!("ws-{n}")))
+                        .unwrap();
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+
+        let records = load_resident_workspaces(&config).unwrap();
+        assert_eq!(records.len(), 16, "no writer may drop another's entry: {records:?}");
+        for n in 0..16 {
+            let task = root.join(format!("{n}-resident-orchestrator.md"));
+            assert_eq!(
+                resident_workspace_for(&config, &task).unwrap(),
+                Some(root.join(format!("ws-{n}")))
+            );
+        }
+        assert!(!stale.exists(), "a crashed writer's temp file is cleaned up");
+        let leftovers: Vec<_> = fs::read_dir(record.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files left behind: {leftovers:?}");
     }
 
     #[test]
