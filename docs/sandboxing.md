@@ -328,6 +328,91 @@ Current limitations:
 
 - **Resume under `microsandbox` is `local`-only.** Fresh interactive sessions run under `docker`/`microsandbox` (the real `claude`/`codex`/`copilot` agents attach to your TTY inside the box — see [Interactive sandbox](#interactive-sandbox-real-agents-tty-prompt-staging-injected-auth-and-the-docker-lifecycle)). **Resuming** an interactive session under `docker` re-seeds the task-keyed session store into a fresh container before the agent starts, same as a fresh `docker` interactive launch; resuming under any other non-`local` sandbox (`microsandbox` included) still returns a clear error rather than falling back to the host.
 
+## Task secrets (credential injector)
+
+A task can use an API key without the key ever entering the box. Declare the secret on the host,
+select it per task, and varda starts a per-task injector next to the sandbox that adds the value to
+matching requests.
+
+```toml
+# Central config (trusted). Also allowed: [sandboxes.X.secrets.NAME], [agents.X.secrets.NAME].
+[secrets.EXAMPLE]
+fnox = "EXAMPLE_API_KEY"          # fnox manifest entry, resolved on the host; or `command = "..."`
+hosts = ["api.example.com"]       # exact hosts (optional :port); the only place the value goes
+header = "x-api-key"              # reverse mode: where to put it (default `Authorization: Bearer`)
+paths = ["/v1/"]                  # optional: path prefixes, by whole segment
+mode = "reverse"                  # reverse (default) | mitm
+
+[secrets.GH]
+fnox = "GITHUB_PAT"
+hosts = ["api.github.com", "github.com"]
+mode = "mitm"
+placeholder_prefix = "github_pat_" # optional: for clients that check the token format
+```
+
+```sh
+varda task add --secret EXAMPLE --secret GH "…"
+```
+
+The value is resolved lazily on the host (on the first matching request), cached for the task and
+wiped at task end. It never appears in the box env, argv, files, logs or error bodies. If an
+upstream echoes it back in a response, the echo is masked with `*`. A repo `.varda` may only narrow
+secrets (fewer names, hosts or paths), never add one or change its resolver, header, mode or
+placeholder prefix.
+
+**Modes.**
+
+- **`reverse`.** The box gets `<NAME>_BASE_URL`, an HTTP URL on the injector that carries a per-task
+  bearer. Point the client's base URL at it: `curl "$EXAMPLE_BASE_URL/v1/items"` goes to
+  `https://api.example.com/v1/items` with the header added. `$<NAME>_BASE_URL/…` uses the first
+  declared host; `…/<NAME>~other.host/…` picks another declared one. No CA is involved.
+- **`mitm`.** For clients that cannot change their base URL (gh, git, uv, NuGet). The box gets
+  `<NAME>=vplaceholder_<random>` (or `placeholder_prefix` + random) and trusts a per-task CA. The
+  injector terminates TLS only for the secret's hosts, replaces the placeholder in the request
+  headers (also inside `Authorization: Basic`, decoded and re-encoded), and re-encrypts upstream.
+  A placeholder sent to another host, in a URL, or an unknown or expired placeholder gets 403 and is
+  never forwarded. Every other CONNECT is a blind tunnel, within the box's allow-list.
+
+The secret hosts are removed from the box's direct egress, together with any wildcard covering them
+(msb's `*.example.com` also admits `example.com`) and every IP/CIDR rule. A client that bypasses the
+injector fails.
+
+**Per primitive.**
+
+| | How the box reaches the injector | Where the MITM CA lands |
+|---|---|---|
+| `microsandbox` | directly, `host.microsandbox.internal:<port>` (msb `allow@host`); in MITM mode it is the box's `HTTPS_PROXY` | `/home/agent/varda-task-ca.pem`, `/home/agent/varda-ca-bundle.pem` (pre-boot `--copy-file`, read-only) |
+| `docker` | always through the proxy sidecar, even under `dns-pin` or with no other egress. tinyproxy chains `credentials.varda.internal` and the MITM hosts to the host listener (`upstream`, `--add-host varda-host.internal:host-gateway`). Needs an engine whose `host-gateway` reaches the host loopback (Docker Desktop, Colima, OrbStack). A readiness probe fails the launch otherwise | same paths (`docker cp` before start) |
+| `processcontainer` | the relay's egress proxy chains the same names to the injector on loopback | the session's read-only staged dir |
+| `local` | refused | — |
+
+**Trust in MITM mode.** varda sets these variables in the box. `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`,
+`CURL_CA_BUNDLE` and `GIT_SSL_CAINFO` point at the bundle (public roots + task CA), because OpenSSL
+clients replace their store with it. `NODE_EXTRA_CA_CERTS` points at the task CA alone, because Node
+adds it to its own roots. By runtime:
+
+| Runtime | Trusts the task CA via | Status |
+|---|---|---|
+| curl, Python `ssl`/urllib | the env above | tested live (curl on msb, Python urllib on docker) |
+| git (OpenSSL build), Python `requests` | `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE` | implied |
+| uv | `SSL_CERT_FILE` (or `UV_NATIVE_TLS=1` with the CA in the system store) | implied |
+| Node | `NODE_EXTRA_CA_CERTS` | implied |
+| dotnet / NuGet on Linux | the system store only: `update-ca-certificates` with the CA in the image start script | not done by varda |
+| Windows schannel clients (git's default backend, .NET, PowerShell) | the Windows certificate store, not env | not done by varda; the vsh start script installs it |
+
+**Limits.**
+
+- HTTP(S) only. SSH keys, database passwords and AWS SigV4 signing are out of scope.
+- MITM speaks HTTP/1.1 only: one request per TLS connection, no WebSocket and no HTTP/2-only (gRPC)
+  clients.
+- Tools that pin certificates or sign locally (gcloud, az) cannot use MITM. Keep them on the
+  host-minted token pattern above.
+- Only a literal echo of the value is masked. A compressed or re-encoded echo is not.
+- The CA key stays in memory only and dies with the task, but it is not guaranteed to be zeroed. The
+  CA is name-constrained to the secret hosts.
+
+What each claim rests on, probe by probe: [isolation.md](isolation.md#task-secrets-credential-injector).
+
 ## Session sidecars (host processes per session)
 
 A sandbox can declare **sidecars**: host processes Varda starts for each session, before the box, and kills with it. They give the box a narrow, token-gated service that holds a credential the box never sees (e.g. `gcp-broker serve --git-only`, which pushes branches and opens PRs with the host's `git`/`gh`).

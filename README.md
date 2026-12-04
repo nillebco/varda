@@ -75,6 +75,8 @@ Providers: **docker** (or podman, via `engine = "podman"`), **microsandbox** (mi
 
 Credentials are named, not embedded: config references a host env var or a secret-store key, and the value is resolved at launch. A repo-committed `.varda` is treated as untrusted and clamped to a hardening floor.
 
+API keys can stay out of the box entirely: `varda task add --secret NAME` starts a per-task credential injector on the host. The box gets `NAME_BASE_URL` (reverse mode), or a placeholder and a per-task CA for clients with a fixed host (MITM mode: gh, git, uv). The injector adds the real value to requests for the secret's declared hosts only. It works with microsandbox, docker and processcontainer. See [task secrets](docs/sandboxing.md#task-secrets-credential-injector).
+
 A sandbox can also start per-session **sidecars** from the central config: host processes (e.g. a git/GitHub broker) the box reaches on a loopback port with a per-session bearer token, killed when the session ends.
 
 ### Windows without admin rights

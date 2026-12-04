@@ -129,8 +129,19 @@ Secret selection still comes from the task's `secrets:` list.
 Repo policy can narrow the available catalog by name, host, and path. A
 `.varda` reference that matches the trusted route's sandbox keeps that sandbox's
 configured secrets and scope. Other repo sandbox choices and repo task pins use
-the central and routed agent catalogs. This release adds configuration and host
-resolution for the credential injector. Request injection is a separate step.
+the central and routed agent catalogs.
+
+A launch with selected secrets starts a per-task
+credential injector on the host. The box never gets the value: a
+`mode = "reverse"` secret (default) becomes `<NAME>_BASE_URL`, and the injector
+adds the secret to requests for the declared hosts; a `mode = "mitm"` secret
+becomes a placeholder in `<NAME>`, the box trusts a per-task CA, and the
+injector swaps the placeholder for the value in requests to the declared hosts
+(see [sandboxing](sandboxing.md#task-secrets-credential-injector)).
+It runs under `microsandbox`, `docker` (always through the forward-proxy
+sidecar, on an engine whose `host-gateway` reaches the host loopback: Docker
+Desktop, Colima, OrbStack) and `processcontainer`; the `local` sandbox refuses
+a task with secrets.
 
 ### Per-launch egress (`--egress`)
 

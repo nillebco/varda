@@ -152,6 +152,34 @@ supported.
 - **Same kernel and session.** A Windows privilege escalation from the restricted token reaches
   the user's session.
 
+## Task secrets (credential injector)
+
+A task that selects secrets (`varda task add --secret NAME`) gets a per-task injector on the host
+(`src/sandbox/credential_proxy.rs`). The box receives either `<NAME>_BASE_URL` (`mode = "reverse"`)
+or a placeholder in `<NAME>` plus a per-task CA certificate (`mode = "mitm"`). The value is added to
+requests on the host, on the upstream TLS leg only. `local` refuses such a task.
+
+Probes are the ones listed in `plans/credential-injector.md`, marked with the plan's vocabulary:
+**tested** (a test asserts it, i.e. *verified*), *implied* (follows from the design; no dedicated
+test), *unverified*. **Tested** means a test asserts the claim; tests marked *live* ran against a real `msb` or docker box on macOS arm64 (msb 0.6.14, Colima
+docker 27.4.0). They are `#[ignore]` tests in `src/sandbox/credential_proxy/tests.rs`; run them with
+`cargo test --bins -- --ignored <name>`.
+
+| Claim | msb | docker (proxy sidecar) | processcontainer |
+|---|---|---|---|
+| **(a)** No real value in the box `env`, `/proc/self/environ`, or the launch argv | **tested**, live (`live_msb_probes`) | **tested**, live (`live_docker_sidecar_chains_the_box_to_the_injector`, `live_docker_mitm_substitutes_inside_the_box`) | **tested** for the relay request and container env (`credential_launch_chains_the_relay_proxy_to_the_injector`); not run under MXC |
+| (a) No value in the agent transcript | implied: the value never enters the box, so the agent cannot echo it. An upstream that echoes it back is masked (below) | implied | implied |
+| **(b)** A MITM placeholder sent to a host its secret does not declare → 403, never forwarded | **tested**, live | **tested** on the host (`mitm_intercepts_only_secret_hosts_and_substitutes_placeholders`, which asserts that no upstream connection is made) | **tested** through the relay's egress proxy on the host (`chained_egress_proxy_carries_mitm_connects_to_the_injector`) |
+| (b) Same for a placeholder in the URL, an unknown `vplaceholder_` marker, or a path outside `paths` | **tested** on the host | same | same |
+| **(c)** A declared request succeeds; the value is absent from the box, the injector audit log, and the egress-proxy log | **tested**, live (reverse and MITM, Bearer) | **tested**, live (reverse; MITM with a uv-style Basic credential) | **tested** on the host |
+| (c) Value absent from varda's run logs and recaps | implied: the value exists only inside the injector, never in the task, run or recap path; error bodies are fixed strings (`credential_*`) | implied | implied |
+| (c) An upstream that echoes the value back has it masked (`*`, same length) in the response head and body | **tested**, live | **tested**, live | **tested** on the host. Only literal echoes are masked: an encoded or compressed echo passes |
+| **(d)** At task end the injector is gone, its cache is wiped, and the CA key is dropped | **tested**, live: connect refused after teardown, nothing cached. The CA key is never written to disk (**tested**: absent from every file the task wrote); it is freed from memory, but rcgen does not zeroize it (**unverified**) | implied (same `teardown` path) | implied |
+| **(e)** A direct request to a secret host that bypasses the injector fails at sandbox egress | **tested**, live, apex and `www.` under a configured `*.` wildcard, with an allowed host as control | **tested**, live: `403 Filtered` at tinyproxy, and the internal network has no route | **tested**: refused by the relay's egress proxy on the host. MXC's own "only the proxy" confinement is the existing, separately verified egress claim |
+
+Not exercised: MXC end to end; Docker Desktop, OrbStack, native Linux docker (expected to fail
+closed at the sidecar readiness probe) and podman; msb on Windows.
+
 ## Keeping this page true
 
 - Change a flag in `wrap()`, a denylist, or an egress mode → update the matching section and the
