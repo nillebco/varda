@@ -19,6 +19,9 @@ use crate::config::{
     AgentKind, EgressMode, SandboxConfig, docker_uses_egress_proxy, egress_is_enforced,
 };
 
+mod cargo_vendor;
+use cargo_vendor::CargoVendor;
+
 pub mod egress_proxy;
 pub mod processcontainer;
 pub mod pty_host;
@@ -943,6 +946,7 @@ pub struct SandboxContext<'a> {
     pub task_path: &'a str,
     pub task_id: Option<u64>,
     pub policy_project: &'a str,
+    pub session_log_path: Option<&'a str>,
 }
 
 /// Derive a stable, task-scoped key for the on-host session store directory.
@@ -1167,6 +1171,7 @@ impl SandboxSession for LocalSession {
 /// inside a container whose only bind mount is the project directory and whose
 /// only reachable network hosts are an explicit egress allow-list.
 pub struct DockerProvider {
+    cargo_vendor: bool,
     name: String,
     /// Container engine CLI (`docker` or `podman`), see [`SandboxConfig::engine`].
     engine: String,
@@ -1289,6 +1294,7 @@ impl DockerProvider {
         }
         let engine = docker_engine(name, config)?;
         Ok(Self {
+            cargo_vendor: config.cargo_vendor,
             name: name.to_owned(),
             engine,
             image,
@@ -1338,6 +1344,7 @@ impl DockerProvider {
     #[cfg(test)]
     fn new_for_test(name: &str, image: &str, mounts: &[&str], egress: &[&str]) -> Self {
         Self {
+            cargo_vendor: false,
             name: name.to_owned(),
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: Some(image.to_owned()),
@@ -1641,6 +1648,7 @@ impl SandboxProvider for DockerProvider {
     }
 
     async fn prepare(&self, ctx: &SandboxContext<'_>) -> Result<Box<dyn SandboxSession>> {
+        let cargo_vendor = CargoVendor::prepare(self.cargo_vendor, ctx).await;
         // Non-empty egress is enforced one of two ways. `strict`/`proxy` route the
         // box through an allow-listing forward-proxy sidecar (real enforcement,
         // works with apps that do their own DNS); the raw hostnames go to the proxy
@@ -1718,6 +1726,7 @@ impl SandboxProvider for DockerProvider {
             .await?;
         }
         Ok(Box::new(DockerSession {
+            cargo_vendor,
             engine: self.engine.clone(),
             image,
             project_root: ctx.project_root.to_path_buf(),
@@ -2191,6 +2200,7 @@ async fn resolve_host(host: &str) -> Result<String> {
 }
 
 pub struct DockerSession {
+    cargo_vendor: Option<CargoVendor>,
     /// Container engine CLI (`docker` or `podman`) every command runs through.
     engine: String,
     image: String,
@@ -2413,7 +2423,10 @@ impl DockerSession {
 
 #[async_trait]
 impl SandboxSession for DockerSession {
-    fn wrap(&self, spec: CommandSpec, mode: LaunchMode) -> Result<CommandSpec> {
+    fn wrap(&self, mut spec: CommandSpec, mode: LaunchMode) -> Result<CommandSpec> {
+        if let Some(vendor) = &self.cargo_vendor {
+            vendor.apply_env(&mut spec.env);
+        }
         ensure_worktree_gitdir_visible(&self.project_root, &self.mounts)?;
         // Mount the project at the SAME absolute path inside the container so
         // that `{project}`-style path expansions stay valid, and run there.
@@ -2506,6 +2519,13 @@ impl SandboxSession for DockerSession {
         // (expanded, absolute) target so a later origin does not double-mount a
         // target an earlier one already claimed. First declaration wins.
         let mut seen_targets: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        // Per-lockfile vendored crates (`cargo_vendor`), read-only; claimed
+        // first so a configured mount cannot shadow them.
+        for (source, target) in self.cargo_vendor.iter().flat_map(CargoVendor::mounts) {
+            seen_targets.insert(PathBuf::from(target));
+            args.push("-v".to_owned());
+            args.push(format!("{}:{target}:ro", source.display()));
+        }
         for (_origin, raw) in &self.mounts {
             let spec = parse_mount(raw)
                 .with_context(|| format!("invalid mount '{raw}' for sandbox '{}'", self.image))?;
@@ -2943,6 +2963,7 @@ fn docker_cpus_to_msb_count(raw: &str) -> Option<u32> {
 /// microVM. Spellings are centralized in [`MicrosandboxSession::wrap`] /
 /// [`MicrosandboxSession::extract_session_store`].
 pub struct MicrosandboxProvider {
+    cargo_vendor: bool,
     name: String,
     /// Pre-existing OCI image reference `msb` can pull, or the tag produced by a
     /// docker build of `build`. `None` when `build` is set.
@@ -2993,6 +3014,7 @@ impl MicrosandboxProvider {
             );
         }
         Ok(Self {
+            cargo_vendor: config.cargo_vendor,
             name: name.to_owned(),
             image,
             build,
@@ -3030,6 +3052,7 @@ impl SandboxProvider for MicrosandboxProvider {
     }
 
     async fn prepare(&self, ctx: &SandboxContext<'_>) -> Result<Box<dyn SandboxSession>> {
+        let cargo_vendor = CargoVendor::prepare(self.cargo_vendor, ctx).await;
         // Host-side dir the guest session store is `msb cp`-ed into after the run
         // (never a bind mount — the microVM guest HOME lives in VM storage).
         // Keyed on task identity (not `session_id`), same as `DockerProvider` —
@@ -3044,6 +3067,7 @@ impl SandboxProvider for MicrosandboxProvider {
         let handle = sanitize_docker_name(ctx.session_id);
         let image = self.resolve_image().await?;
         Ok(Box::new(MicrosandboxSession {
+            cargo_vendor,
             image,
             project_root: ctx.project_root.to_path_buf(),
             mounts: mounts_with_project_varda(
@@ -3065,6 +3089,7 @@ impl SandboxProvider for MicrosandboxProvider {
 }
 
 pub struct MicrosandboxSession {
+    cargo_vendor: Option<CargoVendor>,
     image: String,
     project_root: PathBuf,
     mounts: Vec<(MountOrigin, String)>,
@@ -3150,7 +3175,10 @@ impl MicrosandboxSession {
 // HOME each time regardless of what a prior run wrote to the host-side store.
 #[async_trait]
 impl SandboxSession for MicrosandboxSession {
-    fn wrap(&self, spec: CommandSpec, mode: LaunchMode) -> Result<CommandSpec> {
+    fn wrap(&self, mut spec: CommandSpec, mode: LaunchMode) -> Result<CommandSpec> {
+        if let Some(vendor) = &self.cargo_vendor {
+            vendor.apply_env(&mut spec.env);
+        }
         ensure_worktree_gitdir_visible(&self.project_root, &self.mounts)?;
         // Mount the project at the SAME absolute path inside the guest so
         // `{project}`-style expansions stay valid, and run there.
@@ -3263,6 +3291,13 @@ impl SandboxSession for MicrosandboxSession {
         let mut seen_sources: std::collections::HashSet<PathBuf> =
             std::collections::HashSet::new();
         seen_sources.insert(project_target);
+        // Per-lockfile vendored crates (`cargo_vendor`), read-only.
+        for (source, target) in self.cargo_vendor.iter().flat_map(CargoVendor::mounts) {
+            seen_targets.insert(PathBuf::from(target));
+            seen_sources.insert(source.clone());
+            args.push("--mount-dir".to_owned());
+            args.push(format!("{}:{target}:ro", source.display()));
+        }
         for (_origin, raw) in &self.mounts {
             let mspec = parse_mount(raw)
                 .with_context(|| format!("invalid mount '{raw}' for sandbox '{}'", self.image))?;
@@ -3607,6 +3642,7 @@ pub(crate) fn test_microsandbox_session(egress: Vec<String>) -> MicrosandboxSess
         tmpfs: Vec::new(),
         identity: SandboxIdentity::default(),
         staged_files: std::sync::Mutex::new(Vec::new()),
+        cargo_vendor: None,
     }
 }
 
@@ -3652,6 +3688,13 @@ pub fn provider_from_config(
     mounts: Vec<(MountOrigin, String)>,
     identity: &SandboxIdentity,
 ) -> Result<std::sync::Arc<dyn SandboxProvider>> {
+    if config.cargo_vendor
+        && (config.untrusted || !matches!(config.primitive.as_str(), "docker" | "microsandbox"))
+    {
+        bail!(
+            "sandbox '{name}': cargo_vendor requires a centrally configured docker or microsandbox primitive"
+        );
+    }
     if !config.egress.is_empty() && config.primitive == "local" {
         bail!(
             "sandbox '{name}' declares non-empty `egress` with primitive `local`, but local launches have no \
@@ -3717,6 +3760,7 @@ impl DockerSession {
         session_store: &str,
     ) -> Self {
         Self {
+            cargo_vendor: None,
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: image.to_owned(),
             project_root: PathBuf::from(project_root),
@@ -3880,6 +3924,7 @@ mod tests {
             task_path: session_id,
             task_id: None,
             policy_project: project_root.to_str().unwrap_or("."),
+            session_log_path: None,
         }
     }
 
@@ -4059,6 +4104,7 @@ mod tests {
     #[test]
     fn docker_session_store_root_is_the_session_mount() {
         let session = DockerSession {
+            cargo_vendor: None,
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: "img".to_owned(),
             project_root: PathBuf::from("/proj"),
@@ -4154,6 +4200,7 @@ mod tests {
     #[test]
     fn docker_wrap_mounts_only_project_root_by_default() {
         let session = DockerSession {
+            cargo_vendor: None,
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: "img".to_owned(),
             project_root: PathBuf::from("/srv/app"),
@@ -4196,9 +4243,173 @@ mod tests {
     }
 
     /// M2 mount allow-list: an explicit extra mount is bind-mounted read-only.
+    fn vendor_for_test(tag: &str) -> (PathBuf, CargoVendor) {
+        let entry = std::env::temp_dir().join(format!("varda-vendor-wrap-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&entry).unwrap();
+        let lease = std::fs::File::create(entry.join(".lease")).unwrap();
+        (entry.clone(), CargoVendor::ready_for_test(entry, "abc123", lease))
+    }
+
+    #[test]
+    fn docker_wrap_mounts_cargo_vendor_read_only_with_offline_env() {
+        let (entry, vendor) = vendor_for_test("docker");
+        let session = DockerSession {
+            cargo_vendor: Some(vendor),
+            engine: DEFAULT_DOCKER_ENGINE.to_owned(),
+            image: "img".to_owned(),
+            project_root: PathBuf::from("/srv/app"),
+            // A configured mount at the same guest target must not shadow it.
+            mounts: vec![(MountOrigin::Sandbox, "/elsewhere:/opt/cargo-vendor".to_owned())],
+            egress_pins: vec![],
+            egress_hosts: vec![],
+            session_store: PathBuf::from("/var/varda/sessions/s1"),
+            volume: "varda-sbx-s1".to_owned(),
+            container: "varda-sbx-s1".to_owned(),
+            home: "/home/agent".to_owned(),
+            memory: None,
+            cpus: None,
+            identity: SandboxIdentity::default(),
+            staged_files: std::sync::Mutex::new(Vec::new()),
+            staged_guest_paths: std::sync::Mutex::new(Vec::new()),
+        };
+        let wrapped = session
+            .wrap(
+                CommandSpec {
+                    program: "sh".to_owned(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    cwd: None,
+                },
+                LaunchMode::Batch,
+            )
+            .unwrap();
+        let after = |flag: &str| -> Vec<String> {
+            wrapped
+                .args
+                .windows(2)
+                .filter(|w| w[0] == flag)
+                .map(|w| w[1].clone())
+                .collect()
+        };
+        assert_eq!(
+            after("-v"),
+            vec![
+                "/srv/app:/srv/app".to_owned(),
+                "varda-sbx-s1:/home/agent".to_owned(),
+                format!("{}/crates:/opt/cargo-vendor:ro", entry.display()),
+                format!("{}/cargo-config:/.cargo:ro", entry.display()),
+            ]
+        );
+        let env = after("-e");
+        assert!(env.contains(&"CARGO_NET_OFFLINE=true".to_owned()), "{env:?}");
+        assert!(env.contains(&"VARDA_CARGO_VENDOR=abc123".to_owned()), "{env:?}");
+        // The agent command itself is not rewritten.
+        assert_eq!(wrapped.args.last().map(String::as_str), Some("sh"));
+        drop(session);
+        std::fs::remove_dir_all(entry).unwrap();
+    }
+
+    #[test]
+    fn microsandbox_wrap_mounts_cargo_vendor_read_only_with_offline_env() {
+        let (entry, vendor) = vendor_for_test("msb");
+        let session = MicrosandboxSession {
+            cargo_vendor: Some(vendor),
+            image: "busybox".to_owned(),
+            project_root: PathBuf::from("/proj"),
+            mounts: Vec::new(),
+            egress: Vec::new(),
+            session_store: PathBuf::from("/host/store"),
+            sandbox: "varda-sbx-abc".to_owned(),
+            home: "/home/agent".to_owned(),
+            memory: None,
+            cpus: None,
+            tmpfs: Vec::new(),
+            identity: SandboxIdentity::default(),
+            staged_files: std::sync::Mutex::new(Vec::new()),
+        };
+        let spec = CommandSpec {
+            program: "claude".to_owned(),
+            args: vec!["--acp".to_owned()],
+            env: BTreeMap::new(),
+            cwd: None,
+        };
+        let wrapped = session.wrap(spec, LaunchMode::Batch).unwrap();
+        let after = |flag: &str| -> Vec<String> {
+            wrapped
+                .args
+                .windows(2)
+                .filter(|w| w[0] == flag)
+                .map(|w| w[1].clone())
+                .collect()
+        };
+        assert_eq!(
+            after("--mount-dir"),
+            vec![
+                "/proj:/proj:rw".to_owned(),
+                format!("{}/crates:/opt/cargo-vendor:ro", entry.display()),
+                format!("{}/cargo-config:/.cargo:ro", entry.display()),
+            ]
+        );
+        let env = after("--env");
+        assert!(env.contains(&"CARGO_NET_OFFLINE=true".to_owned()), "{env:?}");
+        assert!(env.contains(&"VARDA_CARGO_VENDOR=abc123".to_owned()), "{env:?}");
+        drop(session);
+        std::fs::remove_dir_all(entry).unwrap();
+    }
+
+    #[test]
+    fn microsandbox_wrap_failed_cargo_vendor_exports_error_without_mounts() {
+        let session = MicrosandboxSession {
+            cargo_vendor: Some(CargoVendor::Failed("cargo vendor exited 101".to_owned())),
+            image: "busybox".to_owned(),
+            project_root: PathBuf::from("/proj"),
+            mounts: Vec::new(),
+            egress: Vec::new(),
+            session_store: PathBuf::from("/host/store"),
+            sandbox: "varda-sbx-abc".to_owned(),
+            home: "/home/agent".to_owned(),
+            memory: None,
+            cpus: None,
+            tmpfs: Vec::new(),
+            identity: SandboxIdentity::default(),
+            staged_files: std::sync::Mutex::new(Vec::new()),
+        };
+        let spec = CommandSpec {
+            program: "claude".to_owned(),
+            args: vec![],
+            env: BTreeMap::new(),
+            cwd: None,
+        };
+        let wrapped = session.wrap(spec, LaunchMode::Batch).unwrap();
+        assert!(!wrapped.args.iter().any(|a| a.contains("/opt/cargo-vendor")));
+        assert!(
+            wrapped
+                .args
+                .contains(&"VARDA_CARGO_VENDOR_ERROR=cargo vendor exited 101".to_owned())
+        );
+    }
+
+    #[test]
+    fn cargo_vendor_requires_central_docker_or_microsandbox() {
+        for (primitive, untrusted) in [("local", false), ("docker", true)] {
+            let config = SandboxConfig {
+                primitive: primitive.to_owned(),
+                cargo_vendor: true,
+                untrusted,
+                ..Default::default()
+            };
+            let err = match provider_from_config("w", &config, Vec::new(), &SandboxIdentity::default()) {
+                Ok(provider) => panic!("expected refusal, got '{}'", provider.name()),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("cargo_vendor"), "{err}");
+        }
+    }
+
     #[test]
     fn docker_wrap_adds_extra_mounts_read_only() {
         let session = DockerSession {
+            cargo_vendor: None,
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: "img".to_owned(),
             project_root: PathBuf::from("/srv/app"),
@@ -4583,6 +4794,7 @@ mod tests {
             "scoped-value-msb".to_owned(),
         );
         let session = Box::new(MicrosandboxSession {
+            cargo_vendor: None,
             image: "busybox".to_owned(),
             project_root: PathBuf::from("/proj"),
             mounts: Vec::new(),
@@ -4810,6 +5022,7 @@ mod tests {
     #[test]
     fn docker_wrap_no_egress_is_network_none() {
         let session = DockerSession {
+            cargo_vendor: None,
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: "img".to_owned(),
             project_root: PathBuf::from("/srv/app"),
@@ -4848,6 +5061,7 @@ mod tests {
     #[test]
     fn docker_wrap_egress_pins_allow_listed_hosts() {
         let session = DockerSession {
+            cargo_vendor: None,
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: "img".to_owned(),
             project_root: PathBuf::from("/srv/app"),
@@ -4905,6 +5119,7 @@ mod tests {
     #[test]
     fn docker_wrap_proxy_mode_confines_to_internal_net_and_sets_proxy_env() {
         let session = DockerSession {
+            cargo_vendor: None,
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: "img".to_owned(),
             project_root: PathBuf::from("/srv/app"),
@@ -5263,6 +5478,7 @@ mod tests {
     #[test]
     fn microsandbox_wrap_produces_expected_argv() {
         let session = MicrosandboxSession {
+            cargo_vendor: None,
             image: "busybox".to_owned(),
             project_root: PathBuf::from("/proj"),
             mounts: Vec::new(),
@@ -5378,6 +5594,7 @@ mod tests {
     #[test]
     fn microsandbox_wrap_emits_tmpfs_specs_verbatim() {
         let session = MicrosandboxSession {
+            cargo_vendor: None,
             image: "busybox".to_owned(),
             project_root: PathBuf::from("/proj"),
             mounts: Vec::new(),
@@ -5414,6 +5631,7 @@ mod tests {
     fn microsandbox_wrap_without_tmpfs_leaves_argv_unchanged() {
         let build = |tmpfs: Vec<String>| {
             let session = MicrosandboxSession {
+                cargo_vendor: None,
                 image: "busybox".to_owned(),
                 project_root: PathBuf::from("/proj"),
                 mounts: Vec::new(),
@@ -5445,6 +5663,7 @@ mod tests {
     #[test]
     fn microsandbox_wrap_emits_translated_memory_and_cpus() {
         let session = MicrosandboxSession {
+            cargo_vendor: None,
             image: "busybox".to_owned(),
             project_root: PathBuf::from("/proj"),
             mounts: Vec::new(),
@@ -5492,6 +5711,7 @@ mod tests {
         let mut auth_env = BTreeMap::new();
         auth_env.insert("ANTHROPIC_API_KEY".to_owned(), secret.to_owned());
         let session = MicrosandboxSession {
+            cargo_vendor: None,
             image: "busybox".to_owned(),
             project_root: PathBuf::from("/proj"),
             mounts: Vec::new(),
@@ -5563,6 +5783,7 @@ mod tests {
         let mut auth_env = BTreeMap::new();
         auth_env.insert("SAFE; touch /tmp/pwned #".to_owned(), "secret".to_owned());
         let session = MicrosandboxSession {
+            cargo_vendor: None,
             image: "busybox".to_owned(),
             project_root: PathBuf::from("/proj"),
             mounts: Vec::new(),
@@ -5605,6 +5826,7 @@ mod tests {
     #[test]
     fn microsandbox_wrap_dedups_workspace_mount_and_maps_egress() {
         let session = MicrosandboxSession {
+            cargo_vendor: None,
             image: "varda-agents:latest".to_owned(),
             project_root: PathBuf::from("/ws"),
             // The resident gate is satisfied by an explicit rw mount of the workspace
@@ -5704,6 +5926,7 @@ mod tests {
     #[test]
     fn microsandbox_wrap_allows_host_group_when_broker_active() {
         let session = MicrosandboxSession {
+            cargo_vendor: None,
             image: "varda-agents:latest".to_owned(),
             project_root: PathBuf::from("/ws"),
             mounts: Vec::new(),
@@ -5755,6 +5978,7 @@ mod tests {
     #[test]
     fn microsandbox_wrap_no_host_group_without_broker() {
         let session = MicrosandboxSession {
+            cargo_vendor: None,
             image: "varda-agents:latest".to_owned(),
             project_root: PathBuf::from("/ws"),
             mounts: Vec::new(),
@@ -5793,6 +6017,7 @@ mod tests {
     #[test]
     fn microsandbox_batch_redirects_staged_prompt_into_stdin() {
         let make = || MicrosandboxSession {
+            cargo_vendor: None,
             image: "varda-agents:latest".to_owned(),
             project_root: PathBuf::from("/ws"),
             mounts: Vec::new(),
@@ -5884,6 +6109,7 @@ mod tests {
     #[test]
     fn microsandbox_wrap_dedups_same_source_at_different_target() {
         let session = MicrosandboxSession {
+            cargo_vendor: None,
             image: "varda-agents:latest".to_owned(),
             project_root: PathBuf::from("/ws"),
             // Same source as the project (/ws) but a DIFFERENT guest target — the
@@ -6118,6 +6344,7 @@ mod tests {
     #[test]
     fn microsandbox_interactive_wrap_adds_tty_and_copy_file() {
         let session = MicrosandboxSession {
+            cargo_vendor: None,
             image: "busybox".to_owned(),
             project_root: PathBuf::from("/proj"),
             mounts: Vec::new(),
@@ -6164,6 +6391,7 @@ mod tests {
     #[test]
     fn microsandbox_batch_wrap_has_no_tty() {
         let session = MicrosandboxSession {
+            cargo_vendor: None,
             image: "busybox".to_owned(),
             project_root: PathBuf::from("/proj"),
             mounts: Vec::new(),
@@ -6656,6 +6884,7 @@ mod tests {
     async fn microsandbox_staged_credential_is_private_and_cleaned() {
         use std::os::unix::fs::PermissionsExt as _;
         let session = Box::new(MicrosandboxSession {
+            cargo_vendor: None,
             image: "busybox".to_owned(),
             project_root: PathBuf::from("/proj"),
             mounts: Vec::new(),
@@ -7036,6 +7265,7 @@ mod tests {
     #[test]
     fn route_mount_reaches_argv_same_path_ro() {
         let session = DockerSession {
+            cargo_vendor: None,
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: "img".to_owned(),
             project_root: PathBuf::from("/srv/app"),
@@ -7079,6 +7309,7 @@ mod tests {
     #[test]
     fn docker_mount_targets_includes_project_root_and_mount_targets() {
         let session = DockerSession {
+            cargo_vendor: None,
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: "img".to_owned(),
             project_root: PathBuf::from("/srv/app"),
@@ -7122,6 +7353,7 @@ mod tests {
     #[test]
     fn route_mount_explicit_target_reaches_argv() {
         let session = DockerSession {
+            cargo_vendor: None,
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: "img".to_owned(),
             project_root: PathBuf::from("/srv/app"),
@@ -7162,6 +7394,7 @@ mod tests {
     #[test]
     fn route_mount_expands_project_and_relative() {
         let session = DockerSession {
+            cargo_vendor: None,
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: "img".to_owned(),
             project_root: PathBuf::from("/srv/app"),
@@ -7215,6 +7448,7 @@ mod tests {
     #[test]
     fn effective_mounts_union_dedups_by_target() {
         let session = DockerSession {
+            cargo_vendor: None,
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: "img".to_owned(),
             project_root: PathBuf::from("/srv/app"),
@@ -7763,6 +7997,7 @@ mod tests {
             task_path,
             task_id,
             policy_project,
+            session_log_path: None,
         }
     }
 
@@ -8155,6 +8390,7 @@ mod tests {
             on_path: false,
         };
         let session = MicrosandboxSession {
+            cargo_vendor: None,
             image: "varda-agents:latest".to_owned(),
             project_root: PathBuf::from("/ws"),
             mounts: vec![(MountOrigin::Task, task.mount())],

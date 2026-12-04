@@ -282,10 +282,15 @@ Behavior:
     display) re-resolves the body live from `.varda/tasks/<id>-<slug>.md`. So
     editing the committed definition after creation — e.g. an operator
     recording a policy decision before spawning a worker — is visible on the
-    very next read, with no re-sync step. If the definition can't be resolved
-    cleanly (the store is unreadable, the definition file fails to parse, or
-    more than one definition file claims the same id), the read fails with an
-    explicit error instead of silently falling back to the stale home body.
+    very next read, with no re-sync step. A definition is matched by its
+    numeric filename prefix (`<id>-<slug>.md` or `<id>.md`), and its frontmatter
+    `id` must equal that prefix. If the store can't be enumerated, a candidate
+    definition fails to parse, or more than one definition claims the same id,
+    the read fails with an explicit error. A store that can't be probed (or is
+    not a directory) and a candidate whose frontmatter id doesn't match its
+    filename are skipped with a stderr warning, falling back to the home body.
+    Definitions with legacy non-numeric filenames (`<slug>.md`, no id prefix)
+    are no longer recognized — rename them to `<id>-<slug>.md`.
 - `varda task list` unions the repo's definitions with the home store, so a
   clone sees every task the code ships even before it has run anything.
 - `.varda/WORKFLOW.md` documents the multi-agent contribution rules

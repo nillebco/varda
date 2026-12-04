@@ -1067,6 +1067,7 @@ while True:
             task_path: "t.md",
             task_id: Some(1),
             policy_project: &project,
+            session_log_path: None,
         };
         let session = tokio::time::timeout(Duration::from_secs(30), provider.prepare(&sandbox_ctx))
             .await
