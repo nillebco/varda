@@ -1186,6 +1186,7 @@ impl SandboxSession for LocalSession {
 /// only reachable network hosts are an explicit egress allow-list.
 pub struct DockerProvider {
     cargo_vendor: bool,
+    cargo_vendor_git: bool,
     name: String,
     /// Container engine CLI (`docker` or `podman`), see [`SandboxConfig::engine`].
     engine: String,
@@ -1309,6 +1310,7 @@ impl DockerProvider {
         let engine = docker_engine(name, config)?;
         Ok(Self {
             cargo_vendor: config.cargo_vendor,
+            cargo_vendor_git: config.cargo_vendor_git,
             name: name.to_owned(),
             engine,
             image,
@@ -1359,6 +1361,7 @@ impl DockerProvider {
     fn new_for_test(name: &str, image: &str, mounts: &[&str], egress: &[&str]) -> Self {
         Self {
             cargo_vendor: false,
+            cargo_vendor_git: false,
             name: name.to_owned(),
             engine: DEFAULT_DOCKER_ENGINE.to_owned(),
             image: Some(image.to_owned()),
@@ -1667,7 +1670,7 @@ impl SandboxProvider for DockerProvider {
         if ctx.credentials.is_some() {
             bail!("task secrets are not supported on the docker primitive yet (use an msb sandbox)");
         }
-        let cargo_vendor = CargoVendor::prepare(self.cargo_vendor, ctx).await;
+        let cargo_vendor = CargoVendor::prepare(self.cargo_vendor, self.cargo_vendor_git, ctx).await;
         // Non-empty egress is enforced one of two ways. `strict`/`proxy` route the
         // box through an allow-listing forward-proxy sidecar (real enforcement,
         // works with apps that do their own DNS); the raw hostnames go to the proxy
@@ -3056,6 +3059,7 @@ fn docker_cpus_to_msb_count(raw: &str) -> Option<u32> {
 /// [`MicrosandboxSession::extract_session_store`].
 pub struct MicrosandboxProvider {
     cargo_vendor: bool,
+    cargo_vendor_git: bool,
     name: String,
     /// Pre-existing OCI image reference `msb` can pull, or the tag produced by a
     /// docker build of `build`. `None` when `build` is set.
@@ -3107,6 +3111,7 @@ impl MicrosandboxProvider {
         }
         Ok(Self {
             cargo_vendor: config.cargo_vendor,
+            cargo_vendor_git: config.cargo_vendor_git,
             name: name.to_owned(),
             image,
             build,
@@ -3144,7 +3149,7 @@ impl SandboxProvider for MicrosandboxProvider {
     }
 
     async fn prepare(&self, ctx: &SandboxContext<'_>) -> Result<Box<dyn SandboxSession>> {
-        let cargo_vendor = CargoVendor::prepare(self.cargo_vendor, ctx).await;
+        let cargo_vendor = CargoVendor::prepare(self.cargo_vendor, self.cargo_vendor_git, ctx).await;
         // Host-side dir the guest session store is `msb cp`-ed into after the run
         // (never a bind mount — the microVM guest HOME lives in VM storage).
         // Keyed on task identity (not `session_id`), same as `DockerProvider` —
