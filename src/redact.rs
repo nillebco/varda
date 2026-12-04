@@ -352,11 +352,16 @@ fn leading_indent(line: &str) -> usize {
 /// `<indent>[- ]key: |` (or `>`, with optional chomping/indentation indicators
 /// and a trailing comment) where `key` names a secret: the start of a YAML
 /// block scalar whose following, deeper-indented lines are the secret. Returns
-/// the header's indentation.
+/// the header's indentation. Spaces/tabs around the colon and after a `-` are
+/// tolerated (`password : |` is valid YAML, and [`redact_keyed_values`] already
+/// accepts the inline form).
 fn yaml_secret_block_header(line: &str) -> Option<usize> {
     let indent = leading_indent(line);
     let rest = &line[indent..];
-    let rest = rest.strip_prefix("- ").unwrap_or(rest);
+    let rest = match rest.strip_prefix('-') {
+        Some(after_dash) => after_dash.trim_start_matches([' ', '\t']),
+        None => rest,
+    };
     let rest = rest.trim_start_matches(['"', '\'']);
     let key_len = rest.bytes().take_while(|b| is_key_byte(*b)).count();
     if key_len == 0 {
@@ -366,7 +371,9 @@ fn yaml_secret_block_header(line: &str) -> Option<usize> {
     if !SECRET_KEY_WORDS.iter().any(|word| key.contains(word)) {
         return None;
     }
-    let rest = rest[key_len..].trim_start_matches(['"', '\'']);
+    let rest = rest[key_len..]
+        .trim_start_matches(['"', '\''])
+        .trim_start_matches([' ', '\t']);
     let rest = rest.strip_prefix(':')?.trim_start_matches([' ', '\t']);
     let indicator = rest.strip_prefix(['|', '>'])?;
     let modifiers = indicator
@@ -636,6 +643,21 @@ mod tests {
         assert!(out.contains("next: kept"), "{out}");
         assert!(out.contains("plain prose stays"), "non-secret block untouched: {out}");
         assert!(out.contains("    <redacted>\n"), "indentation kept: {out}");
+        assert_eq!(out.lines().count(), text.lines().count(), "{out}");
+    }
+
+    #[test]
+    fn redacts_yaml_block_scalar_headers_with_extra_whitespace() {
+        // Valid YAML shapes whose inline form `redact_keyed_values` already
+        // accepts: space/tab before the colon, several spaces after a list `-`.
+        let text = "password : |\n  hunter2-one\nnext: kept\n\
+                    api_key\t: >\n  hunter2-two\nnext: kept\n\
+                    -  secret: |\n    hunter2-three\nnext: kept\n";
+        let out = redact_secrets(text);
+        for secret in ["hunter2-one", "hunter2-two", "hunter2-three"] {
+            assert!(!out.contains(secret), "{secret} leaked: {out}");
+        }
+        assert_eq!(out.matches("next: kept").count(), 3, "{out}");
         assert_eq!(out.lines().count(), text.lines().count(), "{out}");
     }
 
