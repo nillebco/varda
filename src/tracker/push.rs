@@ -627,6 +627,7 @@ mod tests {
             extra: BTreeMap::new(),
         };
         let config = Config {
+            secrets: Default::default(),
             defaults: crate::config::Defaults {
                 operations_dir: root.join("ops").display().to_string(),
                 sandbox: None,

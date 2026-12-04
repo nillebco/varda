@@ -22,6 +22,7 @@ toml = "0.9"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 uuid = { version = "1.19", features = ["v4"] }
 sha2 = "0.11.0"
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

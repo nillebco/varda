@@ -1151,6 +1151,7 @@ mod tests {
         let root = std::fs::canonicalize(&root).unwrap();
         let repo = root.join("repo");
         let config = Config {
+            secrets: Default::default(),
             defaults: crate::config::Defaults {
                 operations_dir: root.join("ops").display().to_string(),
                 sandbox: None,

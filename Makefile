@@ -4,7 +4,7 @@ CARGO ?= cargo
 DOCKER ?= docker
 AGENTS_IMAGE ?= varda-agents:latest
 
-.PHONY: build release install test fmt clean agents-image
+.PHONY: build release install test fmt clean agents-image egress-proxy-image
 
 build:
 	$(CARGO) build
@@ -36,3 +36,11 @@ clean:
 agents-image:
 	$(DOCKER) build -f Dockerfile.agents -t $(AGENTS_IMAGE) .
 	$(DOCKER) save $(AGENTS_IMAGE) | msb image load
+
+# Build the egress-proxy sidecar image (Alpine tinyproxy) into each docker context
+# that runs sandboxes. See Dockerfile.egress-proxy.
+EGRESS_PROXY_CONTEXTS ?= $(shell $(DOCKER) context show)
+egress-proxy-image:
+	for c in $(EGRESS_PROXY_CONTEXTS); do \
+		$(DOCKER) --context $$c build -f Dockerfile.egress-proxy -t varda-egress-proxy:latest . || exit 1; \
+	done

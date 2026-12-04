@@ -3074,6 +3074,7 @@ Help interactively.
             mother_project: None,
             assignee: None,
             sandbox: None,
+            operator_secret_sandbox: None,
             recap: None,
             recaps: vec![],
             plan: None,
@@ -3091,6 +3092,7 @@ Help interactively.
 
     fn test_config(operations_dir: String) -> Config {
         Config {
+            secrets: Default::default(),
             defaults: Defaults {
                 timeout_seconds: 600,
                 operations_dir,
@@ -3113,6 +3115,7 @@ Help interactively.
             agents: BTreeMap::from([(
                 "codex".to_owned(),
                 AgentConfig {
+                    secrets: std::collections::BTreeMap::new(),
                     untrusted: false,
                     kind: AgentKind::Acp,
                     command: "codex".to_owned(),

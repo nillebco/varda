@@ -413,6 +413,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            secrets: BTreeMap::new(),
         }
     }
 
@@ -455,6 +456,7 @@ mod tests {
             ]),
             git: GitConfig { auto_commit: true },
             sandboxes: BTreeMap::new(),
+            secrets: BTreeMap::new(),
             orchestration: crate::orchestration::OrchestrationPolicy::default(),
             include: Vec::new(),
             requires_commands: Vec::new(),
@@ -516,6 +518,7 @@ mod tests {
     #[test]
     fn matches_first_configured_route() {
         let config = Config {
+            secrets: Default::default(),
             defaults: Defaults {
                 timeout_seconds: 600,
                 operations_dir: ".varda/operations".to_owned(),
@@ -548,6 +551,7 @@ mod tests {
                 (
                     "codex".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "codex".to_owned(),
@@ -569,6 +573,7 @@ mod tests {
                 (
                     "fallback".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "other".to_owned(),
@@ -607,6 +612,7 @@ mod tests {
     #[test]
     fn specific_route_beats_catch_all_when_listed_first() {
         let config = Config {
+            secrets: Default::default(),
             defaults: Defaults {
                 timeout_seconds: 600,
                 operations_dir: ".varda/operations".to_owned(),
@@ -639,6 +645,7 @@ mod tests {
                 (
                     "codex".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "codex".to_owned(),
@@ -660,6 +667,7 @@ mod tests {
                 (
                     "claude".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "claude".to_owned(),
@@ -681,6 +689,7 @@ mod tests {
                 (
                     "copilot".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "gh".to_owned(),
@@ -726,6 +735,7 @@ mod tests {
     #[test]
     fn rejects_requested_agent_that_is_not_allowed() {
         let config = Config {
+            secrets: Default::default(),
             defaults: Defaults {
                 timeout_seconds: 600,
                 operations_dir: ".varda/operations".to_owned(),
@@ -745,6 +755,7 @@ mod tests {
             agents: BTreeMap::from([(
                 "codex".to_owned(),
                 AgentConfig {
+                    secrets: std::collections::BTreeMap::new(),
                     untrusted: false,
                     kind: AgentKind::Acp,
                     command: "codex".to_owned(),
@@ -782,6 +793,7 @@ mod tests {
     #[test]
     fn selects_first_allowed_agent_that_fits_prompt_budget() {
         let config = Config {
+            secrets: Default::default(),
             defaults: Defaults {
                 timeout_seconds: 600,
                 operations_dir: ".varda/operations".to_owned(),
@@ -802,6 +814,7 @@ mod tests {
                 (
                     "small".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "small".to_owned(),
@@ -823,6 +836,7 @@ mod tests {
                 (
                     "large".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "large".to_owned(),
@@ -861,6 +875,7 @@ mod tests {
                 mother_project: None,
                 assignee: None,
                 sandbox: None,
+                operator_secret_sandbox: None,
                 recap: None,
                 recaps: vec![],
                 plan: None,
@@ -886,6 +901,7 @@ mod tests {
     #[test]
     fn rejects_requested_agent_that_exceeds_prompt_budget() {
         let config = Config {
+            secrets: Default::default(),
             defaults: Defaults {
                 timeout_seconds: 600,
                 operations_dir: ".varda/operations".to_owned(),
@@ -906,6 +922,7 @@ mod tests {
                 (
                     "small".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "small".to_owned(),
@@ -927,6 +944,7 @@ mod tests {
                 (
                     "large".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "large".to_owned(),
@@ -965,6 +983,7 @@ mod tests {
                 mother_project: None,
                 assignee: Some("small".to_owned()),
                 sandbox: None,
+                operator_secret_sandbox: None,
                 recap: None,
                 recaps: vec![],
                 plan: None,

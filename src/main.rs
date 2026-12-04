@@ -23,6 +23,7 @@ mod orchestration;
 mod routing;
 mod runner;
 mod sandbox;
+mod secrets;
 mod task;
 mod tracker;
 mod verify;
@@ -183,6 +184,12 @@ enum TaskCommand {
         /// `task_mounts` roots.
         #[arg(long = "mount", value_name = "DIR:ro[:path]")]
         mounts: Vec<String>,
+        /// Select a configured credential-injector secret for this task's
+        /// launches (repeatable). NAME must exist in the `[secrets.*]` catalog
+        /// (central, the resolved sandbox's, or the assigned agent's). Only the
+        /// NAME is stored in the task frontmatter — never a value.
+        #[arg(long = "secret", value_name = "NAME")]
+        secrets: Vec<String>,
         /// Treat the task name as a complete one-line task and run it immediately.
         #[arg(long)]
         exec: bool,
@@ -668,6 +675,7 @@ async fn run_cli() -> Result<()> {
                 sandbox,
                 egress,
                 mounts,
+                secrets,
                 exec,
                 edit,
                 background,
@@ -760,32 +768,10 @@ async fn run_cli() -> Result<()> {
                     && exec
                     && let Some(existing) = task::find_task_file(&config, &project_path, &taskname)?
                 {
-                    let confirmed_resume = !egress.is_empty() || !mounts.is_empty();
-                    let mut existing_task = task::load_task(&existing)?;
-                    let mounts = resolve_task_mount_specs(
-                        &config,
-                        &project_path,
-                        existing_task.frontmatter.sandbox.as_deref(),
-                        &mounts,
-                    )?;
-                    for mount in mounts {
-                        if !existing_task.frontmatter.bounds.mounts.contains(&mount) {
-                            existing_task.frontmatter.bounds.mounts.push(mount);
-                        }
-                    }
-                    for host in &egress {
-                        if !existing_task
-                            .frontmatter
-                            .bounds
-                            .egress
-                            .iter()
-                            .any(|saved| saved.eq_ignore_ascii_case(host))
-                        {
-                            existing_task.frontmatter.bounds.egress.push(host.clone());
-                        }
-                    }
-                    task::write_task(&existing_task)?;
-                    let fresh = existing_task.frontmatter.status == task::TaskStatus::Done;
+                    let confirmed_resume =
+                        !egress.is_empty() || !mounts.is_empty() || !secrets.is_empty();
+                    let fresh =
+                        update_reused_task_bounds(&config, &existing, &egress, &mounts, &secrets)?;
                     if fresh {
                         println!(
                             "task {} already exists and is done — starting a fresh session",
@@ -815,27 +801,26 @@ async fn run_cli() -> Result<()> {
                         );
                     }
                 }
-                // Refuse a bad `--mount` before anything is created, and store it
-                // canonical so a resume mounts exactly what was validated here.
-                let mounts =
-                    resolve_task_mount_specs(&config, &project_path, sandbox.as_deref(), &mounts)?;
                 let assignee = if let Some(ref agent_name) = agent {
-                    routing::match_route(&config, &project_path, Some(agent_name))?;
                     // A non-interactive task dispatches headless: refuse an
                     // interactive-only pin at creation, not at run time (#1576).
                     if !interactive {
                         routing::ensure_headless_agent(&config, agent_name)?;
                     }
-                    Some(agent_name.clone())
+                    agent
                 } else {
                     let default_route = routing::match_route(&config, &project_path, None)?;
-                    let default_assignee = default_route.display_name().to_owned();
-                    let assignee = prompt_assignee(&default_assignee)?;
-                    if let Some(assignee) = assignee.as_deref() {
-                        routing::match_route(&config, &project_path, Some(assignee))?;
-                    }
-                    assignee
+                    prompt_assignee(default_route.display_name())?
                 };
+                let route = routing::match_route(&config, &project_path, assignee.as_deref())?;
+                let mounts = validate_task_launch_options(
+                    &config,
+                    &project_path,
+                    sandbox.as_deref().map(|name| (name, true)),
+                    &route.agent,
+                    &secrets,
+                    &mounts,
+                )?;
                 let task_path = if let Some(tracker_name) = tracker.as_deref() {
                     tracker::sync::add_tracker_task(
                         &config,
@@ -847,6 +832,7 @@ async fn run_cli() -> Result<()> {
                             sandbox: sandbox.clone(),
                             egress: egress.clone(),
                             mounts: mounts.clone(),
+                            secrets: secrets.clone(),
                         },
                         tracker::push::PUSH_TIMEOUT,
                     )
@@ -862,13 +848,17 @@ async fn run_cli() -> Result<()> {
                         task::TaskBounds {
                             egress: egress.clone(),
                             mounts,
+                            secrets: secrets.clone(),
                             ..Default::default()
                         },
                     )?
                 };
                 let mut task_doc = task::load_task(&task_path)?;
+                task_doc.frontmatter.operator_secret_sandbox = sandbox.clone();
                 if ready || exec {
                     task_doc.set_status(task::TaskStatus::Ready);
+                }
+                if sandbox.is_some() || ready || exec {
                     task::write_task(&task_doc)?;
                 }
                 if let Some(task_id) = task_doc.frontmatter.id {
@@ -1726,6 +1716,7 @@ async fn transform_plan_to_json(config: &config::Config, plan_path: &Path) -> Re
         None,
         &[],
         &[],
+        &[],
     )?;
     let timeout = std::time::Duration::from_secs(config.defaults.timeout_seconds);
     let request = agent::AgentRunRequest {
@@ -1736,6 +1727,7 @@ async fn transform_plan_to_json(config: &config::Config, plan_path: &Path) -> Re
             bounds: crate::task::TaskBounds::default(),
             id: None,
             sandbox: None,
+            operator_secret_sandbox: None,
             status: task::TaskStatus::Ready,
             project: None,
             mother_project: None,
@@ -2508,11 +2500,12 @@ fn broker_bind_ip() -> std::net::IpAddr {
 fn resolve_sandbox_primitive(
     config: &config::Config,
     project_path: &Path,
-    pinned: Option<&str>,
+    pinned: Option<(&str, bool)>,
+    agent: &config::AgentConfig,
 ) -> String {
     let routing_root = routing_root_for(project_path);
     config
-        .resolve_sandbox_for(project_path, &routing_root, pinned)
+        .resolve_sandbox_for_task(project_path, &routing_root, pinned, Some(agent))
         .map(|resolved| resolved.config.primitive)
         .unwrap_or_else(|_| "local".to_owned())
 }
@@ -2678,9 +2671,10 @@ fn build_client(
     route_untrusted: bool,
     project_path: Option<&Path>,
     policy_path: Option<&Path>,
-    pinned_sandbox: Option<&str>,
+    pinned_sandbox: Option<(&str, bool)>,
     egress_override: &[String],
     task_mounts: &[String],
+    selected_secrets: &[String],
 ) -> Result<acp::AcpSubprocessClient> {
     // M11 — resolve the three identity/auth channels (curated identity files,
     // SSH-agent + git identity, scoped auth token) once and inject them into
@@ -2705,8 +2699,13 @@ fn build_client(
             // `routing_root_for` would return the WORKTREE root, not the mother.
             let policy_path = policy_path.unwrap_or(project_path);
             let routing_root = routing_root_for(policy_path);
-            let mut resolved =
-                config.resolve_sandbox_for(policy_path, &routing_root, pinned_sandbox)?;
+            let mut resolved = config.resolve_sandbox_for_task(
+                policy_path,
+                &routing_root,
+                pinned_sandbox,
+                Some(agent_config),
+            )?;
+            secrets::validate_selection(&resolved.secrets, selected_secrets)?;
             apply_egress_override(&mut resolved.config, egress_override)?;
             // Re-validated at every launch (not only at `task add`): the sandbox's
             // roots may have changed, or a link under a root been re-pointed.
@@ -2740,6 +2739,14 @@ fn build_client(
             sandbox::provider_from_config(&resolved.name, &resolved.config, mounts, &identity)?
         }
         None => {
+            if !selected_secrets.is_empty() {
+                let mut sandbox = config.sandbox_config_by_name(sandbox_name);
+                if route_untrusted {
+                    sandbox.restrict_sandbox_secrets()?;
+                }
+                let catalog = config.trusted_secrets_for(&sandbox, Some(agent_config))?;
+                secrets::validate_selection(&catalog, selected_secrets)?;
+            }
             if !task_mounts.is_empty() {
                 anyhow::bail!(
                     "--mount needs a task with a project: its roots come from the project's resolved sandbox"
@@ -2840,19 +2847,85 @@ fn apply_task_mount_path(
     Ok(())
 }
 
-/// Validate `--mount` specs against the sandbox the task at `project_path` would
-/// launch in, returning them in their stored, canonical `DIR:ro[:path]` form.
-fn resolve_task_mount_specs(
+/// Validate prospective launch bounds before persisting a reused task.
+fn update_reused_task_bounds(
     config: &config::Config,
-    project_path: &Path,
-    pinned_sandbox: Option<&str>,
+    path: &Path,
+    egress: &[String],
+    mounts: &[String],
+    secrets: &[String],
+) -> Result<bool> {
+    let mut fresh = false;
+    task::update_task_locked(path, |raw| {
+        let mut existing = task::load_task(path)?;
+        task::sync_definition_fields_from_repo(&mut existing)?;
+        let mounts = if secrets.is_empty() && mounts.is_empty() {
+            Vec::new()
+        } else {
+            let route = routing::match_route_for_task(config, &existing, false)?;
+            let project = existing
+                .frontmatter
+                .policy_project()
+                .map(Path::new)
+                .context("task frontmatter is missing project")?;
+            validate_task_launch_options(
+                config,
+                project,
+                existing.sandbox_selection(config),
+                &route.agent,
+                secrets,
+                mounts,
+            )?
+        };
+        let bounds = &mut existing.frontmatter.bounds;
+        for mount in mounts {
+            if !bounds.mounts.contains(&mount) {
+                bounds.mounts.push(mount);
+            }
+        }
+        for host in egress {
+            if !bounds
+                .egress
+                .iter()
+                .any(|saved| saved.eq_ignore_ascii_case(host))
+            {
+                bounds.egress.push(host.clone());
+            }
+        }
+        for name in secrets {
+            if !bounds.secrets.contains(name) {
+                bounds.secrets.push(name.clone());
+            }
+        }
+        if !secrets.is_empty() {
+            task::write_definition_secret_selection(&existing)?;
+        }
+        fresh = existing.frontmatter.status == task::TaskStatus::Done;
+        raw.frontmatter = existing.frontmatter;
+        Ok(true)
+    })?;
+    Ok(fresh)
+}
+
+/// Validate secret names and canonicalize mounts against the same sandbox policy.
+fn validate_task_launch_options(
+    config: &config::Config,
+    project: &Path,
+    sandbox: Option<(&str, bool)>,
+    agent: &str,
+    names: &[String],
     mounts: &[String],
 ) -> Result<Vec<String>> {
-    if mounts.is_empty() {
+    if names.is_empty() && mounts.is_empty() {
         return Ok(Vec::new());
     }
-    let routing_root = routing_root_for(project_path);
-    let resolved = config.resolve_sandbox_for(project_path, &routing_root, pinned_sandbox)?;
+    let resolved = config.resolve_sandbox_for_task(
+        project,
+        &routing_root_for(project),
+        sandbox,
+        config.agents.get(agent),
+    )?;
+    secrets::validate_selection(&resolved.secrets, names)?;
     Ok(
         sandbox::resolve_task_mounts(&resolved.name, &resolved.config, mounts)?
             .iter()
@@ -3030,6 +3103,14 @@ fn resolve_agent_credentials(
     std::collections::BTreeMap<String, String>,
     std::collections::BTreeMap<String, String>,
 )> {
+    if agent_config.untrusted && !agent_config.secrets.is_empty() {
+        anyhow::bail!(
+            "agent is declared by an untrusted included config fragment and declares {} \
+             secret(s); fragment-sourced agents may not declare secrets — move them into \
+             the trusted central config",
+            agent_config.secrets.len()
+        );
+    }
     let credentials = agent_config.effective_credentials();
     if agent_config.untrusted && !credentials.is_empty() {
         anyhow::bail!(
@@ -3191,66 +3272,17 @@ fn run_host_credential_command(
     args: &[&str],
     timeout: Option<std::time::Duration>,
 ) -> Result<String> {
-    let Some(timeout) = timeout else {
-        let output = std::process::Command::new(program)
-            .args(args)
-            .output()
-            .with_context(|| format!("failed to spawn host credential command `{program}`"))?;
-        return credential_command_output(program, args, output);
-    };
-    // Bounded: poll the child, drain its pipes on helper threads (so a chatty
-    // child cannot block on a full pipe) and kill it at the deadline. The readers
-    // are abandoned, not joined, on timeout: a grandchild may still hold the pipe.
-    let mut child = std::process::Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to spawn host credential command `{program}`"))?;
-    fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
-            }
-            let _ = tx.send(buf);
-        });
-        rx
+    let mut command = std::process::Command::new(program);
+    command.args(args).stdin(std::process::Stdio::null());
+    let output = match timeout {
+        Some(timeout) => capture_bounded_host_credential_command(&mut command, timeout),
+        None => command.output().map(|output| HostCredentialOutput {
+            status: output.status,
+            stdout: zeroize::Zeroizing::new(output.stdout),
+            stderr: zeroize::Zeroizing::new(output.stderr),
+        }),
     }
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait().context("waiting on host credential command")? {
-            break status;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!(
-                "`{program} {}` timed out after {}s and was killed",
-                args.join(" "),
-                timeout.as_secs_f32()
-            );
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
-    let grace = std::time::Duration::from_secs(2);
-    let output = std::process::Output {
-        status,
-        stdout: stdout.recv_timeout(grace).unwrap_or_default(),
-        stderr: stderr.recv_timeout(grace).unwrap_or_default(),
-    };
-    credential_command_output(program, args, output)
-}
-
-fn credential_command_output(
-    program: &str,
-    args: &[&str],
-    output: std::process::Output,
-) -> Result<String> {
+    .with_context(|| format!("failed to capture host credential command `{program}`"))?;
     if !output.status.success() {
         anyhow::bail!(
             "`{program} {}` exited with {}: {}",
@@ -3262,6 +3294,93 @@ fn credential_command_output(
     Ok(String::from_utf8_lossy(&output.stdout)
         .trim_end_matches(['\n', '\r'])
         .to_owned())
+}
+
+struct HostCredentialOutput {
+    status: std::process::ExitStatus,
+    stdout: zeroize::Zeroizing<Vec<u8>>,
+    stderr: zeroize::Zeroizing<Vec<u8>>,
+}
+
+/// Share a deadline across child exit and pipe draining. Reader threads own
+/// zeroizing buffers even if a descendant holds a pipe open past the deadline.
+fn capture_bounded_host_credential_command(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<HostCredentialOutput> {
+    use std::{
+        io,
+        process::Stdio,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    use zeroize::Zeroizing;
+
+    fn drain(
+        pipe: impl io::Read + Send + 'static,
+    ) -> mpsc::Receiver<io::Result<Zeroizing<Vec<u8>>>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut pipe = pipe;
+            let mut buf = Zeroizing::new(Vec::new());
+            let _ = tx.send(pipe.read_to_end(&mut buf).map(|_| buf));
+        });
+        rx
+    }
+
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "host credential command timed out");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let started = Instant::now();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = drain(child.stdout.take().expect("piped stdout"));
+    let stderr = drain(child.stderr.take().expect("piped stderr"));
+    let receive = |rx: mpsc::Receiver<io::Result<Zeroizing<Vec<u8>>>>| {
+        rx.recv_timeout(timeout.saturating_sub(started.elapsed()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => timed_out(),
+                mpsc::RecvTimeoutError::Disconnected => {
+                    io::Error::other("credential pipe reader stopped")
+                }
+            })?
+    };
+    let output: io::Result<_> = (|| {
+        // Drain before reaping the leader so its process group remains ours if
+        // a descendant inherited a pipe and the leader has already exited.
+        let stdout = receive(stdout)?;
+        let stderr = receive(stderr)?;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(HostCredentialOutput {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(timed_out());
+            }
+            std::thread::sleep(Duration::from_millis(20).min(remaining));
+        }
+    })();
+    if let Err(error) = &output {
+        #[cfg(unix)]
+        if error.kind() == io::ErrorKind::TimedOut {
+            // The unreaped child owns this group, including any shell children.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    output
 }
 
 /// Bound for the upward `.varda` walk: the git repository root of `project_path`,
@@ -3326,9 +3445,10 @@ async fn run_task_path_for_parallel(
             .mother_project
             .as_deref()
             .map(Path::new),
-        task_document.frontmatter.sandbox.as_deref(),
+        task_document.sandbox_selection(&config),
         &task_document.frontmatter.bounds.egress,
         &task_document.frontmatter.bounds.mounts,
+        &task_document.frontmatter.bounds.secrets,
     )?;
     // POLICY reads (orchestration policy + sandbox-primitive/transport selection)
     // key on the MOTHER repo root via `policy_project`; MOUNT/cwd (the socket dir,
@@ -3357,7 +3477,8 @@ async fn run_task_path_for_parallel(
             sandbox_primitive: resolve_sandbox_primitive(
                 &config,
                 policy_path.as_deref().unwrap_or(&project_path),
-                task_document.frontmatter.sandbox.as_deref(),
+                task_document.sandbox_selection(&config),
+                agent_config,
             ),
             project_path,
             fallback_agent: route.agent.clone(),
@@ -5156,7 +5277,8 @@ fn resolve_resident_launch(config: &config::Config, workspace: &Path) -> Result<
     // Orchestrate/resident launch has no task frontmatter → no task-pinned
     // override. Route/`.varda`/defaults precedence is unchanged, keeping
     // `enforce_resident_launch` intact.
-    let resolved = config.resolve_sandbox_for(workspace, &routing_root, None)?;
+    let resolved =
+        config.resolve_sandbox_for_agent(workspace, &routing_root, None, Some(agent_config))?;
     let mounts: Vec<String> = sandbox::merge_mount_origins(
         &resolved.config.mounts,
         &resolved.route_mounts,
@@ -5462,9 +5584,10 @@ async fn run_task_command_with(
             .mother_project
             .as_deref()
             .map(Path::new),
-        task_document.frontmatter.sandbox.as_deref(),
+        task_document.sandbox_selection(&config),
         &task_document.frontmatter.bounds.egress,
         &task_document.frontmatter.bounds.mounts,
+        &task_document.frontmatter.bounds.secrets,
     )?;
     // Wire the nested-orchestration broker onto the interactive resident: when
     // orchestration is enabled for this project, wrap the session in
@@ -5492,7 +5615,8 @@ async fn run_task_command_with(
             sandbox_primitive: resolve_sandbox_primitive(
                 &config,
                 &project_path,
-                task_document.frontmatter.sandbox.as_deref(),
+                task_document.sandbox_selection(&config),
+                agent_config,
             ),
             project_path,
             fallback_agent: route.agent.clone(),
@@ -5876,7 +6000,8 @@ async fn plan_task_command(task_path: &Path) -> Result<()> {
     let config_path = config::config_file()?;
     let config = config::resolve_config(&config_path)?;
     let task_path = task::resolve_task_reference(&config, task_path)?;
-    let task_document = task::load_task(&task_path)?;
+    let mut task_document = task::load_task(&task_path)?;
+    task::sync_definition_fields_from_repo(&mut task_document)?;
     let route = routing::match_route_for_task(&config, &task_document, true)?;
     let agent_config = config
         .agents
@@ -5897,9 +6022,10 @@ async fn plan_task_command(task_path: &Path) -> Result<()> {
             .mother_project
             .as_deref()
             .map(Path::new),
-        task_document.frontmatter.sandbox.as_deref(),
+        task_document.sandbox_selection(&config),
         &task_document.frontmatter.bounds.egress,
         &task_document.frontmatter.bounds.mounts,
+        &task_document.frontmatter.bounds.secrets,
     )?;
     let outcome = runner::plan_task(
         &config,
@@ -6020,9 +6146,10 @@ async fn run_captured_resume_command(
             .mother_project
             .as_deref()
             .map(Path::new),
-        task_document.frontmatter.sandbox.as_deref(),
+        task_document.sandbox_selection(config),
         &task_document.frontmatter.bounds.egress,
         &task_document.frontmatter.bounds.mounts,
+        &task_document.frontmatter.bounds.secrets,
     )?;
     if config.git.auto_commit {
         git::commit_task_file(
@@ -6736,6 +6863,7 @@ mod tests {
         let mut sandboxes = std::collections::BTreeMap::new();
         sandboxes.insert(name.to_owned(), sandbox);
         config::Config {
+            secrets: Default::default(),
             defaults: config::Defaults {
                 timeout_seconds: 600,
                 operations_dir: "operations".to_owned(),
@@ -6791,6 +6919,7 @@ mod tests {
             None,
             &[],
             &[],
+            &[],
         )
         .map(|_| ())
         .expect_err(
@@ -6827,6 +6956,7 @@ mod tests {
             None,
             None,
             None,
+            &[],
             &[],
             &[],
         )
@@ -6878,6 +7008,7 @@ mod tests {
             None,
             &[],
             &[],
+            &[],
         )
         .expect(
             "central-config sandbox/route env must not be affected by the untrusted-fragment refusal",
@@ -6905,6 +7036,7 @@ mod tests {
             None,
             None,
             &["example.com".to_owned()],
+            &[],
             &[],
         )
         .map(|_| ())
@@ -7552,6 +7684,7 @@ planner_agent: codex
 
     fn launcher_test_config(root: &Path) -> config::Config {
         config::Config {
+            secrets: Default::default(),
             defaults: config::Defaults {
                 operations_dir: root.join("operations").display().to_string(),
                 ..Default::default()
@@ -7567,6 +7700,107 @@ planner_agent: codex
             requires_secrets: Vec::new(),
             trackers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn reuse_validates_secrets_before_writing_task_or_repo_definition() {
+        let root =
+            std::env::temp_dir().join(format!("varda-reuse-secrets-{}", uuid::Uuid::new_v4()));
+        let project = root.join("project");
+        fs::create_dir_all(project.join(".varda")).unwrap();
+        let mut config: config::Config = toml::from_str(
+            r#"
+[defaults]
+timeout_seconds = 60
+operations_dir = "unused"
+
+[[routes]]
+glob = "**"
+agents = ["builder"]
+
+[roles.builder]
+backend = "codex"
+
+[agents.codex]
+kind = "acp"
+command = "codex"
+
+[agents.codex.secrets.FEED]
+command = "mint"
+hosts = ["pkg.example.com"]
+"#,
+        )
+        .unwrap();
+        config.defaults.operations_dir = root.join("operations").display().to_string();
+        let path =
+            task::create_task(&config, "Example", &project, Some("builder"), None, None).unwrap();
+        let definition = project.join(".varda/tasks/1-example.md");
+        let before = fs::read(&path).unwrap();
+        let definition_before = "---\r\n# Keep this comment\r\nid: 1 # inline task id\r\nassignee: builder\r\n---\r\n\r\n# Example\r\n";
+        fs::write(&definition, definition_before).unwrap();
+        let error =
+            update_reused_task_bounds(&config, &path, &[], &[], &["TYPO".to_owned()]).unwrap_err();
+        assert!(error.to_string().contains("TYPO"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(&definition).unwrap(), definition_before.as_bytes());
+
+        update_reused_task_bounds(&config, &path, &[], &[], &["FEED".to_owned()]).unwrap();
+        assert_eq!(
+            fs::read_to_string(&definition).unwrap(),
+            definition_before.replace(
+                "assignee: builder\r\n",
+                "assignee: builder\r\nsecrets:\r\n- FEED\r\n"
+            ),
+        );
+        let mut loaded = task::load_task(&path).unwrap();
+        task::sync_definition_fields_from_repo(&mut loaded).unwrap();
+        assert_eq!(loaded.frontmatter.bounds.secrets, ["FEED"]);
+        assert_eq!(
+            task::load_task_raw(&definition)
+                .unwrap()
+                .frontmatter
+                .bounds
+                .secrets,
+            ["FEED"]
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn build_client_rejects_secrets_removed_by_repo_policy() {
+        let root =
+            std::env::temp_dir().join(format!("varda-launch-secrets-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let mut config = launcher_test_config(&root);
+        config.secrets = toml::from_str(
+            "[FEED]\nfnox = 'feed'\nhosts = ['pkg.example.com']\n\
+             [OTHER]\nfnox = 'other'\nhosts = ['pkg.example.com']",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".varda"),
+            "[sandbox]\nprimitive = 'docker'\n[secrets.OTHER]\n",
+        )
+        .unwrap();
+        let error = build_client(
+            &config,
+            "agent",
+            &agent_for_credentials(vec![]),
+            config::DEFAULT_SANDBOX_PROVIDER,
+            &[],
+            &std::collections::BTreeMap::new(),
+            false,
+            Some(&root),
+            None,
+            None,
+            &[],
+            &[],
+            &["FEED".into()],
+        )
+        .map(|_| ())
+        .expect_err("launch must reject a secret removed by repo policy");
+        assert!(error.to_string().contains("FEED"));
+        fs::remove_dir_all(&root).ok();
     }
 
     /// Seeds a bare task markdown file and recap file for
@@ -8662,6 +8896,7 @@ deny_sandboxes = ["local"]
 
     fn broker_test_config() -> config::Config {
         config::Config {
+            secrets: Default::default(),
             defaults: config::Defaults::default(),
             routes: Vec::new(),
             agents: std::collections::BTreeMap::new(),
@@ -8978,6 +9213,7 @@ deny_sandboxes = ["local"]
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
             config::ResolvedSandbox {
+                secrets: std::collections::BTreeMap::new(),
                 name: "dev".to_owned(),
                 config: config::SandboxConfig {
                     primitive: primitive.to_owned(),
@@ -9018,6 +9254,7 @@ deny_sandboxes = ["local"]
     #[test]
     fn varda_env_floor_rejects_agent_env_and_credential_target_collisions() {
         let mut agent = config::AgentConfig {
+                secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: config::AgentKind::Acp,
             command: "codex".to_owned(),
@@ -9036,6 +9273,7 @@ deny_sandboxes = ["local"]
             skip_recap: false,
         };
         let mut resolved = config::ResolvedSandbox {
+                secrets: std::collections::BTreeMap::new(),
             name: "inline".to_owned(),
             config: config::SandboxConfig::default(),
             route_mounts: Vec::new(),
@@ -9056,6 +9294,7 @@ deny_sandboxes = ["local"]
 
     fn agent_for_credentials(credentials: Vec<config::CredentialConfig>) -> config::AgentConfig {
         config::AgentConfig {
+                secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: config::AgentKind::Acp,
             command: "claude".to_owned(),
@@ -9337,6 +9576,7 @@ deny_sandboxes = ["local"]
                 mother_project: None,
                 assignee: None,
                 sandbox: None,
+                operator_secret_sandbox: None,
                 recap: None,
                 recaps: vec![],
                 plan: None,
@@ -9378,6 +9618,7 @@ deny_sandboxes = ["local"]
         .expect("other session should be written");
 
         let config = config::Config {
+            secrets: Default::default(),
             defaults: config::Defaults {
                 timeout_seconds: 600,
                 operations_dir: operations_dir.display().to_string(),
@@ -9431,6 +9672,7 @@ Do it.
         )
         .expect("task should be written");
         let config = config::Config {
+            secrets: Default::default(),
             defaults: config::Defaults {
                 timeout_seconds: 600,
                 operations_dir: operations_dir.display().to_string(),

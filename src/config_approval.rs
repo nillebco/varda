@@ -613,6 +613,7 @@ mod tests {
         credentials: Vec<CredentialConfig>,
     ) -> AgentConfig {
         AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: AgentKind::Acp,
             command: "true".to_owned(),
@@ -743,6 +744,10 @@ mod tests {
             // A guest-internal scratch-size ceiling (`msb run --tmpfs`): it grants
             // no host path, no egress, and no identity — same class as memory/cpus.
             "tmpfs",
+            // Central-only injector fields are refused for included sandboxes,
+            // regardless of what was approved for the fragment pin.
+            "secrets",
+            "secrets_scope",
         ];
 
         const AGENT_CAPABILITY_BEARING: &[&str] = &[
@@ -772,6 +777,8 @@ mod tests {
             "resume_command_template",
             "interpreter_agent",
             "skip_recap",
+            // Included agents cannot contribute injector secrets.
+            "secrets",
         ];
 
         const CREDENTIAL_CAPABILITY_BEARING: &[&str] = &[
