@@ -2058,9 +2058,9 @@ pub fn resident_egress_allowlist_for_agent(agent: &str) -> Result<&'static [&'st
 ///
 /// Read ONLY from the agent's central config env (`agent_env`), never from
 /// sandbox/route/`.varda` env, so a repo cannot widen the resident's egress. The
-/// endpoint already receives everything the resident sends, so allowing its host
-/// adds no exfiltration route. Only an `https://` URL with a plain host counts
-/// (no userinfo); GitHub hosts are never accepted, since they are push routes.
+/// sandbox must separately list the exact host in its egress policy. Only an
+/// HTTPS URL with an ASCII DNS-style host and no userinfo counts. GitHub push
+/// and package endpoints are excluded.
 pub fn resident_base_url_host(agent: &str, agent_env: &BTreeMap<String, String>) -> Option<String> {
     let a = agent.to_ascii_lowercase();
     let key = if a.contains("claude") {
@@ -2070,18 +2070,30 @@ pub fn resident_base_url_host(agent: &str, agent_env: &BTreeMap<String, String>)
     } else {
         return None;
     };
-    let rest = agent_env.get(key)?.trim().strip_prefix("https://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains('@') {
+    let (scheme, rest) = agent_env.get(key)?.trim().split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(h, port)| if port.chars().all(|c| c.is_ascii_digit()) { h } else { authority })
-        .to_ascii_lowercase();
-    let valid = !host.is_empty()
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = if let Some((host, port)) = authority.rsplit_once(':') {
+        if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        port.parse::<u16>().ok()?;
+        host
+    } else {
+        authority
+    };
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let valid = host.len() <= 253
         && host.contains('.')
-        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        });
     let github = ["github.com", "githubusercontent.com", "ghcr.io"]
         .iter()
         .any(|g| host == *g || host.ends_with(&format!(".{g}")));
@@ -5410,6 +5422,31 @@ mod resident_tests {
         assert_eq!(host("https://github.com/x"), None);
         assert_eq!(host("https://raw.githubusercontent.com"), None);
         assert_eq!(host("https://localhost"), None);
+        assert_eq!(
+            host(" HTTPS://Gateway.Example.com.?x ").as_deref(),
+            Some("gateway.example.com")
+        );
+        assert_eq!(
+            host("https://xn--bcher-kva.example").as_deref(),
+            Some("xn--bcher-kva.example")
+        );
+        for invalid in [
+            "https://GITHUB.COM./x",
+            "https://api.github.com.:443",
+            "https://raw.githubusercontent.com.",
+            "https://ghcr.io.",
+            "https://@gateway.example.com",
+            "https://gateway.example.com:",
+            "https://gateway.example.com:65536",
+            "https://gateway..example.com",
+            "https://gateway.example.com..",
+            "https://gateway .example.com",
+            "https://bücher.example",
+            "https://[2001:db8::1]:443",
+            "https://?x",
+        ] {
+            assert_eq!(host(invalid), None, "{invalid}");
+        }
         assert_eq!(resident_base_url_host("codex", &env("https://opencode.ai")), None);
         let openai = BTreeMap::from([("OPENAI_BASE_URL".to_owned(), "https://llm.example.org/v1".to_owned())]);
         assert_eq!(resident_base_url_host("codex", &openai).as_deref(), Some("llm.example.org"));
