@@ -3018,6 +3018,7 @@ Help interactively.
             mother_project: None,
             assignee: None,
             sandbox: None,
+            operator_secret_sandbox: None,
             recap: None,
             recaps: vec![],
             plan: None,

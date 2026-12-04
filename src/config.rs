@@ -921,15 +921,38 @@ pub fn validate_trackers(trackers: &[TrackerConfig]) -> Result<()> {
 /// Validate every `[secrets.*]` table (central catalog, per-sandbox, per-agent)
 /// at config-load time. Errors name the secret and the offending field, never a
 /// value — the config surface carries only fnox entry NAMES.
-fn validate_config_secrets(config: &Config) -> Result<()> {
-    crate::secrets::validate_secrets(&config.secrets)?;
-    for sandbox in config.sandboxes.values() {
-        crate::secrets::validate_secrets(&sandbox.secrets)?;
+fn validate_config_secrets(config: &mut Config) -> Result<()> {
+    crate::secrets::validate_secrets(&mut config.secrets)?;
+    for sandbox in config.sandboxes.values_mut() {
+        crate::secrets::validate_secrets(&mut sandbox.secrets)?;
     }
-    for agent in config.agents.values() {
-        crate::secrets::validate_secrets(&agent.secrets)?;
+    for agent in config.agents.values_mut() {
+        crate::secrets::validate_secrets(&mut agent.secrets)?;
     }
     Ok(())
+}
+
+impl SandboxConfig {
+    fn check_secret_scope_origin(&self) -> Result<()> {
+        if self.untrusted && !self.secrets_scope.is_empty() {
+            bail!(
+                "fragment-sourced sandbox declares `secrets_scope`; set it in the trusted central config"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restrict_sandbox_secrets(&mut self) -> Result<()> {
+        self.check_secret_scope_origin()?;
+        if self.untrusted && !self.secrets.is_empty() {
+            bail!(
+                "fragment-sourced sandbox declares secrets; set them in the trusted central config"
+            );
+        }
+        self.secrets.clear();
+        self.secrets_scope = Default::default();
+        Ok(())
+    }
 }
 
 /// Refuse central-only fields in repo-committed sandbox policy.
@@ -980,6 +1003,40 @@ pub struct VardaFile {
     pub secrets: BTreeMap<String, crate::secrets::SecretConfig>,
 }
 
+fn read_varda_policy(path: &Path) -> Result<VardaFile> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("failed to read `.varda` at {}", path.display()))?;
+    reject_varda_central_fields(&text, path)?;
+    toml::from_str(&text).with_context(|| format!("failed to parse `.varda` at {}", path.display()))
+}
+
+fn narrow_varda_secrets(
+    baseline: &BTreeMap<String, crate::secrets::SecretConfig>,
+    policy: &VardaFile,
+    path: &Path,
+) -> Result<BTreeMap<String, crate::secrets::SecretConfig>> {
+    let mut narrowing = policy.secrets.clone();
+    if let VardaSandbox::Inline(config) = &policy.sandbox {
+        for (name, entry) in &config.secrets {
+            if narrowing.insert(name.clone(), entry.clone()).is_some() {
+                bail!(
+                    "`.varda` at {} declares secret '{name}' twice",
+                    path.display()
+                );
+            }
+        }
+    }
+    if narrowing.is_empty() {
+        Ok(baseline.clone())
+    } else {
+        crate::secrets::narrow_secrets(
+            baseline,
+            &narrowing,
+            &format!("`.varda` at {}", path.display()),
+        )
+    }
+}
+
 /// The two forms a `.varda` `sandbox` value may take.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
@@ -1014,10 +1071,8 @@ pub struct ResolvedSandbox {
     pub varda_env_keys: Vec<String>,
     /// Path of the `.varda` that supplied the config, when one was used.
     pub varda_file: Option<PathBuf>,
-    /// Effective credential-injector secret catalog for this sandbox: central
-    /// `[secrets.*]` merged with the sandbox's own, then (for the untrusted
-    /// `.varda` origin) narrowed — never widened. Agent secrets are merged later
-    /// in the run path via [`crate::secrets::merge_trusted_secrets`].
+    /// Effective secret catalog after merging trusted central, agent and
+    /// authorized sandbox secrets, then applying any repo restrictions.
     pub secrets: BTreeMap<String, crate::secrets::SecretConfig>,
 }
 
@@ -1073,6 +1128,22 @@ impl Config {
         pinned: Option<&str>,
         agent: Option<&AgentConfig>,
     ) -> Result<ResolvedSandbox> {
+        self.resolve_sandbox_for_task(
+            project_path,
+            routing_root,
+            pinned.map(|name| (name, true)),
+            agent,
+        )
+    }
+
+    /// The boolean on a pin records whether the operator authorized its secrets.
+    pub fn resolve_sandbox_for_task(
+        &self,
+        project_path: &Path,
+        routing_root: &Path,
+        pinned: Option<(&str, bool)>,
+        agent: Option<&AgentConfig>,
+    ) -> Result<ResolvedSandbox> {
         // Trusted baseline from the central route: its glob-selected sandbox name
         // and project-context mounts. Used directly when no `.varda` applies.
         let route = crate::routing::find_route_public(self, project_path).ok();
@@ -1089,18 +1160,25 @@ impl Config {
             .or_else(|| self.defaults.sandbox.clone())
             .unwrap_or_else(|| DEFAULT_SANDBOX_PROVIDER.to_owned());
 
-        // Task-pinned sandbox wins over `.varda`, route, and defaults. It is a
-        // TRUSTED origin (set by the operator via `--sandbox`), so no `.varda`
-        // hardening floor applies — but the name must exist in config.
-        if let Some(name) = pinned {
+        // A task pin controls placement. Sandbox secret grants require an
+        // operator pin, and repo restrictions still apply to a repo pin.
+        if let Some((name, operator_selected)) = pinned {
             if name != DEFAULT_SANDBOX_PROVIDER && !self.sandboxes.contains_key(name) {
                 bail!(
                     "task-pinned sandbox '{name}' is not configured; \
                      add a `[sandboxes.{name}]` entry or use `local`"
                 );
             }
-            let config = self.sandbox_config_by_name(name);
-            let secrets = self.trusted_secrets_for(&config, agent)?;
+            let mut config = self.sandbox_config_by_name(name);
+            if !operator_selected {
+                config.restrict_sandbox_secrets()?;
+            }
+            let mut secrets = self.trusted_secrets_for(&config, agent)?;
+            if !operator_selected && let Some(path) = find_nearest_varda(project_path, routing_root)
+            {
+                let varda = read_varda_policy(&path)?;
+                secrets = narrow_varda_secrets(&secrets, &varda, &path)?;
+            }
             let env = merge_static_env(&config.env, &route_env, &BTreeMap::new());
             let varda_env_keys = union_keys(
                 untrusted_env_keys_if(&config.env, config.untrusted),
@@ -1119,7 +1197,10 @@ impl Config {
         }
 
         let Some(varda_path) = find_nearest_varda(project_path, routing_root) else {
-            let config = self.sandbox_config_by_name(&central_name);
+            let mut config = self.sandbox_config_by_name(&central_name);
+            if route.is_some_and(|route| route.untrusted && route.sandbox.is_some()) {
+                config.restrict_sandbox_secrets()?;
+            }
             let secrets = self.trusted_secrets_for(&config, agent)?;
             let env = merge_static_env(&config.env, &route_env, &BTreeMap::new());
             let varda_env_keys = union_keys(
@@ -1138,11 +1219,9 @@ impl Config {
             });
         };
 
-        let text = fs::read_to_string(&varda_path)
-            .with_context(|| format!("failed to read `.varda` at {}", varda_path.display()))?;
-        reject_varda_central_fields(&text, &varda_path)?;
-        let parsed: VardaFile = toml::from_str(&text)
-            .with_context(|| format!("failed to parse `.varda` at {}", varda_path.display()))?;
+        let parsed = read_varda_policy(&varda_path)?;
+        let baseline = self.trusted_secrets_for(&SandboxConfig::default(), agent)?;
+        let secrets = narrow_varda_secrets(&baseline, &parsed, &varda_path)?;
         let varda_dir = varda_path
             .parent()
             .map(Path::to_path_buf)
@@ -1150,18 +1229,9 @@ impl Config {
 
         match parsed.sandbox {
             VardaSandbox::Reference(name) => {
-                let config = self.sandbox_config_by_name(&name);
+                let mut config = self.sandbox_config_by_name(&name);
                 self.enforce_varda_primitive_floor(&config.primitive, &varda_path)?;
-                let baseline = self.trusted_secrets_for(&config, agent)?;
-                let secrets = if parsed.secrets.is_empty() {
-                    baseline
-                } else {
-                    crate::secrets::narrow_secrets(
-                        &baseline,
-                        &parsed.secrets,
-                        &format!("`.varda` at {}", varda_path.display()),
-                    )?
-                };
+                config.restrict_sandbox_secrets()?;
                 let env = merge_static_env(&config.env, &route_env, &BTreeMap::new());
                 let varda_env_keys = union_keys(
                     untrusted_env_keys_if(&config.env, config.untrusted),
@@ -1189,28 +1259,6 @@ impl Config {
                 }
                 self.enforce_egress_ceiling(&config.egress, &varda_path)?;
                 self.enforce_varda_env_floor(&config.env, &route_env, &varda_path)?;
-                // Hardening floor (#417): an inline `.varda` may only NARROW the
-                // trusted central `[secrets.*]` catalog (select names, restrict
-                // hosts) — never add a secret, and never re-scope a fnox run.
-                let baseline = self.trusted_secrets_for(&SandboxConfig::default(), agent)?;
-                let mut narrowing = parsed.secrets;
-                for (name, entry) in &config.secrets {
-                    if narrowing.insert(name.clone(), entry.clone()).is_some() {
-                        bail!(
-                            "`.varda` at {} declares secret '{name}' twice",
-                            varda_path.display()
-                        );
-                    }
-                }
-                let secrets = if narrowing.is_empty() {
-                    baseline
-                } else {
-                    crate::secrets::narrow_secrets(
-                        &baseline,
-                        &narrowing,
-                        &format!("`.varda` at {}", varda_path.display()),
-                    )?
-                };
                 let varda_mounts = self.harden_inline_varda_mounts(
                     &config.mounts,
                     project_path,
@@ -1272,16 +1320,12 @@ impl Config {
     /// Trusted secret catalog for a resolved sandbox: the central `[secrets.*]`
     /// merged with the sandbox's own. A fragment-sourced sandbox may not ADD
     /// secrets (mirrors the fragment credential refusal in the run path).
-    fn trusted_secrets_for(
+    pub(crate) fn trusted_secrets_for(
         &self,
         sandbox: &SandboxConfig,
         agent: Option<&AgentConfig>,
     ) -> Result<BTreeMap<String, crate::secrets::SecretConfig>> {
-        if sandbox.untrusted && !sandbox.secrets_scope.is_empty() {
-            bail!(
-                "fragment-sourced sandbox declares `secrets_scope`; set it in the trusted central config"
-            );
-        }
+        sandbox.check_secret_scope_origin()?;
         let mut secrets = self.secrets.clone();
         crate::secrets::merge_trusted_secrets(
             &mut secrets,
@@ -3587,7 +3631,7 @@ fn parse_central_config(path: &Path) -> Result<Config> {
     resolve_config_paths(path, &mut config)?;
     validate_include_pin_formats(&config)?;
     validate_trackers(&config.trackers)?;
-    validate_config_secrets(&config)?;
+    validate_config_secrets(&mut config)?;
 
     Ok(config)
 }
@@ -3642,7 +3686,7 @@ fn resolve_config_with_mode(path: &Path, mode: VerifyMode) -> Result<(Config, Ve
         .with_context(|| format!("config path {} has no parent", path.display()))?;
     let warnings = resolve_includes(config_dir, &mut config, mode)?;
     validate_trackers(&config.trackers)?;
-    validate_config_secrets(&config)?;
+    validate_config_secrets(&mut config)?;
     remove_legacy_codex_exec_args(&mut config);
     add_varda_project_dir_to_default_agents(&mut config);
     validate_requirements(&config)?;
@@ -6545,6 +6589,15 @@ command = "codex"
             assert!(error.to_string().contains("secrets_scope"));
         }
 
+        fs::write(root.join(VARDA_FILE), "sandbox = 'fragment'\n").unwrap();
+        for pin in [None, Some(("fragment", false))] {
+            let error = config
+                .resolve_sandbox_for_task(&root, &root, pin, None)
+                .unwrap_err();
+            assert!(error.to_string().contains("fragment-sourced sandbox"));
+            assert!(error.to_string().contains("secrets_scope"));
+        }
+
         config.sandboxes.get_mut("fragment").unwrap().untrusted = false;
         let resolved = config
             .resolve_sandbox_for(&root, &root, Some("fragment"))
@@ -6554,6 +6607,55 @@ command = "codex"
             resolved.config.secrets_scope.fnox_config.as_deref(),
             Some("/repo/fnox.toml")
         );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn repo_selected_sandbox_cannot_grant_sandbox_secrets_or_scope() {
+        let root = temp_dir("repo-selected-sandbox-secrets");
+        let mut config: Config = toml::from_str(&format!(
+            "{}\n[secrets.FEED]\nfnox = 'feed'\nhosts = ['pkg.example.com']\n\
+             [sandboxes.worker]\nprimitive = 'docker'\n\
+             [sandboxes.worker.secrets.EXTRA]\nfnox = 'extra'\nhosts = ['pkg.example.com']\n\
+             [sandboxes.worker.secrets_scope]\nfnox_config = '/host/worker.toml'\n",
+            minimal_config_toml()
+        ))
+        .unwrap();
+        config.routes[0].sandbox = Some("worker".into());
+
+        let routed = config.resolve_sandbox_for(&root, &root, None).unwrap();
+        assert!(routed.secrets.contains_key("EXTRA"));
+        assert!(!routed.config.secrets_scope.is_empty());
+
+        fs::write(root.join(VARDA_FILE), "sandbox = 'worker'\n").unwrap();
+        for pin in [None, Some(("worker", false))] {
+            let resolved = config
+                .resolve_sandbox_for_task(&root, &root, pin, None)
+                .unwrap();
+            assert_eq!(resolved.name, "worker");
+            assert!(resolved.secrets.contains_key("FEED"));
+            assert!(!resolved.secrets.contains_key("EXTRA"));
+            assert!(resolved.config.secrets.is_empty());
+            assert!(resolved.config.secrets_scope.is_empty());
+        }
+
+        fs::write(
+            root.join(VARDA_FILE),
+            "sandbox = 'worker'\n[secrets.EXTRA]\n",
+        )
+        .unwrap();
+        for pin in [None, Some(("worker", false))] {
+            let error = config
+                .resolve_sandbox_for_task(&root, &root, pin, None)
+                .unwrap_err();
+            assert!(error.to_string().contains("EXTRA"));
+        }
+
+        let operator = config
+            .resolve_sandbox_for_task(&root, &root, Some(("worker", true)), None)
+            .unwrap();
+        assert!(operator.secrets.contains_key("EXTRA"));
+        assert!(!operator.config.secrets_scope.is_empty());
         fs::remove_dir_all(&root).ok();
     }
 

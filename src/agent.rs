@@ -506,6 +506,7 @@ mod tests {
                     mother_project: None,
                     assignee: Some("codex".to_owned()),
                     sandbox: None,
+                    operator_secret_sandbox: None,
                     recap: None,
                     recaps: vec![],
                     plan: None,

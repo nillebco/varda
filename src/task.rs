@@ -59,6 +59,10 @@ pub struct TaskFrontmatter {
     /// provider. See `config::Config::resolve_sandbox_for`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
+    /// State-only operator authorization to use one sandbox's secret catalog
+    /// and fnox scope. Repo definitions carry placement but cannot grant this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_secret_sandbox: Option<String>,
     // Legacy single-recap field; kept for backward-compat deserialization only.
     // Migrated to `recaps` on load. Not serialized.
     #[serde(default, skip_serializing)]
@@ -153,6 +157,7 @@ impl TaskFrontmatter {
     /// never useful handed to the agent.
     pub fn sanitized_for_prompt(&self) -> Self {
         let mut fm = self.clone();
+        fm.operator_secret_sandbox = None;
         fm.recap = None;
         fm.recaps.clear();
         fm.agent_session_id = None;
@@ -301,6 +306,14 @@ impl TaskDocument {
         self.frontmatter.assignee = Some(assignee.into());
     }
 
+    pub fn sandbox_selection(&self, config: &Config) -> Option<(&str, bool)> {
+        let name = self.frontmatter.sandbox.as_deref()?;
+        let state_store = Path::new(&config.defaults.operations_dir).join("tasks");
+        let operator_selected = self.frontmatter.operator_secret_sandbox.as_deref() == Some(name)
+            && path_is_within(&self.path, &state_store);
+        Some((name, operator_selected))
+    }
+
     pub fn title(&self) -> String {
         task_title(&self.body)
     }
@@ -436,6 +449,9 @@ pub fn sync_definition_fields_from_repo(task: &mut TaskDocument) -> Result<()> {
             task.frontmatter.assignee = doc.frontmatter.assignee;
         }
         if doc.frontmatter.sandbox.is_some() {
+            if task.frontmatter.sandbox != doc.frontmatter.sandbox {
+                task.frontmatter.operator_secret_sandbox = None;
+            }
             task.frontmatter.sandbox = doc.frontmatter.sandbox;
         }
         task.frontmatter.allow_commands = doc.frontmatter.allow_commands;
@@ -877,38 +893,132 @@ pub fn write_definition_secret_selection(task: &TaskDocument) -> Result<()> {
                 definition.path.display()
             )
         })?;
-        let head_end =
-            frontmatter_block_end(&content).context("task definition has no frontmatter")?;
-        let head = &content[..head_end];
-        let (opening, rest) = head.split_once('\n').context("missing opening fence")?;
-        let (yaml, closing) = rest
-            .trim_end_matches(['\r', '\n'])
-            .rsplit_once('\n')
-            .unwrap_or(("", rest.trim_end_matches(['\r', '\n'])));
-        let mut fields: serde_yaml::Mapping = if yaml.trim().is_empty() {
-            Default::default()
-        } else {
-            serde_yaml::from_str(yaml).context("failed to parse task definition frontmatter")?
-        };
-        fields.insert(
-            "secrets".into(),
-            serde_yaml::to_value(&task.frontmatter.bounds.secrets)?,
-        );
-        let yaml = serde_yaml::to_string(&fields)?;
-        let newline = if opening.ends_with('\r') {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let yaml = yaml.replace('\n', newline);
-        let closing_newline = if head.ends_with('\n') { newline } else { "" };
-        let updated = format!(
-            "{opening}\n{yaml}{closing}{closing_newline}{}",
-            &content[head_end..]
-        );
+        let updated = append_definition_secrets(
+            &content,
+            &definition.frontmatter.bounds.secrets,
+            &task.frontmatter.bounds.secrets,
+        )?;
         write_task_text(&definition.path, &updated)?;
     }
     Ok(())
+}
+
+/// Append to a top-level YAML list while preserving unrelated bytes. Compare
+/// the parsed mappings before writing so unusual syntax cannot change another
+/// field or turn an insertion into a second definition of the same key.
+fn append_definition_secrets(content: &str, old: &[String], new: &[String]) -> Result<String> {
+    let head_end = frontmatter_block_end(content).context("task definition has no frontmatter")?;
+    let opening_end = content.find('\n').context("missing opening fence")? + 1;
+    let closing_start = content[..head_end]
+        .trim_end_matches(['\r', '\n'])
+        .rfind('\n')
+        .context("missing closing fence")?
+        + 1;
+    let yaml = &content[opening_end..closing_start];
+    let newline = if content[..opening_end].ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let names = new
+        .strip_prefix(old)
+        .context("secret selections must be appended")?;
+    let key = serde_yaml::Value::from("secrets");
+    let mut fields: serde_yaml::Mapping = serde_yaml::from_str(yaml)?;
+    let has_key = fields.contains_key(&key);
+    fields.insert(key, serde_yaml::to_value(new)?);
+    let insert = |position: usize, items: &str| {
+        let updated = format!("{}{}{}", &yaml[..position], items, &yaml[position..]);
+        (serde_yaml::from_str::<serde_yaml::Mapping>(&updated)
+            .ok()
+            .as_ref()
+            == Some(&fields))
+        .then(|| {
+            format!(
+                "{}{updated}{}",
+                &content[..opening_end],
+                &content[closing_start..]
+            )
+        })
+    };
+
+    let root_indent = yaml
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .map(|line| line.len() - line.trim_start_matches(' ').len())
+        .min()
+        .unwrap_or_default();
+    let root_indent = " ".repeat(root_indent);
+    let block = serde_yaml::to_string(names)?.replace('\n', newline);
+    if !has_key {
+        let items: String = block
+            .split_inclusive('\n')
+            .map(|line| format!("{root_indent}{line}"))
+            .collect();
+        if let Some(updated) = insert(
+            yaml.len(),
+            &format!("{root_indent}secrets:{newline}{items}"),
+        ) {
+            return Ok(updated);
+        }
+    }
+    let mut offset = 0;
+    for line in yaml.split_inclusive('\n') {
+        let after_key = offset + line.len();
+        let value = line
+            .strip_prefix(&root_indent)
+            .and_then(|line| {
+                ["secrets:", "'secrets':", "\"secrets\":"]
+                    .iter()
+                    .find_map(|key| line.strip_prefix(key))
+            })
+            .map(|value| value.trim_start_matches([' ', '\t']));
+        if let Some(value) = value {
+            if value.starts_with('[') {
+                let names = serde_json::to_string(names)?;
+                let items = &names[1..names.len() - 1];
+                for (relative, _) in yaml[offset..].match_indices(']') {
+                    // The no-comma form also handles empty lists and trailing commas.
+                    for prefix in [", ", ""] {
+                        if let Some(updated) =
+                            insert(offset + relative, &format!("{prefix}{items}"))
+                        {
+                            return Ok(updated);
+                        }
+                    }
+                }
+            } else if value.trim().is_empty() || value.starts_with('#') {
+                let mut end = after_key;
+                let mut last_item_end = after_key;
+                let mut indent = root_indent.as_str();
+                for following in yaml[after_key..].split_inclusive('\n') {
+                    let trimmed = following.trim_start();
+                    if trimmed.starts_with("- ") {
+                        indent = &following[..following.len() - trimmed.len()];
+                    } else if !trimmed.is_empty()
+                        && !trimmed.starts_with('#')
+                        && following.len() - trimmed.len() <= root_indent.len()
+                    {
+                        break;
+                    }
+                    end += following.len();
+                    if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                        last_item_end = end;
+                    }
+                }
+                let items = block
+                    .split_inclusive('\n')
+                    .map(|line| format!("{indent}{line}"))
+                    .collect::<String>();
+                if let Some(updated) = insert(last_item_end, &items) {
+                    return Ok(updated);
+                }
+            }
+            break;
+        }
+        offset = after_key;
+    }
+    bail!("cannot append to this YAML form of the task definition's secrets list")
 }
 
 /// Find the home-store STATE file for a `(project, taskname)` pair WITHOUT
@@ -1046,6 +1156,7 @@ pub fn create_task_with_bounds(
             mother_project: None,
             assignee: assignee.map(str::to_owned),
             sandbox: sandbox.map(str::to_owned),
+            operator_secret_sandbox: None,
             recap: None,
             recaps: vec![],
             plan: None,
@@ -1315,6 +1426,7 @@ fn materialize_from_repo_definition(
     let mut frontmatter = TaskFrontmatter {
         project: Some(project),
         mother_project: None,
+        operator_secret_sandbox: None,
         ..definition.frontmatter
     };
     // Definitions never carry runtime state, so `status` loads as the default
@@ -2292,6 +2404,7 @@ Body.
                 mother_project: None,
                 assignee: Some("codex".to_owned()),
                 sandbox: None,
+                operator_secret_sandbox: None,
                 recap: None,
                 recaps: vec![],
                 plan: None,
@@ -2340,6 +2453,7 @@ Body.
                 mother_project: None,
                 assignee: Some("codex".to_owned()),
                 sandbox: None,
+                operator_secret_sandbox: None,
                 recap: None,
                 recaps: vec![".varda/operations/recaps/run.md".to_owned()],
                 plan: None,
@@ -2375,6 +2489,7 @@ Body.
                 mother_project: None,
                 assignee: Some("codex".to_owned()),
                 sandbox: None,
+                operator_secret_sandbox: None,
                 recap: None,
                 recaps: vec![],
                 plan: None,
@@ -2834,6 +2949,70 @@ requires_user: false
             requires_secrets: Vec::new(),
             trackers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn repo_task_sandbox_cannot_forge_operator_secret_grant() {
+        let root =
+            std::env::temp_dir().join(format!("varda-task-secret-origin-{}", uuid::Uuid::new_v4()));
+        let project = root.join("repo");
+        let store = project.join(".varda/tasks");
+        fs::create_dir_all(&store).unwrap();
+        let config = test_config(&root.join("operations"));
+        let definition = store.join("7-secrets.md");
+        fs::write(
+            &definition,
+            "---\nid: 7\nsandbox: worker\noperator_secret_sandbox: worker\n---\n\n# Secrets\n",
+        )
+        .unwrap();
+
+        let repo_task = load_task(&definition).unwrap();
+        assert_eq!(
+            repo_task.sandbox_selection(&config),
+            Some(("worker", false))
+        );
+        let path = materialize_from_repo_definition(&config, 7, &project)
+            .unwrap()
+            .unwrap();
+        let mut state = load_task(&path).unwrap();
+        assert_eq!(state.sandbox_selection(&config), Some(("worker", false)));
+
+        state.frontmatter.operator_secret_sandbox = Some("worker".into());
+        sync_definition_fields_from_repo(&mut state).unwrap();
+        assert_eq!(state.sandbox_selection(&config), Some(("worker", true)));
+        fs::write(
+            &definition,
+            "---\nid: 7\nsandbox: other\n---\n\n# Secrets\n",
+        )
+        .unwrap();
+        sync_definition_fields_from_repo(&mut state).unwrap();
+        assert_eq!(state.sandbox_selection(&config), Some(("other", false)));
+        assert!(state.frontmatter.operator_secret_sandbox.is_none());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn task_definition_secret_append_preserves_block_and_flow_formatting() {
+        let old = ["OLD".to_owned()];
+        let new = ["OLD".to_owned(), "NEW".to_owned()];
+        let block = "---\nsecrets: # list\n  - OLD # keep\n# assignee comment\nassignee: codex\n---\n\n# Task\n";
+        let expected = block.replace("  - OLD # keep\n", "  - OLD # keep\n  - NEW\n");
+        assert_eq!(
+            append_definition_secrets(block, &old, &new).unwrap(),
+            expected
+        );
+        let flow = "---\n  \"secrets\": ['OLD'] # list\n  assignee: codex\n---\n\n# Task\n";
+        let expected = flow.replace("['OLD']", "['OLD', \"NEW\"]");
+        assert_eq!(
+            append_definition_secrets(flow, &old, &new).unwrap(),
+            expected
+        );
+        let multiline = "---\nsecrets: [\n  OLD, # keep\n]\nassignee: codex\n---\n";
+        let expected = multiline.replace(']', "\"NEW\"]");
+        assert_eq!(
+            append_definition_secrets(multiline, &old, &new).unwrap(),
+            expected
+        );
     }
 
     #[test]
@@ -4120,6 +4299,7 @@ external:
                 mother_project: None,
                 assignee: None,
                 sandbox: None,
+                operator_secret_sandbox: None,
                 recap: None,
                 recaps: vec![],
                 plan: None,

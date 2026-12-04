@@ -114,6 +114,19 @@ field in the task frontmatter. It composes with `--exec`, `--interactive`, and
 `--agent`. It does **not** relax the resident/orchestrate launch checks
 (`enforce_resident_launch` runs for `varda orchestrate`, not plain `task add`).
 
+### Selecting configured secrets (`--secret`)
+
+Use `varda task add --secret NAME` to select a secret by name. Repeat the flag
+to select multiple secrets. The task stores these names in its `secrets:` list
+and checks them against the effective catalog at creation, reuse, and launch.
+An absent or empty list gives the task no secrets.
+
+An operator's `--sandbox` pin can include that sandbox's secrets and fnox
+scope. A sandbox chosen by repo policy or a repo task definition uses the
+central and routed agent catalogs, subject to repo restrictions on names,
+hosts, and paths. This release adds configuration and host resolution for
+the credential injector. Request injection is a separate step.
+
 ### Per-launch egress (`--egress`)
 
 Add exact hosts to the selected sandbox's configured allow-list for one task:

@@ -1,22 +1,22 @@
 Credential injector 1/5: trusted secret configuration and host resolution
 
-Proposed branch: `feat/credential-injector-secrets` → `main`. The branch also carries the planning commits.
+Proposed branch `feat/credential-injector-secrets` → `main`. The branch also carries the planning commits.
 
 ## Problem
 
-The first iteration added a secret catalog but left the binary and test fixtures uncompilable. An included sandbox could supply the fnox scope for a centrally configured secret, and `task add --reuse --secret` could persist an invalid name. Some credentials also need to be minted on demand by a trusted host command.
+The credential injector needs a host-only catalog of stored and minted secrets with explicit task selection. Review found that an empty selection exposed the whole catalog, repo-selected sandboxes could bring in sandbox-specific secrets and fnox scope, and resolver commands could hang. Reusing a task could also rewrite definition comments and formatting.
 
 ## Change
 
-- Restore compilation and classify central-only secret fields in the fragment approval coverage test.
-- Merge trusted catalogs before applying repo host and path restrictions. Reject resolver or scope changes from repo policy or included fragments.
-- Validate `--secret` against the effective sandbox and routed agent before writing. Persist valid reuse selections in both task state and the repo definition when present.
-- Resolve through scoped fnox or a trusted host command on first use. Cache per task, refresh command results after an optional TTL, and zeroize resolver-owned values and output buffers. Resolver errors omit child output.
-- Add validated path prefixes for the proxy steps to enforce.
+- Add trusted central, agent, and sandbox secret configuration with exact hosts, optional path prefixes, header and injection mode. Repo policy can narrow the effective catalog. Sandbox-specific secrets and fnox scope require a trusted route, central default, or operator pin.
+- Accept `secrets:` frontmatter and repeatable `--secret` flags. An absent or empty selection grants zero secrets. Validate selection at creation, reuse, and launch. Reuse preserves the surrounding definition text for regular block and flow YAML lists and fails safely on unsupported forms such as aliased lists.
+- Resolve through scoped fnox or a trusted host command with a 30-second deadline per subprocess. Cache lazily in zeroizing memory and refresh command secrets after an optional TTL. Reject embedded CR, LF and NUL in resolved header values. Store canonical host names.
+- This step supplies configuration and host resolution. Request injection is planned for subsequent steps.
 
 ## Tests
 
-- `cargo check --all-targets` passed. Cargo ended with `Finished dev profile [unoptimized + debuginfo] target(s) in 2.40s`.
-- All 24 focused tests passed, including fake fnox, scoped bindings, command refresh, config narrowing and reused tasks.
-- A CLI smoke test selected an agent secret through a role, rejected a secret excluded by repo policy, and rejected a reuse typo without changing the saved task.
-- `cargo test` and `cargo test --bins` each reported 758 passed, 59 failed and 21 ignored. All 59 failures reported `Operation not permitted` when binding local TCP or Unix sockets. Run the full suites in a host environment that permits those test listeners.
+- `cargo check --all-targets` passed. Cargo ended with `Finished dev profile [unoptimized + debuginfo] target(s) in 1.65s`. The resolver is awaiting its production caller and generates dead-code warnings.
+- `cargo test --bins secrets` reported `30 passed; 0 failed`.
+- `cargo test --bins config` reported `176 passed; 0 failed` with `VARDA_HOME` set to a temporary directory.
+- `cargo test --bins task` reported `137 passed; 2 failed`. Both failures raised `Operation not permitted` when binding local TCP or Unix sockets. Rerunning with those two socket tests filtered out reported `137 passed; 0 failed`.
+- Independent agent cross-review completed. Run the full suite on the host.
