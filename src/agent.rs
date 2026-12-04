@@ -41,6 +41,8 @@ pub struct AgentRunRequest {
     /// TCP. When present, Varda exports it as `VARDA_MCP_ADDR` (and the port alone
     /// as `VARDA_MCP_PORT`). Mutually exclusive with `orchestration_socket_path`.
     pub orchestration_addr: Option<String>,
+    /// Workspace mailbox exposed only once the interactive host watcher is ready.
+    pub notification_outbox: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +143,18 @@ pub fn build_interactive_instructions() -> String {
 Read and follow all project instructions from CLAUDE.md, AGENTS.md, and copilot-instructions.md found in the project folder. When those files are present, Varda includes their contents below as Project instructions; treat them as mandatory task requirements.
 
 Help the user accomplish the task. Collaborate with them as you normally would in an interactive shell session: ask clarifying questions when needed, take actions, and report results conversationally. There is no time limit.
+
+If you are blocked waiting for the user (for a missing tool, credential, approval, or a decision only they can make), send one short explanation through `VARDA_NOTIFY_OUTBOX`. Use this only for blockers. Do not include secrets or add the outbox to your files touched. Publish one UTF-8 message by writing a temporary sibling file and renaming it over the outbox. Use this command in a POSIX shell.
+
+```sh
+if [ -n "${VARDA_NOTIFY_OUTBOX:-}" ]; then
+  tmp=$(mktemp "${VARDA_NOTIFY_OUTBOX}.XXXXXX") &&
+    printf '%s\n' 'Please enable the PR tool so I can open the pull request.' > "$tmp" &&
+    chmod 644 "$tmp" && mv -f -- "$tmp" "$VARDA_NOTIFY_OUTBOX"
+fi
+```
+
+In PowerShell, write with `[IO.File]::WriteAllText($tmp, $message)` to a unique sibling of `$env:VARDA_NOTIFY_OUTBOX` and publish with `Move-Item -LiteralPath $tmp -Destination $env:VARDA_NOTIFY_OUTBOX -Force`. The host sends the notification without an agent credential.
 
 Commit and push as the work calls for it, on your own initiative. Varda commits the files reported by the interpreter pass after the session ends, so leaving changes in the working tree is also fine. Keep any commit you make scoped to your own work and leave unrelated user changes untouched.
 
@@ -447,6 +461,7 @@ mod tests {
         let instructions = build_interactive_instructions();
 
         assert!(instructions.contains("interactive task session"));
+        assert!(instructions.contains("VARDA_NOTIFY_OUTBOX"));
         assert!(!instructions.contains("at most"));
         assert!(!instructions.contains("minutes."));
         assert!(!instructions.contains("Files touched"));
@@ -529,6 +544,7 @@ mod tests {
                 resume_command: None,
                 orchestration_socket_path: None,
                 orchestration_addr: None,
+                notification_outbox: None,
             })
             .await
             .expect("fake agent should return a result");

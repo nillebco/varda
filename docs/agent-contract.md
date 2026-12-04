@@ -39,6 +39,38 @@ agent_session_log: /home/user/.varda/operations/runs/2f6f0f2c-7ad9-4d78-b5b6-66a
 
 Varda writes these fields before launching the agent, so an interrupted runner still leaves a resumable run pointer on the task. For Claude Code runs, Varda also records the discovered Claude transcript as `external_session_id` and `external_session_log` inside the session log when it can match the generated Claude JSONL file. While the agent runs, stdout and stderr are streamed into the session log instead of being buffered until process exit. If the agent process fails or times out, the synthetic failure recap includes the session ID and a link to that log file. Timeout recaps also ask for the unfinished work to be delegated to a Varda long-running runner task and record `long_running_task_requested=true` in the session log.
 
+## Interactive blocker notifications
+
+During an interactive run, Varda exports `VARDA_NOTIFY_OUTBOX`, the path to a
+session-specific mailbox under the writable project mount's `.varda-notify/`
+directory. The agent can publish one UTF-8 blocker message while waiting for
+the operator. Use a single line and keep credentials out of the message.
+Publishing requires only file access, and works whether orchestration is
+enabled or disabled. Add `.varda-notify/` to the project's ignore rules.
+
+In a POSIX shell, write to a temporary sibling, make it host-readable, and
+rename it over the mailbox.
+
+```sh
+tmp=$(mktemp "${VARDA_NOTIFY_OUTBOX:?}.XXXXXX") &&
+  printf '%s\n' 'Please enable the PR tool so I can open the pull request.' > "$tmp" &&
+  chmod 644 "$tmp" && mv -f -- "$tmp" "$VARDA_NOTIFY_OUTBOX"
+```
+
+In PowerShell, write the message with `[IO.File]::WriteAllText($tmp, $message)`
+to a unique sibling and publish it with
+`Move-Item -LiteralPath $tmp -Destination $env:VARDA_NOTIFY_OUTBOX -Force`.
+
+The host polls roughly once per second and delivers at most one notification
+per session every 30 seconds. New messages replace any pending message during
+the cooldown. Varda discards messages still cooling down when the session
+ends. It accepts regular, single-link files up to 4 KiB, strips control
+characters, and caps notifications at 500 characters. Each accepted message gets
+a `runs/<uuid>.notification.json` record with the task path and session ID.
+Publishing a notification leaves the task status and interactive session as
+they were. See [notification configuration](configuration.md#interactive-notifications)
+for host delivery options.
+
 # Execution bounds (cooperative, not a hard kill)
 
 Older Varda wrapped each non-interactive run in a single `timeout_seconds` (600 s)

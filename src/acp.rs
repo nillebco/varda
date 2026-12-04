@@ -380,6 +380,7 @@ impl AcpSubprocessClient {
             task_path: &request.task_path,
             task_id: request.frontmatter.id,
             credentials: self.credentials.as_ref(),
+            session_log_path: request.session_log_path.as_deref(),
         };
         let session = self
             .sandbox
@@ -458,6 +459,7 @@ impl AcpSubprocessClient {
         let mut command_builder = Command::new(&spec.program);
         command_builder
             .args(&spec.args)
+            .env_remove(crate::notify::OUTBOX_ENV)
             .envs(&spec.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -684,6 +686,7 @@ impl AcpSubprocessClient {
             let mut command_builder = Command::new(&interactive_cmd);
             command_builder
                 .args(&interactive_args)
+                .env_remove(crate::notify::OUTBOX_ENV)
                 .envs(env)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
@@ -764,6 +767,7 @@ impl AcpSubprocessClient {
             let mut command_builder = Command::new(&interactive_cmd);
             command_builder
                 .args(&interactive_args)
+                .env_remove(crate::notify::OUTBOX_ENV)
                 .envs(env)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
@@ -823,6 +827,7 @@ impl AcpSubprocessClient {
         let mut command_builder = Command::new(&command);
         command_builder
             .args(&args)
+            .env_remove(crate::notify::OUTBOX_ENV)
             .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -950,6 +955,7 @@ impl AcpSubprocessClient {
             task_path: &request.task_path,
             task_id: request.frontmatter.id,
             credentials: self.credentials.as_ref(),
+            session_log_path: request.session_log_path.as_deref(),
         };
         let session = self
             .sandbox
@@ -1035,6 +1041,7 @@ impl AcpSubprocessClient {
         let mut command_builder = Command::new(&launch.program);
         command_builder
             .args(&launch.args)
+            .env_remove(crate::notify::OUTBOX_ENV)
             .envs(&launch.env)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -1168,6 +1175,7 @@ impl AcpSubprocessClient {
             task_path: &request.task_path,
             task_id: request.frontmatter.id,
             credentials: self.credentials.as_ref(),
+            session_log_path: request.session_log_path.as_deref(),
         };
         let session = self
             .sandbox
@@ -1219,6 +1227,7 @@ impl AcpSubprocessClient {
         let mut command_builder = Command::new(&launch.program);
         command_builder
             .args(&launch.args)
+            .env_remove(crate::notify::OUTBOX_ENV)
             .envs(&launch.env)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -2014,6 +2023,10 @@ fn env_for_request(
             .iter()
             .map(|(key, value)| (key.clone(), expand_env_value(value, request))),
     );
+    out.remove(crate::notify::OUTBOX_ENV);
+    if request.interactive && let Some(path) = request.notification_outbox.as_deref() {
+        out.insert(crate::notify::OUTBOX_ENV.to_owned(), path.display().to_string());
+    }
     // M8-transport: expose the per-session MCP broker to the sandboxed agent. A
     // `local`/`docker` guest reaches it through the bind-mounted Unix socket
     // (`VARDA_MCP_SOCKET`); an own-kernel microVM guest (microsandbox) cannot
@@ -2098,7 +2111,7 @@ fn claude_project_dir(session_root: &Path, project: &str) -> Option<PathBuf> {
     Some(session_root.join(".claude/projects").join(slug))
 }
 
-fn append_session_log(path: &str, content: &str) -> Result<()> {
+pub(crate) fn append_session_log(path: &str, content: &str) -> Result<()> {
     use std::io::Write;
 
     let path = std::path::Path::new(path);
@@ -2371,6 +2384,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("echo", &config);
 
@@ -2410,6 +2424,7 @@ mod tests {
                 resume_command: None,
                 orchestration_socket_path: None,
                 orchestration_addr: None,
+                notification_outbox: None,
             })
             .await
             .expect("subprocess should echo prompt");
@@ -2439,6 +2454,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("resume-test", &config);
         let mut request = docker_request("/tmp", "resume-session");
@@ -2476,6 +2492,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("resume-settings-test", &config);
         let log_dir = std::env::temp_dir().join(format!(
@@ -2539,6 +2556,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("resume-settings-space-test", &config);
         let log_dir = std::env::temp_dir().join(format!(
@@ -2592,6 +2610,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("resume-redact-test", &config);
         let log_dir = std::env::temp_dir().join(format!(
@@ -2663,6 +2682,7 @@ mod tests {
             resume_command: None,
             orchestration_socket_path: None,
             orchestration_addr: None,
+            notification_outbox: None,
         }
     }
 
@@ -2694,6 +2714,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let sandbox_config = crate::config::SandboxConfig {
             image: Some("busybox:latest".to_owned()),
@@ -2736,6 +2757,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let sandbox_config = crate::config::SandboxConfig {
             image: Some(image.to_owned()),
@@ -2896,6 +2918,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let provider = std::sync::Arc::new(
             crate::sandbox::DockerProvider::from_config(
@@ -3054,6 +3077,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let sandbox_config = crate::config::SandboxConfig {
             image: Some("busybox:latest".to_owned()),
@@ -3106,6 +3130,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let sandbox_config = crate::config::SandboxConfig {
             image: Some(image.to_owned()),
@@ -3202,6 +3227,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("shell", &config);
 
@@ -3241,6 +3267,7 @@ mod tests {
                 resume_command: None,
                 orchestration_socket_path: None,
                 orchestration_addr: None,
+                notification_outbox: None,
             })
             .await
             .expect("interpreter subprocess should run");
@@ -3283,6 +3310,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("shell", &config);
 
@@ -3322,6 +3350,7 @@ mod tests {
                 resume_command: None,
                 orchestration_socket_path: None,
                 orchestration_addr: None,
+                notification_outbox: None,
             })
             .await
             .expect("subprocess should run");
@@ -3360,6 +3389,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("shell", &config);
 
@@ -3399,6 +3429,7 @@ mod tests {
                 resume_command: None,
                 orchestration_socket_path: None,
                 orchestration_addr: None,
+                notification_outbox: None,
             })
             .await
             .expect_err("non-zero exit with empty stderr should still fail");
@@ -3437,6 +3468,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("shell", &config);
 
@@ -3476,6 +3508,7 @@ mod tests {
                 resume_command: None,
                 orchestration_socket_path: None,
                 orchestration_addr: None,
+                notification_outbox: None,
             })
             .await
             .expect("subprocess should run");
@@ -3525,6 +3558,7 @@ mod tests {
             resume_command: None,
             orchestration_socket_path: None,
             orchestration_addr: None,
+            notification_outbox: None,
         };
 
         let args = args_for_request(
@@ -3589,6 +3623,7 @@ mod tests {
             resume_command: None,
             orchestration_socket_path: None,
             orchestration_addr: None,
+            notification_outbox: None,
         };
 
         let args = args_for_request(
@@ -3669,6 +3704,7 @@ mod tests {
             ),
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("claude", &config);
         let request = sample_request("claude", "/work/project");
@@ -3708,6 +3744,7 @@ mod tests {
             ),
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("claude", &config);
         let request = sample_request("claude", "/Users/John Doe/project");
@@ -3765,6 +3802,7 @@ mod tests {
             ),
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("claude", &config);
         let request = sample_request("claude", "/work/project");
@@ -3811,6 +3849,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("claude", &config);
         let request = sample_request("claude", "/work/project");
@@ -4012,6 +4051,7 @@ mod tests {
             resume_command: None,
             orchestration_socket_path: None,
             orchestration_addr: None,
+            notification_outbox: None,
         }
     }
 
@@ -4047,6 +4087,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         }
     }
 

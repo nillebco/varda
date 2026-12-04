@@ -413,6 +413,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
             secrets: BTreeMap::new(),
         }
     }
@@ -461,6 +462,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         }
     }
@@ -568,6 +570,7 @@ mod tests {
                         resume_command_template: None,
                         interpreter_agent: None,
                         skip_recap: false,
+                        harness: None,
                     },
                 ),
                 (
@@ -590,6 +593,7 @@ mod tests {
                         resume_command_template: None,
                         interpreter_agent: None,
                         skip_recap: false,
+                        harness: None,
                     },
                 ),
             ]),
@@ -600,6 +604,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -662,6 +667,7 @@ mod tests {
                         resume_command_template: None,
                         interpreter_agent: None,
                         skip_recap: false,
+                        harness: None,
                     },
                 ),
                 (
@@ -684,6 +690,7 @@ mod tests {
                         resume_command_template: None,
                         interpreter_agent: None,
                         skip_recap: false,
+                        harness: None,
                     },
                 ),
                 (
@@ -706,6 +713,7 @@ mod tests {
                         resume_command_template: None,
                         interpreter_agent: None,
                         skip_recap: false,
+                        harness: None,
                     },
                 ),
             ]),
@@ -716,6 +724,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -772,6 +781,7 @@ mod tests {
                     resume_command_template: None,
                     interpreter_agent: None,
                     skip_recap: false,
+                    harness: None,
                 },
             )]),
             roles: BTreeMap::new(),
@@ -781,6 +791,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -831,6 +842,7 @@ mod tests {
                         resume_command_template: None,
                         interpreter_agent: None,
                         skip_recap: false,
+                        harness: None,
                     },
                 ),
                 (
@@ -853,6 +865,7 @@ mod tests {
                         resume_command_template: None,
                         interpreter_agent: None,
                         skip_recap: false,
+                        harness: None,
                     },
                 ),
             ]),
@@ -863,6 +876,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
         let task = TaskDocument {
@@ -939,6 +953,7 @@ mod tests {
                         resume_command_template: None,
                         interpreter_agent: None,
                         skip_recap: false,
+                        harness: None,
                     },
                 ),
                 (
@@ -961,6 +976,7 @@ mod tests {
                         resume_command_template: None,
                         interpreter_agent: None,
                         skip_recap: false,
+                        harness: None,
                     },
                 ),
             ]),
@@ -971,6 +987,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
         let task = TaskDocument {

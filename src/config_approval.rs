@@ -630,6 +630,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         }
     }
 
@@ -779,6 +780,8 @@ mod tests {
             "skip_recap",
             // Included agents cannot contribute injector secrets.
             "secrets",
+            // Included agents cannot set `harness` (refused at fragment load).
+            "harness",
         ];
 
         const CREDENTIAL_CAPABILITY_BEARING: &[&str] = &[
