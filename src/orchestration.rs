@@ -47,6 +47,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use crate::agent::{parse_blocked_commands, parse_files_touched};
+use crate::config::MaxSeconds;
 use crate::git::{self, WorkerCheckout, WorkerHarvest};
 use crate::task::TaskStatus;
 
@@ -682,6 +683,14 @@ pub const SET_TASK_STATUS_TOOL: &str = "set_task_status";
 /// consumes no fan-out and no child budget: recording a finding must be cheap
 /// enough that an agent never weighs it against doing its actual work.
 pub const CREATE_TASK_TOOL: &str = "create_task";
+/// Re-pin a task's assignee/sandbox, re-bound it, or append to its brief, written
+/// through to the repo DEFINITION and the operations copy (task #1579). Scoped to
+/// the caller's lineage (or, for the root, its project); never widens isolation
+/// beyond the orchestration policy and central config.
+pub const UPDATE_TASK_TOOL: &str = "update_task";
+/// Upper bound on one `update_task` body addendum, so a runaway resident cannot
+/// balloon a committed task definition.
+const MAX_BODY_ADDENDUM_BYTES: usize = 16 * 1024;
 
 /// Tool error returned by `await_subtask*`/`subtask_result` when no collect
 /// channel is wired ([`NoSubtaskResults`]): the pre-collect stub semantics,
@@ -837,6 +846,36 @@ pub struct CreatedTask {
     pub slug: String,
 }
 
+/// One `update_task` request (task #1579). Every field is optional; an unset
+/// field is left alone. Only the cooperative bounds are offered — never `egress`,
+/// `mounts`, or `secrets`, which widen isolation and stay operator-only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskUpdate {
+    pub assignee: Option<String>,
+    pub sandbox: Option<String>,
+    pub idle_timeout: Option<u64>,
+    pub max_seconds: Option<MaxSeconds>,
+    pub max_continuations: Option<u32>,
+    pub max_tool_calls: Option<u64>,
+    /// Text appended to the task's brief (the DEFINITION body when one exists).
+    pub body_addendum: Option<String>,
+}
+
+impl TaskUpdate {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// Result of `update_task`: which fields were written and whether the repo
+/// DEFINITION was updated alongside the operations copy. No host paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UpdatedTask {
+    pub id: u64,
+    pub updated: Vec<String>,
+    pub definition_updated: bool,
+}
+
 /// Host-side seam the task control-plane tools read/write through. The
 /// broker never touches `~/.varda` itself — it calls this trait, and the run
 /// path injects a concrete impl (`main::VardaTaskControlPlane`) that wraps
@@ -869,6 +908,21 @@ pub trait TaskControlPlane: Send + Sync {
         sandbox: Option<&str>,
         status: TaskStatus,
     ) -> Result<CreatedTask, String>;
+    /// Apply `update` to task `id` in `project_path`, writing DEFINITION-owned
+    /// fields and the body addendum through to the repo definition (task
+    /// #1579). Callers MUST have already authorized the caller and checked the
+    /// orchestration policy (see [`SpawnBroker::update_task`]); implementations
+    /// still enforce what only the host knows (headless-capable agent, a
+    /// configured and centrally declared sandbox, not running). Default:
+    /// unavailable.
+    fn update_task(
+        &self,
+        _project_path: &Path,
+        _id: u64,
+        _update: &TaskUpdate,
+    ) -> Result<UpdatedTask, String> {
+        Err(RESULTS_UNAVAILABLE.to_owned())
+    }
 }
 
 /// Default control-plane seam: no host wiring. Used until the run path
@@ -1604,6 +1658,94 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
             .create_task(project, title, body, assignee, sandbox, status)
     }
 
+    /// `update_task` (task #1579): re-pin, re-bound, or extend the brief of a
+    /// task. Gates, all hard errors:
+    ///
+    /// 1. Lineage — the caller must be the ROOT of this spawn tree (then any task
+    ///    in its project, which the control plane scopes), or `id` must be one of
+    ///    the caller's own descendants. A worker cannot re-pin itself or a
+    ///    sibling.
+    /// 2. Policy — a requested assignee/sandbox must pass the SAME
+    ///    `allow_*`/`deny_*` lists a spawn does, so the resident can never move a
+    ///    task to `local` (denied by default) or any sandbox the operator denied.
+    /// 3. Host — the control plane re-checks the agent is headless-capable, the
+    ///    sandbox is centrally declared (not from an untrusted fragment), and the
+    ///    task is not running; it never records an operator secret grant.
+    fn update_task(&self, parent_id: &str, id: u64, update: &TaskUpdate) -> Result<UpdatedTask, String> {
+        let project = self
+            .task_control_plane_project
+            .as_ref()
+            .ok_or_else(|| RESULTS_UNAVAILABLE.to_owned())?;
+        if update.is_empty() {
+            return Err("update_task: nothing to update".to_owned());
+        }
+        if !self.caller_may_manage(parent_id, &id.to_string()) {
+            return Err(format!(
+                "update_task denied: task '{id}' is not in caller '{parent_id}'s lineage \
+                 (only the root/orchestrator may update any task in its project)"
+            ));
+        }
+        if let Some(agent) = update.assignee.as_deref()
+            && !list_allows(&self.policy.allow_agents, &self.policy.deny_agents, agent)
+        {
+            return Err(format!("update_task denied: {}", SpawnDenied::AgentNotAllowed {
+                agent: agent.to_owned(),
+            }));
+        }
+        if let Some(sandbox) = update.sandbox.as_deref()
+            && !list_allows(&self.policy.allow_sandboxes, &self.policy.deny_sandboxes, sandbox)
+        {
+            return Err(format!("update_task denied: {}", SpawnDenied::SandboxNotAllowed {
+                sandbox: sandbox.to_owned(),
+            }));
+        }
+        if update
+            .body_addendum
+            .as_ref()
+            .is_some_and(|text| text.len() > MAX_BODY_ADDENDUM_BYTES)
+        {
+            return Err(format!(
+                "update_task denied: body_addendum exceeds {MAX_BODY_ADDENDUM_BYTES} bytes"
+            ));
+        }
+        self.task_control_plane.update_task(project, id, update)
+    }
+
+    /// Whether `caller_id` is the ROOT of this broker's spawn tree (registered at
+    /// depth 0 — the resident).
+    fn caller_is_root(&self, caller_id: &str) -> bool {
+        self.state
+            .0
+            .lock()
+            .expect("spawn state mutex poisoned")
+            .depths
+            .get(caller_id)
+            .is_some_and(|depth| *depth == 0)
+    }
+
+    /// Whether `target_id` descends from `caller_id` in the recorded spawn tree
+    /// (child, grandchild, ...). Never true for `caller_id` itself. Bounded by the
+    /// tree size, so a corrupted (cyclic) map cannot loop forever.
+    fn is_descendant(&self, caller_id: &str, target_id: &str) -> bool {
+        let state = self.state.0.lock().expect("spawn state mutex poisoned");
+        let mut current = target_id;
+        for _ in 0..=state.child_parent.len() {
+            match state.child_parent.get(current) {
+                Some(parent) if parent == caller_id => return true,
+                Some(parent) => current = parent,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Lineage gate for the host-side subtask tools: the root may act on any task
+    /// in its project (the control plane / host seam scopes it), anyone else only
+    /// on its own descendants.
+    fn caller_may_manage(&self, caller_id: &str, target_id: &str) -> bool {
+        self.caller_is_root(caller_id) || self.is_descendant(caller_id, target_id)
+    }
+
     /// Whether `caller_id` may settle `target_id`'s status: either the same
     /// id (self-close), or `caller_id` is the ROOT/orchestrator of this
     /// broker's spawn tree — registered at depth 0 in
@@ -1612,16 +1754,7 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
     /// resident is by construction the only depth-0/unspawned caller for a
     /// given project's broker).
     fn caller_may_settle(&self, caller_id: &str, target_id: u64) -> bool {
-        if caller_id.parse::<u64>().ok() == Some(target_id) {
-            return true;
-        }
-        self.state
-            .0
-            .lock()
-            .expect("spawn state mutex poisoned")
-            .depths
-            .get(caller_id)
-            .is_some_and(|depth| *depth == 0)
+        caller_id.parse::<u64>().ok() == Some(target_id) || self.caller_is_root(caller_id)
     }
 
     /// The MCP `tools/list` manifest: the launch side (`run_subtask`), the
@@ -1652,7 +1785,8 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
                 {"name": LIST_TASKS_TOOL, "description": "List YOUR OWN project's tasks: [{id, slug, status, title, assignee}]. Host-mediated; never crosses into another project. Use this (or `.varda/tasks/*.md` in the workspace) to discover work — there is no GitHub egress and no `varda` CLI inside the box.", "inputSchema": {"type": "object", "properties": {"status": {"type": "string", "description": "Optional status filter: backlog, ready, running, review, needs_user, failed, or done."}}}},
                 {"name": GET_TASK_TOOL, "description": "Read one of your project's tasks by id: {id, slug, status, title, assignee, body}. Returns not-found for any id outside your own project (cross-project ids are never distinguishable from unknown ones).", "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer", "description": "Numeric task id."}}}},
                 {"name": SET_TASK_STATUS_TOOL, "description": "Close out a task once it is finished: set its status to done, needs_user, or failed. Allowed for the caller's own task id; if the caller is the root/orchestrator of this run, also allowed for any task in its project — an ordinary spawned worker stays self-only. Only from 'running' — a task in 'review' is a human-only gate and cannot be self-marked done, even by the root.", "inputSchema": {"type": "object", "required": ["id", "status"], "properties": {"id": {"type": "integer", "description": "The caller's own task id, or (if the caller is the root/orchestrator) any task id in its project."}, "status": {"type": "string", "enum": ["done", "needs_user", "failed"]}}}},
-                {"name": CREATE_TASK_TOOL, "description": "File a NEW task on YOUR OWN project's board WITHOUT launching it. Use this to record a finding, defect, or follow-up discovered mid-run (instead of burying it in a recap or handing it to a human in prose), or as step one of launching new work: create_task, then run_subtask on the returned id. Consumes no fan-out and no child budget. Always lands in your own project (there is no project argument); status is always backlog (default) or ready, never running or a terminal status. Returns {id, slug}.", "inputSchema": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string", "description": "Short task title/name."}, "body": {"type": "string", "description": "Full task body/description — the finding, in full."}, "assignee": {"type": "string", "description": "Optional suggested assignee."}, "sandbox": {"type": "string", "description": "Optional suggested sandbox name."}, "status": {"type": "string", "enum": ["backlog", "ready"], "description": "Initial status; defaults to backlog."}}}}
+                {"name": CREATE_TASK_TOOL, "description": "File a NEW task on YOUR OWN project's board WITHOUT launching it. Use this to record a finding, defect, or follow-up discovered mid-run (instead of burying it in a recap or handing it to a human in prose), or as step one of launching new work: create_task, then run_subtask on the returned id. Consumes no fan-out and no child budget. Always lands in your own project (there is no project argument); status is always backlog (default) or ready, never running or a terminal status. Returns {id, slug}.", "inputSchema": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string", "description": "Short task title/name."}, "body": {"type": "string", "description": "Full task body/description — the finding, in full."}, "assignee": {"type": "string", "description": "Optional suggested assignee."}, "sandbox": {"type": "string", "description": "Optional suggested sandbox name."}, "status": {"type": "string", "enum": ["backlog", "ready"], "description": "Initial status; defaults to backlog."}}}},
+                {"name": UPDATE_TASK_TOOL, "description": "Update a task in your lineage (or, as the root/orchestrator, any task in your project) so the next dispatch picks it up: re-pin its assignee (must be a headless-capable agent) or sandbox (a centrally configured sandbox the orchestration policy allows; never 'local'), set its cooperative bounds, and/or append text to its brief. Written through to the repo definition and the operations copy, so it is not reverted at dispatch. Refused while the task is running for a sandbox change. Returns {id, updated, definition_updated}.", "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer", "description": "Numeric task id."}, "assignee": {"type": "string"}, "sandbox": {"type": "string"}, "idle_timeout": {"type": "integer", "minimum": 1, "description": "Seconds without output before the run is idle-stopped."}, "max_seconds": {"description": "Soft total ceiling in seconds, or \"none\".", "anyOf": [{"type": "integer", "minimum": 1}, {"type": "string", "enum": ["none"]}]}, "max_continuations": {"type": "integer", "minimum": 0}, "max_tool_calls": {"type": "integer", "minimum": 1}, "body_addendum": {"type": "string", "description": "Text appended to the task's brief."}}}}
             ]
         })
     }
@@ -1917,9 +2051,69 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
                     Err(error) => rpc_result(id, tool_text(&error, true)),
                 }
             }
+            UPDATE_TASK_TOOL => {
+                let Some(task_id) = args.get("id").and_then(Value::as_u64) else {
+                    return rpc_error(id, -32602, "update_task requires an integer `id`");
+                };
+                let update = match parse_task_update(&args) {
+                    Ok(update) => update,
+                    Err(error) => return rpc_error(id, -32602, &error),
+                };
+                match self.update_task(parent_id, task_id, &update) {
+                    Ok(updated) => rpc_result(id, tool_text(&json!(updated).to_string(), false)),
+                    Err(error) => rpc_result(id, tool_text(&error, true)),
+                }
+            }
             other => rpc_error(id, -32601, &format!("unknown tool: {other}")),
         }
     }
+}
+
+/// Parse `update_task` arguments into a [`TaskUpdate`]. A present-but-invalid
+/// field is an error (never silently dropped); bounds must be positive, except
+/// `max_continuations` (0 = auto-resume off) and `max_seconds: "none"`.
+fn parse_task_update(args: &Value) -> Result<TaskUpdate, String> {
+    fn positive(args: &Value, key: &str) -> Result<Option<u64>, String> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => match value.as_u64() {
+                Some(n) if n > 0 => Ok(Some(n)),
+                _ => Err(format!("update_task: `{key}` must be a positive integer")),
+            },
+        }
+    }
+    let max_seconds = match args.get("max_seconds") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(keyword)) if keyword == "none" => {
+            Some(MaxSeconds::Keyword("none".to_owned()))
+        }
+        Some(value) => match value.as_u64() {
+            Some(n) if n > 0 => Some(MaxSeconds::Seconds(n)),
+            _ => {
+                return Err(
+                    "update_task: `max_seconds` must be a positive integer or \"none\"".to_owned(),
+                );
+            }
+        },
+    };
+    let max_continuations = match args.get("max_continuations") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or("update_task: `max_continuations` must be a non-negative integer")?,
+        ),
+    };
+    Ok(TaskUpdate {
+        assignee: str_arg(args, "assignee"),
+        sandbox: str_arg(args, "sandbox"),
+        idle_timeout: positive(args, "idle_timeout")?,
+        max_seconds,
+        max_continuations,
+        max_tool_calls: positive(args, "max_tool_calls")?,
+        body_addendum: str_arg(args, "body_addendum").filter(|text| !text.trim().is_empty()),
+    })
 }
 
 fn str_arg(args: &Value, key: &str) -> Option<String> {
@@ -2603,7 +2797,8 @@ deny_sandboxes = ["local"]
                 LIST_TASKS_TOOL,
                 GET_TASK_TOOL,
                 SET_TASK_STATUS_TOOL,
-                CREATE_TASK_TOOL
+                CREATE_TASK_TOOL,
+                UPDATE_TASK_TOOL
             ]
         );
         // #645: the combined create+run tool is gone; creation and launch are
@@ -3310,6 +3505,8 @@ deny_sandboxes = ["local"]
         /// tests can assert what actually reached the control plane without
         /// touching the filesystem.
         created: Mutex<Vec<(String, String, String)>>,
+        /// `update_task` calls that reached the host seam: `(project, id, update)`.
+        updated: Arc<Mutex<Vec<(String, u64, TaskUpdate)>>>,
     }
 
     impl StubControlPlane {
@@ -3317,6 +3514,7 @@ deny_sandboxes = ["local"]
             Self {
                 tasks: BTreeMap::new(),
                 created: Mutex::new(Vec::new()),
+                updated: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -3380,6 +3578,27 @@ deny_sandboxes = ["local"]
             Ok(CreatedTask {
                 id,
                 slug: title.to_owned(),
+            })
+        }
+
+        fn update_task(
+            &self,
+            project_path: &Path,
+            id: u64,
+            update: &TaskUpdate,
+        ) -> Result<UpdatedTask, String> {
+            let project = project_path.display().to_string();
+            if !self.tasks.contains_key(&(project.clone(), id)) {
+                return Err(format!("task '{id}' not found in this project"));
+            }
+            self.updated
+                .lock()
+                .expect("stub mutex poisoned")
+                .push((project, id, update.clone()));
+            Ok(UpdatedTask {
+                id,
+                updated: vec!["stub".to_owned()],
+                definition_updated: true,
             })
         }
     }
@@ -3668,5 +3887,167 @@ deny_sandboxes = ["local"]
                     "params": {"name": CREATE_TASK_TOOL, "arguments": {}}}),
         );
         assert_eq!(resp["error"]["code"], json!(-32602));
+    }
+
+    // --- update_task (task #1579) ----------------------------------------
+
+    fn update_plane() -> (StubControlPlane, Arc<Mutex<Vec<(String, u64, TaskUpdate)>>>) {
+        let plane = StubControlPlane::new()
+            .with_task("/proj/a", task_detail(1, TaskStatus::Running))
+            .with_task("/proj/a", task_detail(10, TaskStatus::Failed))
+            .with_task("/proj/a", task_detail(11, TaskStatus::Ready))
+            .with_task("/proj/a", task_detail(12, TaskStatus::Ready))
+            .with_task("/proj/b", task_detail(99, TaskStatus::Ready));
+        let updated = plane.updated.clone();
+        (plane, updated)
+    }
+
+    fn sandbox_update(name: &str) -> TaskUpdate {
+        TaskUpdate {
+            sandbox: Some(name.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn update_task_root_may_update_any_task_in_its_project_but_not_another() {
+        let (plane, updated) = update_plane();
+        let broker = SpawnBroker::new(base_policy(), "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        let update = TaskUpdate {
+            max_tool_calls: Some(500),
+            ..Default::default()
+        };
+        // Never spawned in this session, but in the root's project: allowed.
+        let result = broker.update_task("1", 11, &update).expect("root may update");
+        assert_eq!(result.id, 11);
+        // A real id from another project never reaches a write.
+        let err = broker.update_task("1", 99, &update).unwrap_err();
+        assert!(err.contains("not found"), "got {err}");
+        let calls = updated.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "/proj/a");
+        assert_eq!(calls[0].1, 11);
+    }
+
+    #[test]
+    fn update_task_refuses_a_task_outside_a_workers_lineage() {
+        let (plane, updated) = update_plane();
+        let broker = SpawnBroker::new(base_policy(), "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        let worker = broker.run_subtask("1", "10").expect("spawn worker");
+        let grandchild = broker.run_subtask(&worker, "11").expect("spawn grandchild");
+        let update = TaskUpdate {
+            idle_timeout: Some(600),
+            ..Default::default()
+        };
+        // A worker may update its own descendant...
+        broker
+            .update_task(&worker, grandchild.parse().unwrap(), &update)
+            .expect("descendant is in lineage");
+        // ...but not a sibling/unrelated task, itself, or its parent.
+        for target in [12, 10, 1] {
+            let err = broker.update_task(&worker, target, &update).unwrap_err();
+            assert!(err.contains("lineage"), "target {target}: {err}");
+        }
+        assert_eq!(updated.lock().unwrap().len(), 1, "denials never reach the host");
+    }
+
+    #[test]
+    fn update_task_sandbox_respects_the_orchestration_policy() {
+        let (plane, updated) = update_plane();
+        let policy = OrchestrationPolicy {
+            allow_sandboxes: vec!["worker".to_owned()],
+            ..base_policy()
+        };
+        let broker = SpawnBroker::new(policy, "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        // `local` is denied by default: a resident can never un-sandbox a task.
+        let err = broker.update_task("1", 11, &sandbox_update("local")).unwrap_err();
+        assert!(err.contains("denied"), "got {err}");
+        // Anything outside a non-empty allow-list is refused too.
+        let err = broker.update_task("1", 11, &sandbox_update("wide-open")).unwrap_err();
+        assert!(err.contains("denied"), "got {err}");
+        broker
+            .update_task("1", 11, &sandbox_update("worker"))
+            .expect("an allowed sandbox passes the broker gate");
+        assert_eq!(updated.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn update_task_assignee_respects_deny_agents() {
+        let (plane, updated) = update_plane();
+        let policy = OrchestrationPolicy {
+            deny_agents: vec!["claude-resident".to_owned()],
+            ..base_policy()
+        };
+        let broker = SpawnBroker::new(policy, "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        let update = TaskUpdate {
+            assignee: Some("claude-resident".to_owned()),
+            ..Default::default()
+        };
+        let err = broker.update_task("1", 11, &update).unwrap_err();
+        assert!(err.contains("denied"), "got {err}");
+        assert!(updated.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_task_refuses_empty_oversized_and_unwired() {
+        let unwired = SpawnBroker::new(base_policy(), "1", MockLauncher::new());
+        let update = TaskUpdate {
+            max_tool_calls: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(unwired.update_task("1", 11, &update).unwrap_err(), RESULTS_UNAVAILABLE);
+
+        let (plane, updated) = update_plane();
+        let broker = SpawnBroker::new(base_policy(), "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        assert!(broker.update_task("1", 11, &TaskUpdate::default()).is_err());
+        let huge = TaskUpdate {
+            body_addendum: Some("x".repeat(MAX_BODY_ADDENDUM_BYTES + 1)),
+            ..Default::default()
+        };
+        assert!(broker.update_task("1", 11, &huge).unwrap_err().contains("bytes"));
+        assert!(updated.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rpc_update_task_parses_arguments_and_rejects_bad_bounds() {
+        let (plane, updated) = update_plane();
+        let broker = SpawnBroker::new(base_policy(), "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        let call = |args: Value| {
+            broker.handle_rpc(
+                "1",
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": UPDATE_TASK_TOOL, "arguments": args}}),
+            )
+        };
+        let resp = call(json!({"id": 11, "assignee": "codex", "max_seconds": "none",
+                               "max_continuations": 0, "body_addendum": "also do Y"}));
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        {
+            let calls = updated.lock().unwrap();
+            let update = &calls[0].2;
+            assert_eq!(update.assignee.as_deref(), Some("codex"));
+            assert_eq!(update.max_seconds, Some(MaxSeconds::Keyword("none".to_owned())));
+            assert_eq!(update.max_continuations, Some(0));
+            assert_eq!(update.body_addendum.as_deref(), Some("also do Y"));
+        }
+        for bad in [
+            json!({"id": 11, "idle_timeout": 0}),
+            json!({"id": 11, "max_seconds": "forever"}),
+            json!({"id": 11, "max_tool_calls": -3}),
+            json!({"assignee": "codex"}),
+        ] {
+            let resp = call(bad.clone());
+            assert_eq!(resp["error"]["code"], json!(-32602), "{bad} -> {resp}");
+        }
+        // A cross-project id is a tool error, not a write.
+        let resp = call(json!({"id": 99, "max_tool_calls": 5}));
+        assert_eq!(resp["result"]["isError"], json!(true));
+        assert_eq!(updated.lock().unwrap().len(), 1);
     }
 }

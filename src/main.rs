@@ -2450,6 +2450,118 @@ impl orchestration::TaskControlPlane for VardaTaskControlPlane {
             slug: task_slug(&task_path, id),
         })
     }
+
+    /// Host half of `update_task` (task #1579). The broker has already gated
+    /// lineage and the orchestration policy; this enforces what only the host
+    /// can see, then writes through to the repo DEFINITION and the operations
+    /// copy under the task lock ([`task::update_task_definition_fields`]):
+    ///
+    /// - an assignee must be headless-capable ([`routing::ensure_headless_agent`]);
+    /// - a sandbox must be centrally declared — a sandbox an included fragment
+    ///   added is refused — and [`repin_task_sandbox`] refuses an unknown name,
+    ///   a running task, and mounts the target would not allow;
+    /// - the operator's secret grant (`operator_secret_sandbox`, recorded only by
+    ///   `varda task set-sandbox`) is never granted here, and is dropped when the
+    ///   sandbox moves, so a resident re-pin can never carry or widen it.
+    fn update_task(
+        &self,
+        project_path: &Path,
+        id: u64,
+        update: &orchestration::TaskUpdate,
+    ) -> Result<orchestration::UpdatedTask, String> {
+        let summary = self
+            .find(project_path, id)
+            .ok_or_else(|| format!("task '{id}' not found in this project"))?;
+        if let Some(agent) = update.assignee.as_deref() {
+            routing::ensure_headless_agent(&self.config, agent).map_err(|error| error.to_string())?;
+        }
+        if let Some(sandbox) = update.sandbox.as_deref()
+            && self
+                .config
+                .sandboxes
+                .get(sandbox)
+                .is_some_and(|sandbox| sandbox.untrusted)
+        {
+            return Err(format!(
+                "update_task denied: sandbox '{sandbox}' is declared by an included fragment, \
+                 not the central config; only an operator can pin a task to it"
+            ));
+        }
+
+        let mut fields = Vec::new();
+        let mut updated = Vec::new();
+        let mut note = |field: task::RoutingField, name: &str, set: bool| {
+            if set {
+                fields.push(field);
+                updated.push(name.to_owned());
+            }
+        };
+        note(task::RoutingField::Assignee, "assignee", update.assignee.is_some());
+        note(task::RoutingField::Sandbox, "sandbox", update.sandbox.is_some());
+        note(task::RoutingField::IdleTimeout, "idle_timeout", update.idle_timeout.is_some());
+        note(task::RoutingField::MaxSeconds, "max_seconds", update.max_seconds.is_some());
+        note(
+            task::RoutingField::MaxContinuations,
+            "max_continuations",
+            update.max_continuations.is_some(),
+        );
+        note(task::RoutingField::MaxToolCalls, "max_tool_calls", update.max_tool_calls.is_some());
+        let write_body = update.body_addendum.is_some();
+        if write_body {
+            updated.push("body".to_owned());
+        }
+
+        let paths = task::update_task_definition_fields(
+            &self.config,
+            &summary.path,
+            &fields,
+            write_body,
+            |doc| {
+                let fm = &mut doc.frontmatter;
+                if let Some(agent) = &update.assignee {
+                    fm.assignee = Some(agent.clone());
+                }
+                if let Some(sandbox) = &update.sandbox {
+                    let previous = repin_task_sandbox(&self.config, fm, sandbox)?;
+                    if previous.as_deref() != Some(sandbox.as_str()) {
+                        fm.operator_secret_sandbox = None;
+                    }
+                }
+                if let Some(seconds) = update.idle_timeout {
+                    fm.bounds.idle_timeout = Some(seconds);
+                }
+                if let Some(max_seconds) = &update.max_seconds {
+                    fm.bounds.max_seconds = Some(max_seconds.clone());
+                }
+                if let Some(hops) = update.max_continuations {
+                    fm.bounds.max_continuations = Some(hops);
+                }
+                if let Some(calls) = update.max_tool_calls {
+                    fm.bounds.max_tool_calls = Some(calls);
+                }
+                if let Some(addendum) = &update.body_addendum {
+                    doc.body = append_body_addendum(&doc.body, addendum);
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| format!("update_task failed: {error:#}"))?;
+        Ok(orchestration::UpdatedTask {
+            id,
+            updated,
+            definition_updated: paths.len() > 1,
+        })
+    }
+}
+
+/// `body` with `addendum` appended under an `## Addendum` heading, so a reader
+/// of the definition can tell what the orchestrator added after the fact.
+fn append_body_addendum(body: &str, addendum: &str) -> String {
+    format!(
+        "{}\n\n## Addendum (update_task)\n\n{}\n",
+        body.trim_end(),
+        addendum.trim()
+    )
 }
 
 struct OrchestratedAgentClient<C: AgentClient = acp::AcpSubprocessClient> {
@@ -6905,6 +7017,193 @@ mod tests {
             task::load_task(&definition).unwrap().sandbox_selection(&config),
             Some(("local", false))
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Fixture for the host half of `update_task` (task #1579): a project with a
+    /// repo DEFINITION for task 7 pinned to `worker`, a headless and an
+    /// interactive-only agent, a central `wide` sandbox and a fragment-declared
+    /// `frag` sandbox.
+    fn update_task_fixture(label: &str) -> (PathBuf, PathBuf, PathBuf, config::Config) {
+        let root = std::env::temp_dir().join(format!("varda-update-{label}-{}", uuid::Uuid::new_v4()));
+        let project = root.join("repo");
+        let store = project.join(".varda/tasks");
+        std::fs::create_dir_all(&store).unwrap();
+        let project = project.canonicalize().unwrap();
+        let definition = project.join(".varda/tasks/7-update.md");
+        std::fs::write(
+            &definition,
+            "---\nid: 7\nassignee: claude-worker\nsandbox: worker\n---\n\n# Update\n\nDo X.\n",
+        )
+        .unwrap();
+        let mut config = config_with_sandbox("worker", config::SandboxConfig::default());
+        config.sandboxes.insert("wide".to_owned(), config::SandboxConfig::default());
+        config.sandboxes.insert(
+            "frag".to_owned(),
+            config::SandboxConfig {
+                untrusted: true,
+                ..Default::default()
+            },
+        );
+        let mut headless = agent_for_credentials(vec![]);
+        headless.args = vec!["-p".to_owned()];
+        config.agents.insert("claude-worker".to_owned(), headless.clone());
+        config.agents.insert("codex".to_owned(), headless);
+        config.agents.insert("varda-dev".to_owned(), agent_for_credentials(vec![]));
+        config.defaults.operations_dir = root.join("operations").display().to_string();
+        (root, project, definition, config)
+    }
+
+    #[test]
+    fn update_task_writes_through_to_the_definition_and_operations_copy() {
+        use orchestration::TaskControlPlane;
+        let (root, project, definition, config) = update_task_fixture("write");
+        let plane = VardaTaskControlPlane::new(config.clone());
+        let update = orchestration::TaskUpdate {
+            assignee: Some("codex".to_owned()),
+            sandbox: Some("wide".to_owned()),
+            idle_timeout: Some(600),
+            max_seconds: Some(config::MaxSeconds::Keyword("none".to_owned())),
+            max_tool_calls: Some(900),
+            body_addendum: Some("Also do Y.".to_owned()),
+            ..Default::default()
+        };
+        let result = plane.update_task(&project, 7, &update).expect("update should land");
+        assert!(result.definition_updated);
+        assert_eq!(
+            result.updated,
+            ["assignee", "sandbox", "idle_timeout", "max_seconds", "max_tool_calls", "body"]
+        );
+
+        let text = std::fs::read_to_string(&definition).unwrap();
+        assert!(text.contains("assignee: codex\n"), "{text}");
+        assert!(text.contains("sandbox: wide\n"), "{text}");
+        assert!(text.contains("idle_timeout: 600\n"), "{text}");
+        assert!(text.contains("max_seconds: none\n"), "{text}");
+        assert!(text.contains("max_tool_calls: 900\n"), "{text}");
+        assert!(text.contains("Do X.\n\n## Addendum (update_task)\n\nAlso do Y.\n"), "{text}");
+        assert!(!text.contains("operator_secret_sandbox"), "{text}");
+
+        // The dispatch sync reads the definition back and keeps every value:
+        // nothing is reverted on the next run (the #1569-#1571 failure).
+        let summary = plane.find(&project, 7).expect("state exists");
+        let mut state = task::load_task(&summary.path).unwrap();
+        task::sync_definition_fields_from_repo(&mut state).unwrap();
+        assert_eq!(state.frontmatter.assignee.as_deref(), Some("codex"));
+        assert_eq!(state.frontmatter.sandbox.as_deref(), Some("wide"));
+        assert_eq!(state.frontmatter.bounds.idle_timeout, Some(600));
+        assert_eq!(state.frontmatter.bounds.max_tool_calls, Some(900));
+        assert!(state.body.contains("Also do Y."));
+        // A resident re-pin never carries an operator secret grant.
+        assert_eq!(state.sandbox_selection(&config), Some(("wide", false)));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn update_task_resident_repin_drops_the_operator_secret_grant() {
+        use orchestration::TaskControlPlane;
+        let (root, project, definition, config) = update_task_fixture("grant");
+        // The operator grants `worker` secrets via `varda task set-sandbox`.
+        let (written, _) = set_task_sandbox(&config, &definition, "worker").unwrap();
+        let state = task::load_task(&written[0]).unwrap();
+        assert_eq!(state.sandbox_selection(&config), Some(("worker", true)));
+
+        let plane = VardaTaskControlPlane::new(config.clone());
+        let to_wide = orchestration::TaskUpdate {
+            sandbox: Some("wide".to_owned()),
+            ..Default::default()
+        };
+        plane.update_task(&project, 7, &to_wide).unwrap();
+        let back = orchestration::TaskUpdate {
+            sandbox: Some("worker".to_owned()),
+            ..Default::default()
+        };
+        plane.update_task(&project, 7, &back).unwrap();
+        // Moving away and back does not resurrect the operator's grant.
+        let state = task::load_task(&written[0]).unwrap();
+        assert_eq!(state.frontmatter.operator_secret_sandbox, None);
+        assert_eq!(state.sandbox_selection(&config), Some(("worker", false)));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn update_task_refuses_what_central_config_does_not_allow() {
+        use orchestration::TaskControlPlane;
+        let (root, project, definition, config) = update_task_fixture("refuse");
+        let before = std::fs::read_to_string(&definition).unwrap();
+        let plane = VardaTaskControlPlane::new(config.clone());
+        let cases = [
+            (
+                orchestration::TaskUpdate {
+                    sandbox: Some("frag".to_owned()),
+                    ..Default::default()
+                },
+                "fragment",
+            ),
+            (
+                orchestration::TaskUpdate {
+                    sandbox: Some("nowhere".to_owned()),
+                    ..Default::default()
+                },
+                "not configured",
+            ),
+            (
+                orchestration::TaskUpdate {
+                    assignee: Some("varda-dev".to_owned()),
+                    ..Default::default()
+                },
+                "interactive-only",
+            ),
+            (
+                orchestration::TaskUpdate {
+                    assignee: Some("ghost".to_owned()),
+                    ..Default::default()
+                },
+                "does not resolve",
+            ),
+        ];
+        for (update, expected) in cases {
+            let err = plane.update_task(&project, 7, &update).unwrap_err();
+            assert!(err.contains(expected), "{update:?}: {err}");
+        }
+        let err = plane
+            .update_task(
+                &root.join("elsewhere"),
+                7,
+                &orchestration::TaskUpdate {
+                    max_tool_calls: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        assert_eq!(std::fs::read_to_string(&definition).unwrap(), before);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn update_task_refuses_a_sandbox_change_while_running() {
+        use orchestration::TaskControlPlane;
+        let (root, project, definition, config) = update_task_fixture("running");
+        let (written, _) = task::update_task_fields(&config, &definition, None, |doc| {
+            doc.set_status(task::TaskStatus::Running);
+            Ok(())
+        })
+        .unwrap();
+        let plane = VardaTaskControlPlane::new(config.clone());
+        let err = plane
+            .update_task(
+                &project,
+                7,
+                &orchestration::TaskUpdate {
+                    sandbox: Some("wide".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("running"), "{err}");
+        let state = task::load_task(&written[0]).unwrap();
+        assert_eq!(state.frontmatter.sandbox.as_deref(), Some("worker"));
         std::fs::remove_dir_all(&root).ok();
     }
 

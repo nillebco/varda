@@ -120,6 +120,14 @@ orchestration workspace mounted read/write and the spawn broker wired
 (`create_task`, `run_subtask`, `await_subtask`, `await_subtasks`,
 `subtask_result`, `list_tasks`, `get_task`, `set_task_status`). Its control loop is:
 
+Host-side tools replace steps that used to need the human on the host (`.varda`
+is read-only in the box, and the resident must not build):
+
+- `update_task(id, ...)` re-pins a task's assignee/sandbox, sets its bounds, or
+  appends to its brief, written through to the repo definition. Use it instead
+  of asking the human to re-pin; a sandbox outside the orchestration policy (or
+  `local`) is refused.
+
 1. Prioritize the backlog into the next wave, selecting tasks whose expected
    file footprints are disjoint enough to parallelize. Discover work via the
    broker's `list_tasks`/`get_task` tools — the resident has no GitHub egress and
