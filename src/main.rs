@@ -969,7 +969,7 @@ async fn run_cli() -> Result<()> {
                 )?;
             }
             TaskCommand::SetSandbox { sandbox, task } => {
-                set_sandbox_command(&task, &sandbox)?;
+                set_sandbox_command(&config::config_file()?, &task, &sandbox)?;
             }
             TaskCommand::Resolve { task } => {
                 let config_path = config::config_file()?;
@@ -3384,7 +3384,9 @@ impl<C: AgentClient> AgentClient for OrchestratedAgentClient<C> {
 }
 
 /// Build an ACP client for `display_name`, injecting the resolved sandbox
-/// provider.
+/// provider. Equivalent to [`plan_launch`] followed by [`client_from_plan`]; a
+/// caller that must VALIDATE the launch (the sandboxed resident) calls the two
+/// halves itself so the gate inspects the exact plan the client is built from.
 ///
 /// When `project_path` is `Some`, the sandbox is resolved through the live
 /// `.varda` path ([`config::Config::resolve_sandbox_for`]): the nearest `.varda`
@@ -3415,17 +3417,85 @@ fn build_client(
     task_mounts: &[String],
     selected_secrets: &[String],
 ) -> Result<acp::AcpSubprocessClient> {
-    // M11 — resolve the three identity/auth channels (curated identity files,
-    // SSH-agent + git identity, scoped auth token) once and inject them into
-    // whichever provider is selected. `local` ignores them (no boundary to cross).
-    let identity = resolve_sandbox_identity(config, agent_config)?;
-    let mut static_env = std::collections::BTreeMap::new();
-    // Keys from the UNTRUSTED `.varda`/sandbox/route origin, retained so
-    // `resolve_env_secrets` refuses a fnox binding from repo-committed config
-    // (see its doc). Always overwritten below — both match arms assign it.
-    #[allow(unused_assignments)]
-    let mut untrusted_env_keys: Vec<String> = Vec::new();
-    let provider = match project_path {
+    let plan = plan_launch(
+        config,
+        agent_config,
+        sandbox_name,
+        route_mounts,
+        route_env,
+        route_untrusted,
+        project_path,
+        policy_path,
+        pinned_sandbox,
+        egress_override,
+        task_mounts,
+        selected_secrets,
+    )?;
+    client_from_plan(config, display_name, agent_config, plan)
+}
+
+/// Where the sandbox provider of a [`LaunchPlan`] comes from.
+#[derive(Debug, Clone)]
+enum ProviderSource {
+    /// Built from this EFFECTIVE sandbox config (task egress override already
+    /// applied) and this pre-merged, origin-tagged mount set (task mounts
+    /// included).
+    Config {
+        config: config::SandboxConfig,
+        mounts: Vec<(sandbox::MountOrigin, String)>,
+    },
+    /// No project context and no per-launch override: plain by-name lookup of
+    /// `[sandboxes.<name>]` (or `local`) plus the route mounts.
+    ByName { route_mounts: Vec<String> },
+}
+
+/// The fully-resolved launch request of ONE dispatch: the effective sandbox,
+/// its mounts and static env, after every task-frontmatter override (pinned
+/// sandbox, egress, mounts, secret selection) has been applied — but BEFORE any
+/// credential is minted or provider built. [`client_from_plan`] builds the client
+/// from exactly this value, so a gate that inspects it validates what launches.
+#[derive(Debug, Clone)]
+struct LaunchPlan {
+    /// Effective sandbox name.
+    sandbox_name: String,
+    provider: ProviderSource,
+    /// Static env from the sandbox/route/`.varda` origins (unresolved `${fnox:…}`
+    /// sentinels still in place). Agent env is merged later by the client.
+    static_env: std::collections::BTreeMap<String, String>,
+    /// Keys of `static_env` that came from an untrusted origin.
+    untrusted_env_keys: Vec<String>,
+    /// Project the launch mounts (`None` ⇒ no project context).
+    project_path: Option<PathBuf>,
+    /// Path the sandbox/route/`.varda` POLICY was resolved against (the mother
+    /// repo for an isolated worker; `project_path` otherwise).
+    policy_path: Option<PathBuf>,
+    /// Task-selected credential-injector secrets (validated against the catalog).
+    selected_secrets: Vec<String>,
+    /// The injector configuration for `selected_secrets` (catalog entries only,
+    /// never a resolved value); `None` when the task selects no secret.
+    credentials: Option<sandbox::credential_proxy::CredentialConfig>,
+    /// `.varda` file that selected the sandbox, for the launch log line.
+    varda_file: Option<PathBuf>,
+}
+
+/// Resolve the effective launch request (see [`LaunchPlan`]). Pure over config,
+/// the task overrides and the project's `.varda`; no credential is resolved here.
+#[allow(clippy::too_many_arguments)]
+fn plan_launch(
+    config: &config::Config,
+    agent_config: &config::AgentConfig,
+    sandbox_name: &str,
+    route_mounts: &[String],
+    route_env: &std::collections::BTreeMap<String, String>,
+    route_untrusted: bool,
+    project_path: Option<&Path>,
+    policy_path: Option<&Path>,
+    pinned_sandbox: Option<(&str, bool)>,
+    egress_override: &[String],
+    task_mounts: &[String],
+    selected_secrets: &[String],
+) -> Result<LaunchPlan> {
+    match project_path {
         Some(project_path) => {
             // POLICY vs MOUNT split (task #598): the sandbox/route/`.varda` policy
             // is resolved against `policy_path` — the MOTHER repo root for an
@@ -3444,7 +3514,11 @@ fn build_client(
                 pinned_sandbox,
                 Some(agent_config),
             )?;
-            secrets::validate_selection(&resolved.secrets, selected_secrets)?;
+            let credentials = sandbox::credential_proxy::CredentialConfig::new(
+                std::mem::take(&mut resolved.secrets),
+                selected_secrets,
+                resolved.config.secrets_scope.clone(),
+            )?;
             apply_egress_override(&mut resolved.config, egress_override)?;
             // Re-validated at every launch (not only at `task add`): the sandbox's
             // roots may have changed, or a link under a root been re-pointed.
@@ -3452,13 +3526,6 @@ fn build_client(
                 sandbox::resolve_task_mounts(&resolved.name, &resolved.config, task_mounts)?;
             apply_task_mount_path(&mut resolved, &task_mounts)?;
             enforce_varda_env_credential_floor(agent_config, &resolved)?;
-            if let Some(varda_file) = &resolved.varda_file {
-                eprintln!(
-                    "sandbox: '{}' selected via {}",
-                    resolved.name,
-                    varda_file.display()
-                );
-            }
             let mut mounts = sandbox::merge_mount_origins(
                 &resolved.config.mounts,
                 &resolved.route_mounts,
@@ -3473,18 +3540,34 @@ fn build_client(
                     .iter()
                     .map(|mount| (sandbox::MountOrigin::Task, mount.mount())),
             );
-            untrusted_env_keys = resolved.varda_env_keys.clone();
-            static_env = resolved.env;
-            sandbox::provider_from_config(&resolved.name, &resolved.config, mounts, &identity)?
+            Ok(LaunchPlan {
+                sandbox_name: resolved.name,
+                provider: ProviderSource::Config {
+                    config: resolved.config,
+                    mounts,
+                },
+                static_env: resolved.env,
+                untrusted_env_keys: resolved.varda_env_keys,
+                project_path: Some(project_path.to_path_buf()),
+                policy_path: Some(policy_path.to_path_buf()),
+                selected_secrets: selected_secrets.to_vec(),
+                credentials,
+                varda_file: resolved.varda_file,
+            })
         }
         None => {
+            let mut credentials = None;
             if !selected_secrets.is_empty() {
                 let mut sandbox = config.sandbox_config_by_name(sandbox_name);
                 if route_untrusted {
                     sandbox.restrict_sandbox_secrets()?;
                 }
                 let catalog = config.trusted_secrets_for(&sandbox, Some(agent_config))?;
-                secrets::validate_selection(&catalog, selected_secrets)?;
+                credentials = sandbox::credential_proxy::CredentialConfig::new(
+                    catalog,
+                    selected_secrets,
+                    sandbox.secrets_scope,
+                )?;
             }
             if !task_mounts.is_empty() {
                 anyhow::bail!(
@@ -3496,6 +3579,7 @@ fn build_client(
             // fragment-sourced (`.untrusted`) origin gating so a fnox binding
             // smuggled in through an included sandbox/route fragment is refused
             // here too, not only on the `Some(project_path)` path.
+            let mut static_env = std::collections::BTreeMap::new();
             let mut sandbox_untrusted_keys = Vec::new();
             if let Some(sandbox_config) = config.sandboxes.get(sandbox_name) {
                 static_env.extend(sandbox_config.env.clone());
@@ -3504,9 +3588,10 @@ fn build_client(
             }
             static_env.extend(route_env.clone());
             let route_untrusted_keys = config::untrusted_env_keys_if(route_env, route_untrusted);
-            untrusted_env_keys = config::union_keys(sandbox_untrusted_keys, route_untrusted_keys);
-            if egress_override.is_empty() {
-                sandbox::provider_for(sandbox_name, &config.sandboxes, route_mounts, &identity)?
+            let provider = if egress_override.is_empty() {
+                ProviderSource::ByName {
+                    route_mounts: route_mounts.to_vec(),
+                }
             } else {
                 let mut sandbox_config = if sandbox_name == config::DEFAULT_SANDBOX_PROVIDER {
                     config::SandboxConfig {
@@ -3523,24 +3608,88 @@ fn build_client(
                 apply_egress_override(&mut sandbox_config, egress_override)?;
                 let mounts =
                     sandbox::merge_mount_origins(&sandbox_config.mounts, route_mounts, &[]);
-                sandbox::provider_from_config(sandbox_name, &sandbox_config, mounts, &identity)?
-            }
+                ProviderSource::Config {
+                    config: sandbox_config,
+                    mounts,
+                }
+            };
+            Ok(LaunchPlan {
+                sandbox_name: sandbox_name.to_owned(),
+                provider,
+                static_env,
+                untrusted_env_keys: config::union_keys(
+                    sandbox_untrusted_keys,
+                    route_untrusted_keys,
+                ),
+                project_path: None,
+                policy_path: None,
+                selected_secrets: selected_secrets.to_vec(),
+                credentials,
+                varda_file: None,
+            })
+        }
+    }
+}
+
+/// Build the ACP client from a [`LaunchPlan`]: mint the identity/auth channels,
+/// construct the sandbox provider, and resolve `${fnox:NAME}` env bindings on the
+/// HOST. Consumes the plan, so nothing can be altered between a gate that
+/// validated it and the launch.
+fn client_from_plan(
+    config: &config::Config,
+    display_name: &str,
+    agent_config: &config::AgentConfig,
+    plan: LaunchPlan,
+) -> Result<acp::AcpSubprocessClient> {
+    // M11 — resolve the three identity/auth channels (curated identity files,
+    // SSH-agent + git identity, scoped auth token) once and inject them into
+    // whichever provider is selected. `local` ignores them (no boundary to cross).
+    let identity = resolve_sandbox_identity(config, agent_config)?;
+    if let Some(varda_file) = &plan.varda_file {
+        eprintln!(
+            "sandbox: '{}' selected via {}",
+            plan.sandbox_name,
+            varda_file.display()
+        );
+    }
+    let provider = match plan.provider {
+        ProviderSource::Config {
+            config: sandbox_config,
+            mounts,
+        } => sandbox::provider_from_config(&plan.sandbox_name, &sandbox_config, mounts, &identity)?,
+        ProviderSource::ByName { route_mounts } => {
+            sandbox::provider_for(&plan.sandbox_name, &config.sandboxes, &route_mounts, &identity)?
         }
     };
     // Resolve `${fnox:NAME}` bindings on the HOST at prepare time, injecting only the
     // resolved value. Static env carries the (possibly untrusted `.varda`) sandbox/route
     // origins; agent env is trusted central config UNLESS the agent itself was merged
     // in from an untrusted (fragment-`include`d) origin — see `AgentConfig::untrusted`.
-    resolve_env_secrets(&mut static_env, &untrusted_env_keys)?;
+    let credentials = plan.credentials;
+    if credentials.is_some() && provider.name() == "local" {
+        anyhow::bail!("task credentials require an isolating sandbox");
+    }
+    let mut static_env = plan.static_env;
+    if let Some(credentials) = &credentials {
+        static_env.retain(|key, _| !credentials.reserves_env(key));
+    }
+    resolve_env_secrets(&mut static_env, &plan.untrusted_env_keys)?;
     let mut agent_config = agent_config.clone();
     let untrusted_agent_env_keys = agent_untrusted_env_keys(&agent_config);
+    if let Some(credentials) = &credentials {
+        if let Some(key) = identity.auth_env.keys().find(|key| credentials.reserves_env(key)) {
+            anyhow::bail!("sandbox identity env target '{key}' conflicts with a task credential");
+        }
+        agent_config.env.retain(|key, _| !credentials.reserves_env(key));
+    }
     resolve_env_secrets(&mut agent_config.env, &untrusted_agent_env_keys)?;
     Ok(acp::AcpSubprocessClient::with_sandbox_env(
         display_name,
         &agent_config,
         provider,
         static_env,
-    ))
+    )
+    .with_credentials(credentials))
 }
 
 /// Prepend the `--mount DIR:ro:path` directories to the sandbox PATH, in mount
@@ -6019,6 +6168,12 @@ struct ResidentLaunch {
 /// un-sandboxed, with network, with a push credential, or with an unsafe workspace
 /// mount. Pure over `config` + the host `$HOME`/filesystem, so it is exercised
 /// directly by the deterministic tests.
+///
+/// This is the PREFLIGHT for the route alone (no task yet). It goes through the
+/// same [`plan_launch`] + [`enforce_resident_plan`] pair as the authoritative
+/// dispatch-time gate ([`run_task_command_inner`] with a resident workspace),
+/// which re-validates the plan built from the reused resident task's frontmatter
+/// (pinned sandbox, egress, mounts, secrets, assignee) right before launch.
 fn resolve_resident_launch(config: &config::Config, workspace: &Path) -> Result<ResidentLaunch> {
     let route = routing::match_route(config, workspace, None).with_context(|| {
         format!(
@@ -6031,30 +6186,117 @@ fn resolve_resident_launch(config: &config::Config, workspace: &Path) -> Result<
         .agents
         .get(&route.agent)
         .expect("routing ensures the selected agent exists");
-    let routing_root = routing_root_for(workspace);
-    // Orchestrate/resident launch has no task frontmatter → no task-pinned
-    // override. Route/`.varda`/defaults precedence is unchanged, keeping
-    // `enforce_resident_launch` intact.
-    let resolved =
-        config.resolve_sandbox_for_agent(workspace, &routing_root, None, Some(agent_config))?;
-    let mounts: Vec<String> = sandbox::merge_mount_origins(
-        &resolved.config.mounts,
-        &resolved.route_mounts,
-        &resolved.varda_mounts,
+    // Orchestrate/resident preflight has no task frontmatter → no task-pinned
+    // sandbox and no per-task overrides.
+    let plan = plan_launch(
+        config,
+        agent_config,
+        &route.sandbox,
+        &route.route_mounts,
+        &route.route_env,
+        route.untrusted,
+        Some(workspace),
+        None,
+        None,
+        &[],
+        &[],
+        &[],
+    )?;
+    enforce_resident_plan(config, &route.agent, agent_config, &plan, workspace)?;
+
+    Ok(ResidentLaunch {
+        agent: route.display_name().to_owned(),
+        sandbox: plan.sandbox_name,
+        workspace: workspace.to_path_buf(),
+        broker_wired: config.resolve_orchestration_for(workspace).enabled,
+    })
+}
+
+/// Resolve the launch plan a task dispatch will build its client from, using the
+/// task frontmatter's overrides exactly as every dispatch path does.
+fn plan_task_launch(
+    config: &config::Config,
+    task_document: &task::TaskDocument,
+    route: &routing::RouteMatch,
+    agent_config: &config::AgentConfig,
+) -> Result<LaunchPlan> {
+    plan_launch(
+        config,
+        agent_config,
+        &route.sandbox,
+        &route.route_mounts,
+        &route.route_env,
+        route.untrusted,
+        task_document.frontmatter.project.as_deref().map(Path::new),
+        task_document
+            .frontmatter
+            .mother_project
+            .as_deref()
+            .map(Path::new),
+        task_document.sandbox_selection(config),
+        &task_document.frontmatter.bounds.egress,
+        &task_document.frontmatter.bounds.mounts,
+        &task_document.frontmatter.bounds.secrets,
     )
-    .into_iter()
-    .map(|(_origin, spec)| spec)
-    .collect();
+}
+
+/// Assert the sandboxed-resident policy ([`config::enforce_resident_launch`])
+/// against an effective [`LaunchPlan`] — the same value [`client_from_plan`]
+/// builds the client from — for `resident_agent` (the routed agent's config key).
+///
+/// Beyond the config-level gates, the plan must be anchored on `workspace`: its
+/// project AND policy path must be the orchestration workspace (a reused resident
+/// task cannot re-point the launch at another tree or borrow another repo's
+/// policy via `mother_project`), it must carry an explicit sandbox config (never
+/// the by-name / no-project path), and it must select no credential-injector
+/// secrets (the resident carries no credential beyond its own LLM auth).
+fn enforce_resident_plan(
+    config: &config::Config,
+    resident_agent: &str,
+    agent_config: &config::AgentConfig,
+    plan: &LaunchPlan,
+    workspace: &Path,
+) -> Result<()> {
+    let same = |path: &Option<PathBuf>| {
+        path.as_deref().is_some_and(|path| {
+            let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            canon(path) == canon(workspace)
+        })
+    };
+    if !same(&plan.project_path) || !same(&plan.policy_path) {
+        anyhow::bail!(
+            "resident launch must target the orchestration workspace {} (project {:?}, policy {:?}); \
+             a resident task may not re-point its project or `mother_project`",
+            workspace.display(),
+            plan.project_path,
+            plan.policy_path
+        );
+    }
+    let ProviderSource::Config {
+        config: sandbox_config,
+        mounts,
+    } = &plan.provider
+    else {
+        anyhow::bail!("resident launch has no project-resolved sandbox; refusing");
+    };
+    if !plan.selected_secrets.is_empty() {
+        anyhow::bail!(
+            "resident launch selects credential-injector secrets ({}); the sandboxed resident MUST NOT \
+             carry credentials beyond its own LLM auth. Remove `secrets` from the resident task.",
+            plan.selected_secrets.join(", ")
+        );
+    }
+    let mounts: Vec<String> = mounts.iter().map(|(_origin, spec)| spec.clone()).collect();
     let credentials = agent_config.effective_credentials();
     let orchestration = config.resolve_orchestration_for(workspace);
 
     // The resident's EFFECTIVE env, merged with the same precedence as the real
-    // launch (`build_client` → `env_for_request`): agent env is the base, the
+    // launch (`client_from_plan` → `env_for_request`): agent env is the base, the
     // resolved sandbox+route+`.varda` static env overrides on collision. Presence of
     // a push-enabling key — from ANY origin — is what `enforce_resident_launch`
     // rejects, so this union is the full env-channel surface to scan.
     let mut effective_env = agent_config.env.clone();
-    effective_env.extend(resolved.env.clone());
+    effective_env.extend(plan.static_env.clone());
 
     // Included agents are marked untrusted even when the fragment is pinned.
     // Only the central agent definition can approve an extra egress host.
@@ -6065,9 +6307,9 @@ fn resolve_resident_launch(config: &config::Config, workspace: &Path) -> Result<
         &agent_config.env
     };
     config::enforce_resident_launch(
-        &route.agent,
-        &resolved.name,
-        &resolved.config,
+        resident_agent,
+        &plan.sandbox_name,
+        sandbox_config,
         &mounts,
         workspace,
         &credentials,
@@ -6075,14 +6317,8 @@ fn resolve_resident_launch(config: &config::Config, workspace: &Path) -> Result<
         config.defaults.forward_ssh_agent,
         &orchestration,
         trusted_agent_env,
-    )?;
-
-    Ok(ResidentLaunch {
-        agent: route.display_name().to_owned(),
-        sandbox: resolved.name,
-        workspace: workspace.to_path_buf(),
-        broker_wired: orchestration.enabled,
-    })
+        agent_config.trusted_harness(),
+    )
 }
 
 /// Body of a scaffolded resident task. It points the agent at the workspace's
@@ -6256,7 +6492,16 @@ async fn orchestrate_command(
             tracker::sync::PULL_TIMEOUT,
         )))
     });
-    let result = run_task_command(&task_path, interactive, false).await;
+    // The resident dispatch re-validates the EFFECTIVE launch request built from
+    // the (possibly reused) resident task — not just the route checked above.
+    let result = run_task_command_inner(
+        &task_path,
+        interactive,
+        false,
+        &ResultOutput::default(),
+        Some(&workspace),
+    )
+    .await;
     if let Some(handle) = puller {
         handle.abort();
     }
@@ -6298,6 +6543,21 @@ async fn run_task_command_with(
     quiet: bool,
     result_output: &ResultOutput,
 ) -> Result<()> {
+    run_task_command_inner(task_path, interactive, quiet, result_output, None).await
+}
+
+/// Dispatch one task. `resident_workspace` is `Some` for the `varda orchestrate`
+/// resident: the effective launch plan (after every task-frontmatter override) is
+/// then validated by [`enforce_resident_plan`] and the client is built from that
+/// SAME plan, so a reused resident task cannot change launch settings after the
+/// gate ran.
+async fn run_task_command_inner(
+    task_path: &Path,
+    interactive: bool,
+    quiet: bool,
+    result_output: &ResultOutput,
+    resident_workspace: Option<&Path>,
+) -> Result<()> {
     let to_stderr = result_output.print;
     let config_path = config::config_file()?;
     let config = config::resolve_config(&config_path)?;
@@ -6334,25 +6594,13 @@ async fn run_task_command_with(
         .get(&route.agent)
         .expect("routing ensures the selected agent exists");
     let display_name = route.display_name().to_owned();
-    let client = build_client(
-        &config,
-        &display_name,
-        agent_config,
-        &route.sandbox,
-        &route.route_mounts,
-        &route.route_env,
-        route.untrusted,
-        task_document.frontmatter.project.as_deref().map(Path::new),
-        task_document
-            .frontmatter
-            .mother_project
-            .as_deref()
-            .map(Path::new),
-        task_document.sandbox_selection(&config),
-        &task_document.frontmatter.bounds.egress,
-        &task_document.frontmatter.bounds.mounts,
-        &task_document.frontmatter.bounds.secrets,
-    )?;
+    let plan = plan_task_launch(&config, &task_document, &route, agent_config)?;
+    if let Some(workspace) = resident_workspace {
+        enforce_resident_plan(&config, &route.agent, agent_config, &plan, workspace)
+            .context("resident dispatch refused: the resident task's effective launch violates resident policy")?;
+        say!(to_stderr, "orchestrate: resident dispatch request validated");
+    }
+    let client = client_from_plan(&config, &display_name, agent_config, plan)?;
     // Wire the nested-orchestration broker onto the interactive resident: when
     // orchestration is enabled for this project, wrap the session in
     // `OrchestratedAgentClient` so it serves the MCP socket and exports
@@ -6961,10 +7209,8 @@ async fn run_captured_resume_command(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn set_sandbox_command(task_ref: &Path, sandbox: &str) -> Result<()> {
-    let config_path = config::config_file()?;
-    let config = config::resolve_config(&config_path)?;
+fn set_sandbox_command(config_path: &Path, task_ref: &Path, sandbox: &str) -> Result<()> {
+    let config = config::resolve_config_for_task_update(config_path)?;
     let task_path = task::resolve_task_reference_without_materializing(&config, task_ref)?;
     let (written, previous) = set_task_sandbox(&config, &task_path, sandbox)?;
     println!(
@@ -7631,6 +7877,32 @@ mod tests {
         assert_eq!(previous.as_deref(), Some("adb-dev"));
         assert_eq!(fm.sandbox.as_deref(), Some("adb-infra"));
         assert!(repin_task_sandbox(&config, &mut fm, "local").is_ok());
+    }
+
+    #[test]
+    fn set_sandbox_command_uses_includes_without_runtime_prerequisites() {
+        let root = std::env::temp_dir().join(format!("varda-repin-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            "include = [\"sandboxes.toml\"]\nrequires_commands = [\"varda-test-missing-runtime-tool\"]\n[defaults]\ntimeout_seconds = 600\noperations_dir = \"operations\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sandboxes.toml"),
+            "[sandboxes.worker]\nimage = \"varda:test\"\n",
+        )
+        .unwrap();
+        let task_path = root.join("7-test.md");
+        fs::write(&task_path, "---\nid: 7\nstatus: ready\n---\n\n# Test\n").unwrap();
+
+        let error = config::resolve_config(&config_path).unwrap_err();
+        assert!(format!("{error:#}").contains("varda-test-missing-runtime-tool"));
+        set_sandbox_command(&config_path, &task_path, "worker").unwrap();
+        let updated = task::load_task(&task_path).unwrap();
+        assert_eq!(updated.frontmatter.sandbox.as_deref(), Some("worker"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -9898,6 +10170,167 @@ deny_sandboxes = ["local"]
     }
 
     #[test]
+    fn resolve_resident_launch_uses_trusted_harness_for_a_neutral_agent_name() {
+        // #1593: `ccgo-resident` carries no family in its name; `harness = "claude"`
+        // gives it the Anthropic family and its ANTHROPIC_BASE_URL host.
+        let ws = resident_tmp("harness-ccgo");
+        let toml = format!(
+            r#"[defaults]
+timeout_seconds = 600
+operations_dir = "operations"
+
+[[routes]]
+glob = "{ws}"
+agents = ["ccgo-resident"]
+sandbox = "orchestration"
+mounts = ["{ws}:/workspace:rw"]
+
+[agents.ccgo-resident]
+kind = "acp"
+command = "claude"
+harness = "claude"
+env = {{ ANTHROPIC_BASE_URL = "https://opencode.ai/zen/go" }}
+
+[sandboxes.orchestration]
+image = "dev:latest"
+primitive = "microsandbox"
+egress = ["api.anthropic.com", "opencode.ai"]
+
+[orchestration]
+enabled = true
+deny_sandboxes = ["local"]
+"#,
+            ws = ws.display(),
+        );
+        let mut config: config::Config = toml::from_str(&toml).unwrap();
+        let launch = resolve_resident_launch(&config, &ws)
+            .expect("a harness-declared neutral resident resolves");
+        assert_eq!(launch.agent, "ccgo-resident");
+        // The same dispatch plan is validated with the harness too.
+        resident_dispatch_gate(&config, &ws, "").expect("dispatch gate honours harness");
+
+        // Untrusted (fragment-sourced) agent: harness ignored, the neutral name
+        // fails closed.
+        config.agents.get_mut("ccgo-resident").unwrap().untrusted = true;
+        let err = resolve_resident_launch(&config, &ws).unwrap_err();
+        assert!(err.to_string().contains("not configured"), "{err:#}");
+
+        // Trusted but no harness: legacy name inference, still fail-closed.
+        let agent = config.agents.get_mut("ccgo-resident").unwrap();
+        agent.untrusted = false;
+        agent.harness = None;
+        assert!(resolve_resident_launch(&config, &ws).is_err());
+    }
+
+    /// Load a resident task for `ws` whose frontmatter carries `extra` overrides,
+    /// then run the dispatch-time gate exactly as `run_task_command_inner` does:
+    /// route the task, resolve its effective launch plan, validate that plan.
+    /// Returns the validated plan so callers can assert what would launch.
+    fn resident_dispatch_gate(
+        config: &config::Config,
+        ws: &Path,
+        extra: &str,
+    ) -> Result<LaunchPlan> {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "varda-resident-task-{}-{n}.md",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            format!(
+                "---\nproject: {}\nstatus: ready\n{extra}---\n\n# Resident orchestrator\n",
+                ws.display()
+            ),
+        )
+        .unwrap();
+        let task_document = task::load_task(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let route = routing::match_route_for_task(config, &task_document, false)?;
+        let agent_config = config.agents.get(&route.agent).unwrap();
+        let plan = plan_task_launch(config, &task_document, &route, agent_config)?;
+        enforce_resident_plan(config, &route.agent, agent_config, &plan, ws)?;
+        Ok(plan)
+    }
+
+    #[test]
+    fn resident_dispatch_gate_passes_an_unchanged_resident_task() {
+        let ws = resident_tmp("dispatch-ok");
+        let config = resident_config(&ws, "microsandbox", "\"api.anthropic.com\"");
+        resolve_resident_launch(&config, &ws).expect("route preflight passes");
+        let plan = resident_dispatch_gate(&config, &ws, "")
+            .expect("an unchanged resident task still launches");
+        assert_eq!(plan.sandbox_name, "orchestration");
+        let ProviderSource::Config { config: sandbox, .. } = &plan.provider else {
+            panic!("resident plan must carry an explicit sandbox config");
+        };
+        assert_eq!(sandbox.egress, ["api.anthropic.com"]);
+    }
+
+    #[test]
+    fn resident_dispatch_gate_refuses_task_egress_override() {
+        // The ROUTE is a valid resident placement (the old, route-only gate passed
+        // it), but the reused resident task's frontmatter widens egress to
+        // github.com. The dispatch gate validates the effective request and refuses.
+        let ws = resident_tmp("dispatch-egress");
+        let config = resident_config(&ws, "microsandbox", "\"api.anthropic.com\"");
+        resolve_resident_launch(&config, &ws).expect("route preflight passes");
+        let err = resident_dispatch_gate(&config, &ws, "egress:\n- github.com\n")
+            .expect_err("task egress to github.com must be refused before launch");
+        assert!(err.to_string().contains("github.com"), "{err:#}");
+    }
+
+    #[test]
+    fn resident_dispatch_gate_refuses_task_pinned_non_isolating_sandbox() {
+        let ws = resident_tmp("dispatch-local");
+        let config = resident_config(&ws, "microsandbox", "");
+        resolve_resident_launch(&config, &ws).expect("route preflight passes");
+        let err = resident_dispatch_gate(&config, &ws, "sandbox: local\n")
+            .expect_err("a task pinning `local` must be refused before launch");
+        assert!(err.to_string().contains("un-sandboxed"), "{err:#}");
+    }
+
+    #[test]
+    fn resident_dispatch_gate_refuses_task_pinned_open_sandbox() {
+        // An isolating sandbox pinned by the task whose egress reaches github.com.
+        let ws = resident_tmp("dispatch-open");
+        let mut config = resident_config(&ws, "microsandbox", "");
+        config.sandboxes.insert(
+            "open".to_owned(),
+            config::SandboxConfig {
+                primitive: "microsandbox".to_owned(),
+                image: Some("dev:latest".to_owned()),
+                egress: vec!["github.com".to_owned()],
+                ..Default::default()
+            },
+        );
+        resolve_resident_launch(&config, &ws).expect("route preflight passes");
+        let err = resident_dispatch_gate(&config, &ws, "sandbox: open\n")
+            .expect_err("a task pinning an open sandbox must be refused before launch");
+        assert!(err.to_string().contains("github.com"), "{err:#}");
+    }
+
+    #[test]
+    fn resident_dispatch_gate_refuses_a_re_pointed_policy_project() {
+        let ws = resident_tmp("dispatch-mother");
+        let other = resident_tmp("dispatch-mother-other");
+        let mut config = resident_config(&ws, "microsandbox", "");
+        // `other` is routed too, so the plan resolves and only the workspace
+        // anchoring can refuse it.
+        let mut other_route = config.routes[0].clone();
+        other_route.glob = other.display().to_string();
+        config.routes.push(other_route);
+        let err = resident_dispatch_gate(
+            &config,
+            &ws,
+            &format!("mother_project: {}\n", other.display()),
+        )
+        .expect_err("a resident task borrowing another repo's policy must be refused");
+        assert!(err.to_string().contains("orchestration workspace"), "{err:#}");
+    }
+
+    #[test]
     fn resolve_resident_launch_allows_docker_proxy_egress() {
         // Docker strict egress is now enforced by the forward-proxy sidecar, so a
         // docker resident limited to its LLM endpoint resolves rather than being
@@ -10841,6 +11274,7 @@ deny_sandboxes = ["local"]
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let mut resolved = config::ResolvedSandbox {
                 secrets: std::collections::BTreeMap::new(),
@@ -10881,6 +11315,7 @@ deny_sandboxes = ["local"]
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         }
     }
 

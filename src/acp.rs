@@ -45,7 +45,7 @@ const GUEST_PROMPT_FILE: &str = "/opt/varda/prompt.txt";
 /// name (paired with `VARDA_MCP_PORT`), distinct from the host bind address.
 /// (msb DENIES host access by default, so the `host` net-rule group must also be
 /// allowed — see `MicrosandboxSession::wrap`.)
-const GUEST_BROKER_HOST: &str = "host.microsandbox.internal";
+const GUEST_BROKER_HOST: &str = crate::sandbox::credential_proxy::MSB_ALIAS;
 
 /// M11-ext — stage every file-target credential the identity resolved
 /// ([`SandboxSession::identity_files`]) into the guest via `stage_credential_file`,
@@ -170,6 +170,7 @@ pub struct AcpSubprocessClient {
     interactive_args: Option<Vec<String>>,
     resume_command_template: Option<String>,
     sandbox: Arc<dyn SandboxProvider>,
+    credentials: Option<crate::sandbox::credential_proxy::CredentialConfig>,
 }
 
 impl AcpSubprocessClient {
@@ -205,7 +206,16 @@ impl AcpSubprocessClient {
             interactive_args: config.interactive_args.clone(),
             resume_command_template: config.resume_command_template.clone(),
             sandbox,
+            credentials: None,
         }
+    }
+
+    pub(crate) fn with_credentials(
+        mut self,
+        config: Option<crate::sandbox::credential_proxy::CredentialConfig>,
+    ) -> Self {
+        self.credentials = config;
+        self
     }
 }
 
@@ -369,6 +379,8 @@ impl AcpSubprocessClient {
                 .unwrap_or_else(|| working_dir.as_deref().unwrap_or(".")),
             task_path: &request.task_path,
             task_id: request.frontmatter.id,
+            credentials: self.credentials.as_ref(),
+            session_log_path: request.session_log_path.as_deref(),
         };
         let session = self
             .sandbox
@@ -942,6 +954,8 @@ impl AcpSubprocessClient {
                 .unwrap_or_else(|| working_dir.as_deref().unwrap_or(".")),
             task_path: &request.task_path,
             task_id: request.frontmatter.id,
+            credentials: self.credentials.as_ref(),
+            session_log_path: request.session_log_path.as_deref(),
         };
         let session = self
             .sandbox
@@ -1160,6 +1174,8 @@ impl AcpSubprocessClient {
                 .unwrap_or_else(|| working_dir.as_deref().unwrap_or(".")),
             task_path: &request.task_path,
             task_id: request.frontmatter.id,
+            credentials: self.credentials.as_ref(),
+            session_log_path: request.session_log_path.as_deref(),
         };
         let session = self
             .sandbox
@@ -2095,7 +2111,7 @@ fn claude_project_dir(session_root: &Path, project: &str) -> Option<PathBuf> {
     Some(session_root.join(".claude/projects").join(slug))
 }
 
-fn append_session_log(path: &str, content: &str) -> Result<()> {
+pub(crate) fn append_session_log(path: &str, content: &str) -> Result<()> {
     use std::io::Write;
 
     let path = std::path::Path::new(path);
@@ -2368,6 +2384,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("echo", &config);
 
@@ -2437,6 +2454,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("resume-test", &config);
         let mut request = docker_request("/tmp", "resume-session");
@@ -2474,6 +2492,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("resume-settings-test", &config);
         let log_dir = std::env::temp_dir().join(format!(
@@ -2537,6 +2556,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("resume-settings-space-test", &config);
         let log_dir = std::env::temp_dir().join(format!(
@@ -2590,6 +2610,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("resume-redact-test", &config);
         let log_dir = std::env::temp_dir().join(format!(
@@ -2693,6 +2714,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let sandbox_config = crate::config::SandboxConfig {
             image: Some("busybox:latest".to_owned()),
@@ -2735,6 +2757,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let sandbox_config = crate::config::SandboxConfig {
             image: Some(image.to_owned()),
@@ -2895,6 +2918,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let provider = std::sync::Arc::new(
             crate::sandbox::DockerProvider::from_config(
@@ -3053,6 +3077,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let sandbox_config = crate::config::SandboxConfig {
             image: Some("busybox:latest".to_owned()),
@@ -3105,6 +3130,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let sandbox_config = crate::config::SandboxConfig {
             image: Some(image.to_owned()),
@@ -3201,6 +3227,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("shell", &config);
 
@@ -3283,6 +3310,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("shell", &config);
 
@@ -3361,6 +3389,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("shell", &config);
 
@@ -3439,6 +3468,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("shell", &config);
 
@@ -3674,6 +3704,7 @@ mod tests {
             ),
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("claude", &config);
         let request = sample_request("claude", "/work/project");
@@ -3713,6 +3744,7 @@ mod tests {
             ),
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("claude", &config);
         let request = sample_request("claude", "/Users/John Doe/project");
@@ -3770,6 +3802,7 @@ mod tests {
             ),
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("claude", &config);
         let request = sample_request("claude", "/work/project");
@@ -3816,6 +3849,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("claude", &config);
         let request = sample_request("claude", "/work/project");
@@ -4053,6 +4087,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         }
     }
 

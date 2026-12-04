@@ -352,6 +352,10 @@ impl SandboxProvider for ProcessContainerProvider {
     }
 
     async fn prepare(&self, ctx: &SandboxContext<'_>) -> Result<Box<dyn SandboxSession>> {
+        // Fail closed until the injector is wired here (#1570 wires msb first).
+        if ctx.credentials.is_some() {
+            bail!("task secrets are not supported on the processcontainer primitive yet (use an msb sandbox)");
+        }
         if !cfg!(windows) {
             bail!(
                 "sandbox '{}' uses primitive 'processcontainer', which is Windows-only (MXC)",

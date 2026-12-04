@@ -2435,6 +2435,7 @@ Help interactively.
             interactive_args: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
             ..base.clone()
         };
         config.agents.insert("dev-shell".to_owned(), shell.clone());
@@ -2463,6 +2464,7 @@ Help interactively.
                 interactive_args: None,
                 interpreter_agent: None,
                 skip_recap: false,
+                harness: None,
                 ..base.clone()
             },
         );
@@ -2475,6 +2477,7 @@ Help interactively.
                 interactive_args: None,
                 interpreter_agent: None,
                 skip_recap: false,
+                harness: None,
                 ..base.clone()
             },
         );
@@ -2521,6 +2524,7 @@ Help interactively.
                 untrusted: false,
                 command: "sh".to_owned(),
                 skip_recap: true,
+                harness: None,
                 ..base
             },
         );
@@ -3237,6 +3241,7 @@ Help interactively.
                     resume_command_template: None,
                     interpreter_agent: None,
                     skip_recap: false,
+                    harness: None,
                 },
             )]),
             roles: std::collections::BTreeMap::new(),

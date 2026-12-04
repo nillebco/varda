@@ -1,0 +1,89 @@
+//! System trust anchors for the injector's upstream TLS leg. `SSL_CERT_FILE`
+//! wins; otherwise the OS store (macOS System Roots keychain, or the first
+//! distribution CA bundle on Linux/BSD). No user-added roots on macOS: a
+//! credential is only ever sent to a publicly trusted endpoint.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result, ensure};
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, pem::PemObject},
+};
+
+pub(super) fn system_tls() -> Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(system_certificates()?);
+    ensure!(
+        !roots.is_empty(),
+        "no usable system TLS roots for the credential proxy"
+    );
+    Ok(Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+fn from_pem(pem: &[u8]) -> Vec<CertificateDer<'static>> {
+    CertificateDer::pem_slice_iter(pem)
+        .filter_map(Result::ok)
+        .collect()
+}
+
+fn system_certificates() -> Result<Vec<CertificateDer<'static>>> {
+    if let Some(bundle) = std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty()) {
+        return Ok(from_pem(
+            &std::fs::read(bundle).context("read host SSL_CERT_FILE")?,
+        ));
+    }
+    platform_certificates()
+}
+
+#[cfg(target_os = "macos")]
+fn platform_certificates() -> Result<Vec<CertificateDer<'static>>> {
+    // Export Apple's OS trust anchors from the read-only System Roots keychain.
+    let output = std::process::Command::new("/usr/bin/security")
+        .args([
+            "find-certificate",
+            "-a",
+            "-p",
+            "/System/Library/Keychains/SystemRootCertificates.keychain",
+        ])
+        .output()
+        .context("read macOS System Roots keychain")?;
+    ensure!(
+        output.status.success(),
+        "macOS System Roots keychain export failed"
+    );
+    Ok(from_pem(&output.stdout))
+}
+
+#[cfg(windows)]
+fn platform_certificates() -> Result<Vec<CertificateDer<'static>>> {
+    // The injector is wired for msb only (#1570); the Windows store loader
+    // lands with the processcontainer wiring. SSL_CERT_FILE still works.
+    anyhow::bail!("credential proxy: Windows system roots are not supported yet; set SSL_CERT_FILE")
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn platform_certificates() -> Result<Vec<CertificateDer<'static>>> {
+    // Distribution-managed system bundles (Debian, Fedora, OpenSUSE, Alpine
+    // and FreeBSD). Use the first installed bundle, matching SSL_CERT_FILE.
+    for path in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+        "/usr/local/share/certs/ca-root-nss.crt",
+    ] {
+        match std::fs::read(path) {
+            Ok(pem) => return Ok(from_pem(&pem)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("read TLS root bundle {path}"));
+            }
+        }
+    }
+    anyhow::bail!("no system TLS root bundle found")
+}

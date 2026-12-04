@@ -119,6 +119,24 @@ max_prompt_tokens = 32000
 
 Before Varda allocates a task, it estimates the full agent prompt, including project instructions and task plan content. If the default agent is over budget, Varda uses the first allowed agent with enough budget. If an explicitly assigned agent is over budget, Varda stops and reports which allowed agents can fit the task.
 
+### Agent harness and naming
+
+An agent's NAME carries no behaviour when it declares its `harness` — the CLI that drives the session — explicitly:
+
+```toml
+[agents.ccgo-resident]
+kind = "acp"
+command = "claude"
+harness = "claude"   # claude | codex | opencode | pi | copilot
+env = { ANTHROPIC_BASE_URL = "https://opencode.ai/zen/go" }
+```
+
+`harness` decides the sandboxed resident's LLM endpoint family (see [Orchestration](orchestration.md#self-hosting-orchestrator-varda-orchestrate)): `claude` → the Anthropic allow-list plus the host of `ANTHROPIC_BASE_URL`; `codex` → the OpenAI allow-list plus the host of `OPENAI_BASE_URL`. `copilot` fails closed, and so do `opencode` and `pi` until an endpoint set is declared for them. Without `harness`, Varda falls back to the legacy inference from the agent name (`claude*` → Anthropic, `codex*`/`openai*` → OpenAI), so existing configs behave as before.
+
+`harness` is trusted central config only (`~/.varda/config.toml`): an `include`d fragment that sets it is refused at load, and a fragment-sourced agent's harness is never honoured — the same trust rule as agent env and credentials.
+
+Naming convention: `name = harness + backend + role`, so the name tells you what runs and what it bills against — e.g. `ccgo-worker` / `ccgo-resident` (Claude Code harness on OpenCode Go), `pigo` (pi on OpenCode Go). A name like `claude-worker` for a Claude Code harness talking to a non-Anthropic backend reads as "Anthropic quota" and misleads.
+
 Agents that stream stdout/stderr while working can set `streams_output = true`. Leave it unset, or set it to `false`, for buffered agents such as print-mode CLIs that only write output when the process exits; Varda will then rely on process exit plus `max_seconds` instead of killing solely because the session log is quiet.
 
 # Configuration
@@ -203,6 +221,7 @@ These are the main config knobs that shape execution. The shipped default config
 |---|---|
 | Interactive interpreter agent | `interpreter_agent = "codex"` on `[agents.claude]` makes Codex produce the post-interactive Varda recap. |
 | Skip interpreter/recap pass | `skip_recap = true` on `[agents.shell]` (used by `vmsbsh`/`vdocksh`) skips the post-interactive interpreter pass entirely — no agent is invoked to interpret a bare shell session. |
+| Agent harness | `harness = "claude"` on `[agents.ccgo-resident]` selects the resident LLM endpoint family instead of inferring it from the agent name (central config only). |
 | Agent output streaming | `streams_output = true` is set for Codex; leave it unset or `false` for buffered print-mode agents. |
 | Agent static env | `[agents.claude.env] STATIC_TOOL_VALUE = "enabled"` injects a non-secret agent-specific value. |
 | Per-route env | `env = { GCLOUD_PROJECT = "example-project" }` on `[[routes]]` injects trusted project constants. |
