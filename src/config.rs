@@ -713,6 +713,12 @@ pub fn primitive_needs_tcp_broker(primitive: &str) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SandboxConfig {
+    /// Before a docker/microsandbox launch for a project with a `Cargo.lock`,
+    /// vendor its crates on the host (cached per lockfile hash) and mount them
+    /// read-only with a source replacement so offline `cargo` builds work
+    /// (docs/sandboxing.md, "Offline cargo builds"). Central config only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cargo_vendor: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     /// Path to a Dockerfile to build the sandbox image from. When set, the
@@ -1454,6 +1460,7 @@ impl Config {
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
+            cargo_vendor: false,
             image: None,
             build: None,
             image_from: None,

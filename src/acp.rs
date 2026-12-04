@@ -369,6 +369,7 @@ impl AcpSubprocessClient {
                 .unwrap_or_else(|| working_dir.as_deref().unwrap_or(".")),
             task_path: &request.task_path,
             task_id: request.frontmatter.id,
+            session_log_path: request.session_log_path.as_deref(),
         };
         let session = self
             .sandbox
@@ -938,6 +939,7 @@ impl AcpSubprocessClient {
                 .unwrap_or_else(|| working_dir.as_deref().unwrap_or(".")),
             task_path: &request.task_path,
             task_id: request.frontmatter.id,
+            session_log_path: request.session_log_path.as_deref(),
         };
         let session = self
             .sandbox
@@ -1155,6 +1157,7 @@ impl AcpSubprocessClient {
                 .unwrap_or_else(|| working_dir.as_deref().unwrap_or(".")),
             task_path: &request.task_path,
             task_id: request.frontmatter.id,
+            session_log_path: request.session_log_path.as_deref(),
         };
         let session = self
             .sandbox
@@ -2085,7 +2088,7 @@ fn claude_project_dir(session_root: &Path, project: &str) -> Option<PathBuf> {
     Some(session_root.join(".claude/projects").join(slug))
 }
 
-fn append_session_log(path: &str, content: &str) -> Result<()> {
+pub(crate) fn append_session_log(path: &str, content: &str) -> Result<()> {
     use std::io::Write;
 
     let path = std::path::Path::new(path);
