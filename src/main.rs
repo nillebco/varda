@@ -165,8 +165,7 @@ enum TaskCommand {
         #[arg(long)]
         project: Option<PathBuf>,
         /// Agent to assign the task to. Skips the interactive assignee prompt.
-        /// Without `--interactive`, must be a headless-capable agent (non-empty
-        /// `args`); interactive-only agents are refused at creation.
+        /// Without `--interactive`, interactive-only agents are refused.
         #[arg(long)]
         agent: Option<String>,
         /// Pin this task to a named central sandbox (`[sandboxes.<NAME>]`),
@@ -361,8 +360,8 @@ enum TaskCommand {
         /// Set the task status (backlog, ready, running, review, needs_user, failed, done). Legacy `pending` is accepted as an alias for `review`.
         #[arg(long, value_name = "STATUS")]
         set_status: Option<String>,
-        /// Set the task assignee. Must be a headless-capable agent (non-empty `args`);
-        /// interactive-only agents are refused. Written through to the repo-local
+        /// Set the task assignee. Interactive-only agents are refused.
+        /// Written through to the repo-local
         /// `.varda/tasks/` definition when one exists (the definition wins at dispatch).
         #[arg(long, value_name = "AGENT")]
         set_agent: Option<String>,
@@ -881,18 +880,16 @@ async fn run_cli() -> Result<()> {
                 } else {
                     say!(result_output.print, "created task {}", task_path.display());
                 }
+                if edit {
+                    open_editor(&task::task_brief_path(&config, &task_path)?)?;
+                }
                 if exec {
-                    if edit {
-                        open_editor(&task_path)?;
-                    }
                     if background {
                         spawn_task_in_background(&task_path)?;
                     } else {
                         run_task_command_with(&task_path, interactive, quiet, &result_output)
                             .await?;
                     }
-                } else if edit {
-                    open_editor(&task_path)?;
                 }
             }
             TaskCommand::List { project, all } => {
@@ -959,8 +956,8 @@ async fn run_cli() -> Result<()> {
             TaskCommand::Edit { task } => {
                 let config_path = config::config_file()?;
                 let config = config::load_config(&config_path)?;
-                let resolved = task::resolve_task_reference(&config, &task)?;
-                open_editor(&resolved)?;
+                let resolved = task::resolve_task_reference_without_materializing(&config, &task)?;
+                open_editor(&task::task_brief_path(&config, &resolved)?)?;
             }
             TaskCommand::Inspect { task } => {
                 inspect_task_command(&task)?;
@@ -3297,12 +3294,7 @@ async fn run_task_path_for_parallel(
     lineage: Option<SpawnLineage>,
 ) -> Result<ParallelRunReport> {
     let task_path = task::resolve_task_reference(&config, &task_path)?;
-    let mut task_document = task::load_task(&task_path)?;
-    // Sync DEFINITION-owned fields (assignee, sandbox, allow_commands, bounds)
-    // from the repo-local DEFINITION before route/agent resolution reads them
-    // below (#1024) and persist to the operations copy.
-    task::sync_definition_fields_from_repo(&mut task_document)?;
-    task::write_task(&task_document)?;
+    let task_document = task::prepare_task_dispatch(&task_path, |_| {})?;
     let route = routing::match_route_for_task(&config, &task_document, false)?;
     let id = task_document
         .frontmatter
@@ -5424,15 +5416,11 @@ async fn run_task_command_with(
     let config_path = config::config_file()?;
     let config = config::resolve_config(&config_path)?;
     let task_path = task::resolve_task_reference(&config, task_path)?;
-    let mut task_document = task::load_task(&task_path)?;
-    // Sync DEFINITION-owned fields (assignee, sandbox, allow_commands, bounds)
-    // from the repo-local DEFINITION before route/agent resolution reads them
-    // below (#1024) and persist to the operations copy.
-    task::sync_definition_fields_from_repo(&mut task_document)?;
-    if result_output.requested() {
-        task_document.frontmatter.bounds.bare_result = true;
-    }
-    task::write_task(&task_document)?;
+    let task_document = task::prepare_task_dispatch(&task_path, |doc| {
+        if result_output.requested() {
+            doc.frontmatter.bounds.bare_result = true;
+        }
+    })?;
     let id_str = task_document
         .frontmatter
         .id
@@ -5944,29 +5932,26 @@ async fn resume_task_command(
     let config_path = config::config_file()?;
     let config = config::resolve_config(&config_path)?;
     let task_path = task::resolve_task_reference(&config, task_path)?;
-    let mut task_document = task::load_task(&task_path)?;
-    // Sync DEFINITION-owned fields (assignee, sandbox, allow_commands, bounds)
-    // from the repo-local DEFINITION before route/client resolution reads them
-    // in `run_captured_resume_command` below (#1024); persisted together with
-    // the status/requires_user write just below.
-    task::sync_definition_fields_from_repo(&mut task_document)?;
-    let was_needs_user = task_document.frontmatter.status == task::TaskStatus::NeedsUser;
+    let mut was_needs_user = false;
+    let mut task_document = task::prepare_task_dispatch(&task_path, |doc| {
+        was_needs_user = doc.frontmatter.status == task::TaskStatus::NeedsUser;
+        doc.set_status(task::TaskStatus::Ready);
+        doc.frontmatter.requires_user = false;
+    })?;
+
+    let (offer_editor, confirm_session_resume) =
+        resume_prompt_policy(was_needs_user, confirmed_resume);
+    if offer_editor && prompt_yes_no("Open editor to complete the task update?", true)? {
+        open_editor(&task::task_brief_path(&config, &task_path)?)?;
+        task_document = task::load_task(&task_path)?;
+        task::sync_definition_fields_from_repo(&mut task_document)?;
+    }
+
     let captured_resume_command = if fresh {
         None
     } else {
         latest_agent_resume_command(&task_document)
     };
-
-    task_document.set_status(task::TaskStatus::Ready);
-    task_document.frontmatter.requires_user = false;
-    task::write_task(&task_document)?;
-
-    let (offer_editor, confirm_session_resume) =
-        resume_prompt_policy(was_needs_user, confirmed_resume);
-    if offer_editor && prompt_yes_no("Open editor to complete the task update?", true)? {
-        open_editor(&task_path)?;
-    }
-
     if let Some(resume_command) = captured_resume_command {
         println!("Captured agent resume command found:");
         println!("  {resume_command}");
@@ -6081,16 +6066,19 @@ async fn run_captured_resume_command(
 fn set_sandbox_command(task_ref: &Path, sandbox: &str) -> Result<()> {
     let config_path = config::config_file()?;
     let config = config::resolve_config(&config_path)?;
-    let task_path = task::resolve_task_reference(&config, task_ref)?;
-    let mut doc = task::load_task(&task_path)?;
-    let previous = repin_task_sandbox(&config, &mut doc.frontmatter, sandbox)?;
-    // Write-through: the repo-local DEFINITION wins at dispatch
-    // (`sync_definition_fields_from_repo`), so a pin written only to the
-    // operations copy would be silently reverted on the next run (#1576).
-    let written = task::write_task_and_definition_routing(&doc, &[task::RoutingField::Sandbox])?;
+    let task_path = task::resolve_task_reference_without_materializing(&config, task_ref)?;
+    let (written, previous) = task::update_task_fields(
+        &config,
+        &task_path,
+        Some(task::RoutingField::Sandbox),
+        |doc| {
+            repin_task_sandbox(&config, &mut doc.frontmatter, sandbox)?;
+            Ok(())
+        },
+    )?;
     println!(
         "{}: sandbox {} -> {sandbox}",
-        task_path.display(),
+        written[0].display(),
         previous.as_deref().unwrap_or("(route default)")
     );
     if let Some(definition) = written.get(1) {
@@ -6146,7 +6134,7 @@ fn update_tasks_command(
     // may define agents), so the --set-agent path resolves includes; the
     // status-only path keeps the plain central load it always had.
     let config = if set_agent.is_some() {
-        config::resolve_config(&config_path)?
+        config::resolve_config_for_task_update(&config_path)?
     } else {
         config::load_config(&config_path)?
     };
@@ -6158,7 +6146,9 @@ fn update_tasks_command(
     }
 
     let task_paths: Vec<PathBuf> = if let Some(task_ref) = task_ref {
-        vec![task::resolve_task_reference(&config, task_ref)?]
+        vec![task::resolve_task_reference_without_materializing(
+            &config, task_ref,
+        )?]
     } else {
         let summaries: Vec<task::TaskSummary> = if all {
             task::list_all_tasks(&config)?
@@ -6205,33 +6195,29 @@ fn update_tasks_command(
         }
     }
 
+    let mut state_paths = Vec::new();
     for path in &task_paths {
-        let mut doc = task::load_task(path)?;
-        if let Some(status) = new_status {
-            doc.set_status(status);
-        }
-        if let Some(agent) = set_agent {
-            doc.set_assignee(agent);
-            // Write-through: the repo-local DEFINITION wins at dispatch
-            // (`sync_definition_fields_from_repo`), so the pin must land in
-            // both files or the next run silently reverts it (#1576). Status
-            // stays operations-copy-only (it is runtime STATE).
-            let written =
-                task::write_task_and_definition_routing(&doc, &[task::RoutingField::Assignee])?;
-            println!("updated {}", path.display());
-            if let Some(definition) = written.get(1) {
-                println!("updated definition {}", definition.display());
+        let field = set_agent.map(|_| task::RoutingField::Assignee);
+        let (written, _) = task::update_task_fields(&config, path, field, |doc| {
+            if let Some(status) = new_status {
+                doc.set_status(status);
             }
-        } else {
-            task::write_task(&doc)?;
-            println!("updated {}", path.display());
+            if let Some(agent) = set_agent {
+                doc.set_assignee(agent);
+            }
+            Ok(())
+        })?;
+        println!("updated {}", written[0].display());
+        if let Some(definition) = written.get(1) {
+            println!("updated definition {}", definition.display());
         }
+        state_paths.push(written[0].clone());
     }
 
-    println!("updated {} task(s)", task_paths.len());
+    println!("updated {} task(s)", state_paths.len());
 
     if config.git.auto_commit {
-        let paths_ref: Vec<&Path> = task_paths.iter().map(|p| p.as_path()).collect();
+        let paths_ref: Vec<&Path> = state_paths.iter().map(|p| p.as_path()).collect();
         git::commit_task_files(&paths_ref, "Update tasks")?;
         println!("committed changes");
     }

@@ -1491,6 +1491,26 @@ pub fn agent_cli_kind(command: &str, args: &[String]) -> Option<AgentCli> {
     None
 }
 
+pub(crate) fn is_shell_command(command: &str) -> bool {
+    let program = Path::new(command)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or(command);
+    [
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ash",
+        "fish",
+        "pwsh",
+        "powershell",
+        "cmd",
+    ]
+    .iter()
+    .any(|shell| program.eq_ignore_ascii_case(shell))
+}
+
 /// Splits `script` into segments on `;`, `&`, `|`, and newline, but only when those
 /// characters appear outside a single- or double-quoted span — a naive substring
 /// split would treat a separator character inside a quoted string literal (e.g.
@@ -3478,6 +3498,18 @@ pub fn resolve_config_for_diagnostics(path: impl AsRef<Path>) -> Result<(Config,
 }
 
 fn resolve_config_with_mode(path: &Path, mode: VerifyMode) -> Result<(Config, Vec<String>)> {
+    let (config, warnings) = resolve_config_metadata(path, mode)?;
+    validate_requirements(&config)?;
+    Ok((config, warnings))
+}
+
+/// Resolve verified includes for a task update. Host command and secret
+/// availability is checked when the task runs.
+pub(crate) fn resolve_config_for_task_update(path: &Path) -> Result<Config> {
+    resolve_config_metadata(path, VerifyMode::Strict).map(|(config, _)| config)
+}
+
+fn resolve_config_metadata(path: &Path, mode: VerifyMode) -> Result<(Config, Vec<String>)> {
     let mut config = parse_central_config(path)?;
     let config_dir = path
         .parent()
@@ -3486,7 +3518,6 @@ fn resolve_config_with_mode(path: &Path, mode: VerifyMode) -> Result<(Config, Ve
     validate_trackers(&config.trackers)?;
     remove_legacy_codex_exec_args(&mut config);
     add_varda_project_dir_to_default_agents(&mut config);
-    validate_requirements(&config)?;
 
     Ok((config, warnings))
 }
