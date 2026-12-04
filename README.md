@@ -75,6 +75,8 @@ Providers: **docker** (or podman, via `engine = "podman"`), **microsandbox** (mi
 
 Credentials are named, not embedded: config references a host env var or a secret-store key, and the value is resolved at launch. A repo-committed `.varda` is treated as untrusted and clamped to a hardening floor.
 
+API keys can stay out of the box entirely: `varda task add --secret NAME` starts a per-task credential injector on the host. The box gets `NAME_BASE_URL` (reverse mode), or a placeholder and a per-task CA for clients with a fixed host (MITM mode: gh, git, uv). The injector adds the real value to requests for the secret's declared hosts only. It works with microsandbox, docker and processcontainer. See [task secrets](docs/sandboxing.md#task-secrets-credential-injector).
+
 ### Windows without admin rights
 
 `primitive = "processcontainer"` runs the agent in a Windows MXC BaseContainer, built on `mxc-sdk` 1.0.1. It needs no administrator rights, no Hyper-V, no Docker and no WSL, so it works on managed corporate laptops and Cloud PCs. Egress goes through a host-side proxy that enforces the same hostname allowlist as the other providers. A host service such as a local MCP broker can be allowed by naming it, e.g. `"127.0.0.1:8765"`.
