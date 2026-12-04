@@ -2760,7 +2760,28 @@ fn process_alive(pid: u32) -> bool {
     result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: OpenProcess only opens a query handle; it is closed on every path
+    // below, and GetExitCodeProcess writes only to the local `exit_code`.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            // Like EPERM on unix: a live process we may not query still counts.
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+        }
+        let mut exit_code = 0u32;
+        let queried = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        queried != 0 && exit_code == STILL_ACTIVE as u32
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn process_alive(_pid: u32) -> bool {
     true
 }
@@ -2781,17 +2802,25 @@ fn pending_user_request(config: &config::Config, doc: &task::TaskDocument) -> Op
 
 /// Hand `answer` to the broker waiting on `task_path`: write the answer file,
 /// then put the task back to `running` (the waiting broker polls the status,
-/// then reads the answer). No new agent session is started.
-fn deliver_user_answer(config: &config::Config, task_path: &Path, id: u64, answer: &str) -> Result<()> {
+/// then reads the answer). No new agent session is started. Only a task still
+/// `needs_user` is touched, under the task lock: a late editor save (the waiter
+/// timed out, or the task settled meanwhile) must not resurrect it. Returns
+/// whether the answer was delivered.
+fn deliver_user_answer(config: &config::Config, task_path: &Path, id: u64, answer: &str) -> Result<bool> {
     let (_, answer_path) = user_request_paths(config, id);
-    fs::write(&answer_path, answer)
-        .with_context(|| format!("failed to write the answer at {}", answer_path.display()))?;
+    let mut delivered = false;
     task::update_task_fields(config, task_path, None, |doc| {
+        if doc.frontmatter.status != task::TaskStatus::NeedsUser {
+            return Ok(());
+        }
+        fs::write(&answer_path, answer)
+            .with_context(|| format!("failed to write the answer at {}", answer_path.display()))?;
         doc.set_status(task::TaskStatus::Running);
         doc.frontmatter.requires_user = false;
+        delivered = true;
         Ok(())
     })?;
-    Ok(())
+    Ok(delivered)
 }
 
 /// `varda task resume` on a task whose session is blocked in `request_user`:
@@ -2824,8 +2853,22 @@ fn answer_user_request_command(
         .filter(|line| !line.starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n");
-    deliver_user_answer(config, task_path, request.task_id, answer.trim())?;
-    println!("Answer delivered; the waiting session continues.");
+    // The editor can stay open past the waiter's deadline. Deliver only to the
+    // SAME request: never to a later question the agent asked after timing out,
+    // and never to a task that already settled.
+    let still_waiting = task::load_task(task_path)
+        .ok()
+        .and_then(|doc| pending_user_request(config, &doc))
+        .is_some_and(|current| &current == request);
+    if still_waiting && deliver_user_answer(config, task_path, request.task_id, answer.trim())? {
+        println!("Answer delivered; the waiting session continues.");
+    } else {
+        let _ = fs::remove_file(&answer_path);
+        println!(
+            "Task {} is no longer waiting for this answer (it timed out or was resumed); nothing was delivered.",
+            request.task_id
+        );
+    }
     Ok(())
 }
 
@@ -3028,9 +3071,11 @@ impl orchestration::SubtaskHost for VardaSubtaskHost {
         let (_, answer) = user_request_paths(&self.config, num);
         let text = fs::File::open(&answer)
             .and_then(|file| {
-                let mut text = String::new();
-                file.take(MAX_USER_ANSWER_BYTES).read_to_string(&mut text)?;
-                Ok(text)
+                let mut bytes = Vec::new();
+                file.take(MAX_USER_ANSWER_BYTES).read_to_end(&mut bytes)?;
+                // Lossy, not all-or-nothing: the byte cap can cut a multi-byte
+                // character in half, and that must not discard the whole answer.
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
             })
             .unwrap_or_default();
         Ok(Some(text.trim().to_owned()))
@@ -8243,7 +8288,7 @@ mod tests {
         // dispatching a second session.
         let request = pending_user_request(&config, &doc).expect("a live request is pending");
         assert_eq!(request.question, "Merge #12 onto main?");
-        deliver_user_answer(&config, &state_path(), 7, "yes, after CI").unwrap();
+        assert!(deliver_user_answer(&config, &state_path(), 7, "yes, after CI").unwrap());
         assert_eq!(host.user_answer(&project, "7").unwrap().as_deref(), Some("yes, after CI"));
         host.end_user_request(&project, "7", true);
         let doc = task::load_task(state_path()).unwrap();
@@ -8285,6 +8330,57 @@ mod tests {
         assert!(!marker.exists());
         let err = host.ask_user(&root.join("other"), "7", "q", 600).unwrap_err();
         assert!(err.contains("not found"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn late_answer_does_not_resurrect_a_settled_task() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("ask-late");
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(FakeHostCommands::default());
+        let state_path = VardaTaskControlPlane::new(config.clone()).find(&project, 7).unwrap().path;
+        host.ask_user(&project, "7", "merge?", 600).unwrap();
+
+        // The waiter times out while the user's editor is still open, and the
+        // agent carries on and settles the task.
+        host.end_user_request(&project, "7", false);
+        task::update_task_fields(&config, &state_path, None, |doc| {
+            doc.set_status(task::TaskStatus::Review);
+            Ok(())
+        })
+        .unwrap();
+
+        // The late editor save must not flip the settled task back to running,
+        // nor leave an answer file nobody will read.
+        assert!(!deliver_user_answer(&config, &state_path, 7, "too late").unwrap());
+        let doc = task::load_task(&state_path).unwrap();
+        assert_eq!(doc.frontmatter.status, task::TaskStatus::Review);
+        assert!(!user_request_paths(&config, 7).1.exists(), "no stray answer file");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn user_answer_survives_a_cap_cut_multibyte_character() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("ask-big");
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(FakeHostCommands::default());
+        let state_path = VardaTaskControlPlane::new(config.clone()).find(&project, 7).unwrap().path;
+        host.ask_user(&project, "7", "details?", 600).unwrap();
+        task::update_task_fields(&config, &state_path, None, |doc| {
+            doc.set_status(task::TaskStatus::Running);
+            Ok(())
+        })
+        .unwrap();
+
+        // An answer over the byte cap whose multi-byte character straddles the
+        // cut: the valid prefix must survive, not vanish into an empty answer.
+        let (_, answer_path) = user_request_paths(&config, 7);
+        let mut big = "a".repeat(MAX_USER_ANSWER_BYTES as usize - 1);
+        big.push('é');
+        fs::write(&answer_path, &big).unwrap();
+        let answer = host.user_answer(&project, "7").unwrap().expect("answered");
+        assert!(answer.len() >= MAX_USER_ANSWER_BYTES as usize - 1, "len {}", answer.len());
+        assert!(answer.starts_with("aaa"), "the valid prefix survives");
         std::fs::remove_dir_all(&root).ok();
     }
 
