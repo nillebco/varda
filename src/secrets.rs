@@ -8,8 +8,8 @@
 //! logged, serialized, or written to task/recap/run files; errors name the
 //! secret and resolver kind, never the value.
 //!
-//! No proxy lives here yet (step 2 wires the per-task injector); this module is
-//! the config + resolution half it will consume.
+//! The per-task injector in `sandbox::credential_proxy` uses this catalog and
+//! resolver to authorize and fill upstream request headers.
 
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -484,6 +484,7 @@ impl SecretResolver {
     }
 
     /// Override the fnox program (tests point this at a fake `fnox` script).
+    #[cfg(test)]
     pub fn with_program(mut self, program: impl Into<String>) -> Self {
         self.program = program.into();
         self

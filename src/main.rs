@@ -2686,6 +2686,7 @@ fn build_client(
     // (see its doc). Always overwritten below — both match arms assign it.
     #[allow(unused_assignments)]
     let mut untrusted_env_keys: Vec<String> = Vec::new();
+    let mut credentials = None;
     let provider = match project_path {
         Some(project_path) => {
             // POLICY vs MOUNT split (task #598): the sandbox/route/`.varda` policy
@@ -2705,7 +2706,11 @@ fn build_client(
                 pinned_sandbox,
                 Some(agent_config),
             )?;
-            secrets::validate_selection(&resolved.secrets, selected_secrets)?;
+            credentials = sandbox::credential_proxy::CredentialConfig::new(
+                std::mem::take(&mut resolved.secrets),
+                selected_secrets,
+                resolved.config.secrets_scope.clone(),
+            )?;
             apply_egress_override(&mut resolved.config, egress_override)?;
             // Re-validated at every launch (not only at `task add`): the sandbox's
             // roots may have changed, or a link under a root been re-pointed.
@@ -2745,7 +2750,11 @@ fn build_client(
                     sandbox.restrict_sandbox_secrets()?;
                 }
                 let catalog = config.trusted_secrets_for(&sandbox, Some(agent_config))?;
-                secrets::validate_selection(&catalog, selected_secrets)?;
+                credentials = sandbox::credential_proxy::CredentialConfig::new(
+                    catalog,
+                    selected_secrets,
+                    sandbox.secrets_scope,
+                )?;
             }
             if !task_mounts.is_empty() {
                 anyhow::bail!(
@@ -2788,20 +2797,33 @@ fn build_client(
             }
         }
     };
+    if credentials.is_some() && provider.name() == "local" {
+        anyhow::bail!("task credentials require an isolating sandbox");
+    }
     // Resolve `${fnox:NAME}` bindings on the HOST at prepare time, injecting only the
     // resolved value. Static env carries the (possibly untrusted `.varda`) sandbox/route
     // origins; agent env is trusted central config UNLESS the agent itself was merged
     // in from an untrusted (fragment-`include`d) origin — see `AgentConfig::untrusted`.
+    if let Some(credentials) = &credentials {
+        static_env.retain(|key, _| !credentials.reserves_env(key));
+    }
     resolve_env_secrets(&mut static_env, &untrusted_env_keys)?;
     let mut agent_config = agent_config.clone();
     let untrusted_agent_env_keys = agent_untrusted_env_keys(&agent_config);
+    if let Some(credentials) = &credentials {
+        if let Some(key) = identity.auth_env.keys().find(|key| credentials.reserves_env(key)) {
+            anyhow::bail!("sandbox identity env target '{key}' conflicts with a task credential");
+        }
+        agent_config.env.retain(|key, _| !credentials.reserves_env(key));
+    }
     resolve_env_secrets(&mut agent_config.env, &untrusted_agent_env_keys)?;
     Ok(acp::AcpSubprocessClient::with_sandbox_env(
         display_name,
         &agent_config,
         provider,
         static_env,
-    ))
+    )
+    .with_credentials(credentials))
 }
 
 /// Prepend the `--mount DIR:ro:path` directories to the sandbox PATH, in mount
