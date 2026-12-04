@@ -384,6 +384,29 @@ fn response_masking_catches_a_value_split_across_reads() {
 }
 
 #[test]
+fn response_masking_hides_a_value_that_extends_another() {
+    // One secret's value is a strict prefix of another's. Masking the shorter
+    // first would leave the longer value's tail visible; longest-first (the
+    // Redactor's own order, and the order `upstream` sorts `values` into for the
+    // head) must mask the whole longer value even across read boundaries.
+    let values = [
+        Zeroizing::new(b"abc123".to_vec()),
+        Zeroizing::new(b"abc123def456".to_vec()),
+    ];
+    let mut redactor = Redactor::new(&values);
+    let body = b"token=abc123def456;again=abc123def456.".to_vec();
+    let mut out = Vec::new();
+    for chunk in body.chunks(5) {
+        out.extend(redactor.push(chunk));
+    }
+    out.extend(redactor.finish());
+    assert_eq!(out.len(), body.len(), "same length keeps framing valid");
+    let out = String::from_utf8(out).unwrap();
+    assert!(!out.contains("abc123def456"), "{out}");
+    assert!(!out.contains("def456"), "the longer value's tail leaked: {out}");
+}
+
+#[test]
 fn placeholder_prefix_is_mitm_only_and_shaped() {
     let mut catalog = BTreeMap::from([(
         NAME.to_owned(),

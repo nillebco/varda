@@ -1154,6 +1154,9 @@ fn upstream(
             prelude.extend_from_slice(b"\r\n");
         }
     }
+    // Mask longer values first: when one value is a prefix of another, masking
+    // the shorter one first would destroy the longer match and leak its tail.
+    values.sort_by(|a, b| b.len().cmp(&a.len()));
     if !state.active(channel) {
         return Ok(());
     }
@@ -1202,14 +1205,19 @@ fn upstream(
     Ok(())
 }
 
-/// Overwrite every occurrence of `value` in `bytes` with `*` (same length, so
-/// framing is unchanged).
-fn mask(bytes: &mut [u8], value: &[u8]) {
+/// Overwrite occurrences of `value` that START before `limit` with `*` (same
+/// length, so framing is unchanged). Occurrences at or after `limit` are left
+/// for a later read: a shorter value that is a prefix of a longer one must not
+/// be masked while the longer value could still arrive and complete over it.
+fn mask(bytes: &mut [u8], value: &[u8], limit: usize) {
     if value.is_empty() || bytes.len() < value.len() {
         return;
     }
     let mut at = 0;
     while at + value.len() <= bytes.len() {
+        if at >= limit {
+            break;
+        }
         if &bytes[at..at + value.len()] == value {
             bytes[at..at + value.len()].fill(b'*');
             at += value.len();
@@ -1220,9 +1228,15 @@ fn mask(bytes: &mut [u8], value: &[u8]) {
 }
 
 /// Masks the injected values in a streamed response body. Holds back the last
-/// `longest - 1` bytes so a value split across reads is still caught.
+/// `longest - 1` bytes so a value split across reads is still caught. Values are
+/// masked longest first, and only occurrences that start before the held-back
+/// tail: an occurrence starting there is fully present (any longer value over it
+/// has arrived too), so a shorter value that is a prefix of a longer one cannot
+/// be masked prematurely and destroy the longer match.
 struct Redactor<'a> {
     values: &'a [Zeroizing<Vec<u8>>],
+    /// Indices into `values`, longest first.
+    order: Vec<usize>,
     pending: Zeroizing<Vec<u8>>,
     keep: usize,
 }
@@ -1235,8 +1249,11 @@ impl<'a> Redactor<'a> {
             .max()
             .unwrap_or(0)
             .saturating_sub(1);
+        let mut order: Vec<usize> = (0..values.len()).collect();
+        order.sort_by(|&i, &j| values[j].len().cmp(&values[i].len()));
         Self {
             values,
+            order,
             pending: Zeroizing::new(Vec::new()),
             keep,
         }
@@ -1247,18 +1264,19 @@ impl<'a> Redactor<'a> {
             return bytes.to_vec();
         }
         self.pending.extend_from_slice(bytes);
-        for value in self.values {
-            mask(&mut self.pending, value);
-        }
         let ready = self.pending.len().saturating_sub(self.keep);
+        for &i in &self.order {
+            mask(&mut self.pending, &self.values[i], ready);
+        }
         let out = self.pending[..ready].to_vec();
         self.pending.drain(..ready);
         out
     }
 
     fn finish(&mut self) -> Vec<u8> {
-        for value in self.values {
-            mask(&mut self.pending, value);
+        let len = self.pending.len();
+        for &i in &self.order {
+            mask(&mut self.pending, &self.values[i], len);
         }
         std::mem::take(&mut *self.pending)
     }
