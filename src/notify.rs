@@ -120,6 +120,7 @@ mod tests {
     fn writes_user_interaction_notification() {
         let root = std::env::temp_dir().join(format!("varda-notify-{}", std::process::id()));
         let config = Config {
+            secrets: Default::default(),
             defaults: Defaults {
                 timeout_seconds: 600,
                 operations_dir: root.display().to_string(),

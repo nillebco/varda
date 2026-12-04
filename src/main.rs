@@ -83,7 +83,6 @@ enum Command {
     Doctor,
     /// Manage Varda configuration.
     Config {
-        secrets: std::collections::BTreeMap::new(),
         #[command(subcommand)]
         command: ConfigCommand,
     },
@@ -638,8 +637,7 @@ async fn run_cli() -> Result<()> {
         Command::Doctor => {
             host_doctor::doctor_host_command().await?;
         }
-        Command::Config {
-            secrets: std::collections::BTreeMap::new(), command } => match command {
+        Command::Config { command } => match command {
             ConfigCommand::Edit => {
                 let config_path = config::config_file()?;
                 open_editor(&config_path)?;
@@ -767,36 +765,8 @@ async fn run_cli() -> Result<()> {
                 {
                     let confirmed_resume =
                         !egress.is_empty() || !mounts.is_empty() || !secrets.is_empty();
-                    let mut existing_task = task::load_task(&existing)?;
-                    let mounts = resolve_task_mount_specs(
-                        &config,
-                        &project_path,
-                        existing_task.frontmatter.sandbox.as_deref(),
-                        &mounts,
-                    )?;
-                    for mount in mounts {
-                        if !existing_task.frontmatter.bounds.mounts.contains(&mount) {
-                            existing_task.frontmatter.bounds.mounts.push(mount);
-                        }
-                    }
-                    for host in &egress {
-                        if !existing_task
-                            .frontmatter
-                            .bounds
-                            .egress
-                            .iter()
-                            .any(|saved| saved.eq_ignore_ascii_case(host))
-                        {
-                            existing_task.frontmatter.bounds.egress.push(host.clone());
-                        }
-                    }
-                    for name in &secrets {
-                        if !existing_task.frontmatter.bounds.secrets.contains(name) {
-                            existing_task.frontmatter.bounds.secrets.push(name.clone());
-                        }
-                    }
-                    task::write_task(&existing_task)?;
-                    let fresh = existing_task.frontmatter.status == task::TaskStatus::Done;
+                    let fresh =
+                        update_reused_task_bounds(&config, &existing, &egress, &mounts, &secrets)?;
                     if fresh {
                         println!(
                             "task {} already exists and is done — starting a fresh session",
@@ -826,52 +796,21 @@ async fn run_cli() -> Result<()> {
                         );
                     }
                 }
-                // Refuse a bad `--mount` before anything is created, and store it
-                // canonical so a resume mounts exactly what was validated here.
-                let mounts =
-                    resolve_task_mount_specs(&config, &project_path, sandbox.as_deref(), &mounts)?;
-                let assignee = if let Some(ref agent_name) = agent {
-                    routing::match_route(&config, &project_path, Some(agent_name))?;
-                    Some(agent_name.clone())
+                let assignee = if agent.is_some() {
+                    agent
                 } else {
                     let default_route = routing::match_route(&config, &project_path, None)?;
-                    let default_assignee = default_route.display_name().to_owned();
-                    let assignee = prompt_assignee(&default_assignee)?;
-                    if let Some(assignee) = assignee.as_deref() {
-                        routing::match_route(&config, &project_path, Some(assignee))?;
-                    }
-                    assignee
+                    prompt_assignee(default_route.display_name())?
                 };
-                // Refuse an unknown `--secret` before anything is created: it
-                // must SELECT from the configured catalog (central + resolved
-                // sandbox + assigned agent), never add to it.
-                if !secrets.is_empty() {
-                    let routing_root = routing_root_for(&project_path);
-                    let resolved = config.resolve_sandbox_for(
-                        &project_path,
-                        &routing_root,
-                        sandbox.as_deref(),
-                    )?;
-                    let mut catalog = resolved.secrets;
-                    if let Some(agent_name) = assignee.as_deref()
-                        && let Some(agent) = config.agents.get(agent_name)
-                    {
-                        secrets::merge_trusted_secrets(
-                            &mut catalog,
-                            &agent.secrets,
-                            agent.untrusted,
-                            "fragment-sourced agent",
-                        )?;
-                    }
-                    for name in &secrets {
-                        if !catalog.contains_key(name) {
-                            anyhow::bail!(
-                                "secret '{name}' is not configured; add a `[secrets.{name}]` \
-                                 entry to the central config (or the resolved sandbox/agent)"
-                            );
-                        }
-                    }
-                }
+                let route = routing::match_route(&config, &project_path, assignee.as_deref())?;
+                let mounts = validate_task_launch_options(
+                    &config,
+                    &project_path,
+                    sandbox.as_deref(),
+                    &route.agent,
+                    &secrets,
+                    &mounts,
+                )?;
                 let task_path = if let Some(tracker_name) = tracker.as_deref() {
                     tracker::sync::add_tracker_task(
                         &config,
@@ -2549,10 +2488,11 @@ fn resolve_sandbox_primitive(
     config: &config::Config,
     project_path: &Path,
     pinned: Option<&str>,
+    agent: &config::AgentConfig,
 ) -> String {
     let routing_root = routing_root_for(project_path);
     config
-        .resolve_sandbox_for(project_path, &routing_root, pinned)
+        .resolve_sandbox_for_agent(project_path, &routing_root, pinned, Some(agent))
         .map(|resolved| resolved.config.primitive)
         .unwrap_or_else(|_| "local".to_owned())
 }
@@ -2745,8 +2685,12 @@ fn build_client(
             // `routing_root_for` would return the WORKTREE root, not the mother.
             let policy_path = policy_path.unwrap_or(project_path);
             let routing_root = routing_root_for(policy_path);
-            let mut resolved =
-                config.resolve_sandbox_for(policy_path, &routing_root, pinned_sandbox)?;
+            let mut resolved = config.resolve_sandbox_for_agent(
+                policy_path,
+                &routing_root,
+                pinned_sandbox,
+                Some(agent_config),
+            )?;
             apply_egress_override(&mut resolved.config, egress_override)?;
             // Re-validated at every launch (not only at `task add`): the sandbox's
             // roots may have changed, or a link under a root been re-pointed.
@@ -2880,19 +2824,85 @@ fn apply_task_mount_path(
     Ok(())
 }
 
-/// Validate `--mount` specs against the sandbox the task at `project_path` would
-/// launch in, returning them in their stored, canonical `DIR:ro[:path]` form.
-fn resolve_task_mount_specs(
+/// Validate prospective launch bounds before persisting a reused task.
+fn update_reused_task_bounds(
     config: &config::Config,
-    project_path: &Path,
-    pinned_sandbox: Option<&str>,
+    path: &Path,
+    egress: &[String],
+    mounts: &[String],
+    secrets: &[String],
+) -> Result<bool> {
+    let mut fresh = false;
+    task::update_task_locked(path, |raw| {
+        let mut existing = task::load_task(path)?;
+        task::sync_definition_fields_from_repo(&mut existing)?;
+        let mounts = if secrets.is_empty() && mounts.is_empty() {
+            Vec::new()
+        } else {
+            let route = routing::match_route_for_task(config, &existing, false)?;
+            let project = existing
+                .frontmatter
+                .policy_project()
+                .map(Path::new)
+                .context("task frontmatter is missing project")?;
+            validate_task_launch_options(
+                config,
+                project,
+                existing.frontmatter.sandbox.as_deref(),
+                &route.agent,
+                secrets,
+                mounts,
+            )?
+        };
+        let bounds = &mut existing.frontmatter.bounds;
+        for mount in mounts {
+            if !bounds.mounts.contains(&mount) {
+                bounds.mounts.push(mount);
+            }
+        }
+        for host in egress {
+            if !bounds
+                .egress
+                .iter()
+                .any(|saved| saved.eq_ignore_ascii_case(host))
+            {
+                bounds.egress.push(host.clone());
+            }
+        }
+        for name in secrets {
+            if !bounds.secrets.contains(name) {
+                bounds.secrets.push(name.clone());
+            }
+        }
+        if !secrets.is_empty() {
+            task::write_definition_secret_selection(&existing)?;
+        }
+        fresh = existing.frontmatter.status == task::TaskStatus::Done;
+        raw.frontmatter = existing.frontmatter;
+        Ok(true)
+    })?;
+    Ok(fresh)
+}
+
+/// Validate secret names and canonicalize mounts against the same sandbox policy.
+fn validate_task_launch_options(
+    config: &config::Config,
+    project: &Path,
+    sandbox: Option<&str>,
+    agent: &str,
+    names: &[String],
     mounts: &[String],
 ) -> Result<Vec<String>> {
-    if mounts.is_empty() {
+    if names.is_empty() && mounts.is_empty() {
         return Ok(Vec::new());
     }
-    let routing_root = routing_root_for(project_path);
-    let resolved = config.resolve_sandbox_for(project_path, &routing_root, pinned_sandbox)?;
+    let resolved = config.resolve_sandbox_for_agent(
+        project,
+        &routing_root_for(project),
+        sandbox,
+        config.agents.get(agent),
+    )?;
+    secrets::validate_selection(&resolved.secrets, names)?;
     Ok(
         sandbox::resolve_task_mounts(&resolved.name, &resolved.config, mounts)?
             .iter()
@@ -3240,10 +3250,9 @@ fn run_host_credential_command(
     timeout: Option<std::time::Duration>,
 ) -> Result<String> {
     let Some(timeout) = timeout else {
-        let output = std::process::Command::new(program)
-            .args(args)
-            .output()
-            .with_context(|| format!("failed to spawn host credential command `{program}`"))?;
+        let output =
+            capture_host_credential_command(std::process::Command::new(program).args(args))
+                .with_context(|| format!("failed to spawn host credential command `{program}`"))?;
         return credential_command_output(program, args, output);
     };
     // Bounded: poll the child, drain its pipes on helper threads (so a chatty
@@ -3292,6 +3301,13 @@ fn run_host_credential_command(
         stderr: stderr.recv_timeout(grace).unwrap_or_default(),
     };
     credential_command_output(program, args, output)
+}
+
+/// Capture a host credential process for the caller's output handling.
+fn capture_host_credential_command(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    command.stdin(std::process::Stdio::null()).output()
 }
 
 fn credential_command_output(
@@ -3411,6 +3427,7 @@ async fn run_task_path_for_parallel(
                 &config,
                 policy_path.as_deref().unwrap_or(&project_path),
                 task_document.frontmatter.sandbox.as_deref(),
+                agent_config,
             ),
             project_path,
             fallback_agent: route.agent.clone(),
@@ -5209,7 +5226,8 @@ fn resolve_resident_launch(config: &config::Config, workspace: &Path) -> Result<
     // Orchestrate/resident launch has no task frontmatter → no task-pinned
     // override. Route/`.varda`/defaults precedence is unchanged, keeping
     // `enforce_resident_launch` intact.
-    let resolved = config.resolve_sandbox_for(workspace, &routing_root, None)?;
+    let resolved =
+        config.resolve_sandbox_for_agent(workspace, &routing_root, None, Some(agent_config))?;
     let mounts: Vec<String> = sandbox::merge_mount_origins(
         &resolved.config.mounts,
         &resolved.route_mounts,
@@ -5550,6 +5568,7 @@ async fn run_task_command_with(
                 &config,
                 &project_path,
                 task_document.frontmatter.sandbox.as_deref(),
+                agent_config,
             ),
             project_path,
             fallback_agent: route.agent.clone(),
@@ -6765,6 +6784,7 @@ mod tests {
         let mut sandboxes = std::collections::BTreeMap::new();
         sandboxes.insert(name.to_owned(), sandbox);
         config::Config {
+            secrets: Default::default(),
             defaults: config::Defaults {
                 timeout_seconds: 600,
                 operations_dir: "operations".to_owned(),
@@ -7581,6 +7601,7 @@ planner_agent: codex
 
     fn launcher_test_config(root: &Path) -> config::Config {
         config::Config {
+            secrets: Default::default(),
             defaults: config::Defaults {
                 operations_dir: root.join("operations").display().to_string(),
                 ..Default::default()
@@ -7596,6 +7617,62 @@ planner_agent: codex
             requires_secrets: Vec::new(),
             trackers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn reuse_validates_secrets_before_writing_task_or_repo_definition() {
+        let root =
+            std::env::temp_dir().join(format!("varda-reuse-secrets-{}", uuid::Uuid::new_v4()));
+        let project = root.join("project");
+        fs::create_dir_all(project.join(".varda")).unwrap();
+        let mut config: config::Config = toml::from_str(
+            r#"
+[defaults]
+timeout_seconds = 60
+operations_dir = "unused"
+
+[[routes]]
+glob = "**"
+agents = ["builder"]
+
+[roles.builder]
+backend = "codex"
+
+[agents.codex]
+kind = "acp"
+command = "codex"
+
+[agents.codex.secrets.FEED]
+command = "mint"
+hosts = ["pkg.example.com"]
+"#,
+        )
+        .unwrap();
+        config.defaults.operations_dir = root.join("operations").display().to_string();
+        let path =
+            task::create_task(&config, "Example", &project, Some("builder"), None, None).unwrap();
+        let definition = project.join(".varda/tasks/1-example.md");
+        let before = fs::read(&path).unwrap();
+        let definition_before = fs::read(&definition).unwrap();
+        let error =
+            update_reused_task_bounds(&config, &path, &[], &[], &["TYPO".to_owned()]).unwrap_err();
+        assert!(error.to_string().contains("TYPO"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(&definition).unwrap(), definition_before);
+
+        update_reused_task_bounds(&config, &path, &[], &[], &["FEED".to_owned()]).unwrap();
+        let mut loaded = task::load_task(&path).unwrap();
+        task::sync_definition_fields_from_repo(&mut loaded).unwrap();
+        assert_eq!(loaded.frontmatter.bounds.secrets, ["FEED"]);
+        assert_eq!(
+            task::load_task_raw(&definition)
+                .unwrap()
+                .frontmatter
+                .bounds
+                .secrets,
+            ["FEED"]
+        );
+        fs::remove_dir_all(&root).ok();
     }
 
     /// Seeds a bare task markdown file and recap file for
@@ -8691,6 +8768,7 @@ deny_sandboxes = ["local"]
 
     fn broker_test_config() -> config::Config {
         config::Config {
+            secrets: Default::default(),
             defaults: config::Defaults::default(),
             routes: Vec::new(),
             agents: std::collections::BTreeMap::new(),
@@ -9411,6 +9489,7 @@ deny_sandboxes = ["local"]
         .expect("other session should be written");
 
         let config = config::Config {
+            secrets: Default::default(),
             defaults: config::Defaults {
                 timeout_seconds: 600,
                 operations_dir: operations_dir.display().to_string(),
@@ -9464,6 +9543,7 @@ Do it.
         )
         .expect("task should be written");
         let config = config::Config {
+            secrets: Default::default(),
             defaults: config::Defaults {
                 timeout_seconds: 600,
                 operations_dir: operations_dir.display().to_string(),

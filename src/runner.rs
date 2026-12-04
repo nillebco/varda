@@ -3035,6 +3035,7 @@ Help interactively.
 
     fn test_config(operations_dir: String) -> Config {
         Config {
+            secrets: Default::default(),
             defaults: Defaults {
                 timeout_seconds: 600,
                 operations_dir,

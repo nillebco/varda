@@ -864,6 +864,53 @@ fn write_definition(store: &Path, slug: &str, task: &TaskDocument) -> Result<Pat
     Ok(path)
 }
 
+/// Persist a validated CLI secret selection in the repo definition, since
+/// resume reloads definition-owned bounds before launching.
+pub fn write_definition_secret_selection(task: &TaskDocument) -> Result<()> {
+    if let Some((store, id)) = definition_store_for(task)
+        && let Some(definition) = find_definition_document(&store, id)?
+        && definition.frontmatter.bounds.secrets != task.frontmatter.bounds.secrets
+    {
+        let content = fs::read_to_string(&definition.path).with_context(|| {
+            format!(
+                "failed to read task definition {}",
+                definition.path.display()
+            )
+        })?;
+        let head_end =
+            frontmatter_block_end(&content).context("task definition has no frontmatter")?;
+        let head = &content[..head_end];
+        let (opening, rest) = head.split_once('\n').context("missing opening fence")?;
+        let (yaml, closing) = rest
+            .trim_end_matches(['\r', '\n'])
+            .rsplit_once('\n')
+            .unwrap_or(("", rest.trim_end_matches(['\r', '\n'])));
+        let mut fields: serde_yaml::Mapping = if yaml.trim().is_empty() {
+            Default::default()
+        } else {
+            serde_yaml::from_str(yaml).context("failed to parse task definition frontmatter")?
+        };
+        fields.insert(
+            "secrets".into(),
+            serde_yaml::to_value(&task.frontmatter.bounds.secrets)?,
+        );
+        let yaml = serde_yaml::to_string(&fields)?;
+        let newline = if opening.ends_with('\r') {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let yaml = yaml.replace('\n', newline);
+        let closing_newline = if head.ends_with('\n') { newline } else { "" };
+        let updated = format!(
+            "{opening}\n{yaml}{closing}{closing_newline}{}",
+            &content[head_end..]
+        );
+        write_task_text(&definition.path, &updated)?;
+    }
+    Ok(())
+}
+
 /// Find the home-store STATE file for a `(project, taskname)` pair WITHOUT
 /// creating anything. Uses the same folder + name slugging as [`create_task`], so
 /// a hit here is exactly what `create_task` would refuse to duplicate. Matches
@@ -2617,6 +2664,7 @@ Body.
         let root = std::env::temp_dir().join(format!("varda-task-add-{}", std::process::id()));
         let operations_dir = root.join("operations");
         let config = Config {
+            secrets: Default::default(),
             defaults: crate::config::Defaults {
                 timeout_seconds: 600,
                 operations_dir: operations_dir.display().to_string(),
@@ -2687,6 +2735,7 @@ requires_user: false
         .expect("existing task should be written");
 
         let config = Config {
+            secrets: Default::default(),
             defaults: crate::config::Defaults {
                 timeout_seconds: 600,
                 operations_dir: root.join("operations").display().to_string(),
@@ -2726,6 +2775,7 @@ requires_user: false
         fs::create_dir_all(&second_project).expect("second project should be created");
 
         let config = Config {
+            secrets: Default::default(),
             defaults: crate::config::Defaults {
                 timeout_seconds: 600,
                 operations_dir: operations_dir.display().to_string(),
@@ -2766,6 +2816,7 @@ requires_user: false
 
     fn test_config(operations_dir: &Path) -> Config {
         Config {
+            secrets: Default::default(),
             defaults: crate::config::Defaults {
                 timeout_seconds: 600,
                 operations_dir: operations_dir.display().to_string(),
@@ -3370,6 +3421,7 @@ requires_user: false
         .expect("other task should be written");
 
         let config = Config {
+            secrets: Default::default(),
             defaults: crate::config::Defaults {
                 timeout_seconds: 600,
                 operations_dir: root.join("operations").display().to_string(),
@@ -3420,6 +3472,7 @@ requires_user: false
         .expect("task should be written");
 
         let config = Config {
+            secrets: Default::default(),
             defaults: crate::config::Defaults {
                 timeout_seconds: 600,
                 operations_dir: root.join("operations").display().to_string(),

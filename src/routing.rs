@@ -368,6 +368,7 @@ mod tests {
     #[test]
     fn matches_first_configured_route() {
         let config = Config {
+            secrets: Default::default(),
             defaults: Defaults {
                 timeout_seconds: 600,
                 operations_dir: ".varda/operations".to_owned(),
@@ -461,6 +462,7 @@ mod tests {
     #[test]
     fn specific_route_beats_catch_all_when_listed_first() {
         let config = Config {
+            secrets: Default::default(),
             defaults: Defaults {
                 timeout_seconds: 600,
                 operations_dir: ".varda/operations".to_owned(),
@@ -583,6 +585,7 @@ mod tests {
     #[test]
     fn rejects_requested_agent_that_is_not_allowed() {
         let config = Config {
+            secrets: Default::default(),
             defaults: Defaults {
                 timeout_seconds: 600,
                 operations_dir: ".varda/operations".to_owned(),
@@ -640,6 +643,7 @@ mod tests {
     #[test]
     fn selects_first_allowed_agent_that_fits_prompt_budget() {
         let config = Config {
+            secrets: Default::default(),
             defaults: Defaults {
                 timeout_seconds: 600,
                 operations_dir: ".varda/operations".to_owned(),
@@ -746,6 +750,7 @@ mod tests {
     #[test]
     fn rejects_requested_agent_that_exceeds_prompt_budget() {
         let config = Config {
+            secrets: Default::default(),
             defaults: Defaults {
                 timeout_seconds: 600,
                 operations_dir: ".varda/operations".to_owned(),

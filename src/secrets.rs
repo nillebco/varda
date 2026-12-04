@@ -1,20 +1,23 @@
 //! Credential-injecting egress proxy — step 1: the `secrets` config surface and
-//! host-side fnox resolution (plan: `plans/credential-injector.md`).
+//! host-side secret resolution (plan: `plans/credential-injector.md`).
 //!
-//! A `[secrets.NAME]` entry names a fnox manifest entry (NEVER a value), the
+//! A `[secrets.NAME]` entry names a fnox manifest entry or host command, the
 //! exact hosts it may be injected for, the header it lands in, and the injection
 //! mode. Values are resolved on the HOST, lazily on first use, cached in memory
 //! for the task, and zeroized when the cache is wiped or dropped. No value is
-//! ever logged, serialized, or written to task/recap/run files; errors name the
-//! secret and its fnox entry, never the value.
+//! logged, serialized, or written to task/recap/run files; errors name the
+//! secret and resolver kind, never the value.
 //!
 //! No proxy lives here yet (step 2 wires the per-task injector); this module is
 //! the config + resolution half it will consume.
 
 use std::collections::BTreeMap;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// Default header a secret is injected into when `header` is unset:
 /// `Authorization: Bearer <value>`.
@@ -73,9 +76,21 @@ impl SecretScope {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecretConfig {
     /// Name in the fnox manifest (`fnox get <fnox>`).
-    pub fnox: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fnox: Option<String>,
+    /// Trusted host shell command whose stdout supplies a minted value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Maximum age of a cached command result. Unset means the task lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+    /// Optional canonical URL path prefixes. Unset allows every path and an
+    /// empty list allows none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
     /// Exact hosts (optional `:port`) the secret may be injected for. No
     /// wildcards, schemes, or paths.
+    #[serde(default)]
     pub hosts: Vec<String>,
     /// `Header-Name` (→ `Header-Name: <value>`) or `Header-Name: prefix`
     /// (→ `Header-Name: prefix <value>`). Unset ⇒ [`DEFAULT_SECRET_HEADER`].
@@ -133,9 +148,23 @@ impl SecretConfig {
         {
             bail!("secret name '{name}' is invalid: use letters, digits, '-' or '_'");
         }
-        if self.fnox.trim().is_empty() {
-            bail!("secret '{name}' has an empty `fnox` (it must name a fnox manifest entry)");
+        match (&self.fnox, &self.command) {
+            (Some(entry), None)
+                if !entry.trim().is_empty() && !entry.starts_with('-') && !entry.contains('\0') => {
+            }
+            (None, Some(command)) if !command.trim().is_empty() && !command.contains('\0') => {}
+            _ => bail!("secret '{name}' must set exactly one valid, non-empty `fnox` or `command`"),
         }
+        if self
+            .ttl_seconds
+            .is_some_and(|ttl| ttl == 0 || self.command.is_none())
+        {
+            bail!("secret '{name}' requires a positive `ttl_seconds` on a command resolver");
+        }
+        if self.command.is_some() && !self.scope.is_empty() {
+            bail!("secret '{name}' may only set `scope` on a fnox resolver");
+        }
+        validate_paths(name, self.paths.as_deref())?;
         if self.hosts.is_empty() {
             bail!("secret '{name}' declares no `hosts`; at least one exact host is required");
         }
@@ -180,6 +209,23 @@ impl SecretConfig {
         }
         Ok(())
     }
+}
+
+/// Accept canonical literal prefixes. Enforcement must compare canonical
+/// request paths against these prefixes before forwarding.
+fn validate_paths(name: &str, paths: Option<&[String]>) -> Result<()> {
+    for path in paths.into_iter().flatten() {
+        if !path.starts_with('/')
+            || path.contains("//")
+            || path.split('/').any(|part| matches!(part, "." | ".."))
+            || !path
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&byte))
+        {
+            bail!("secret '{name}' has an invalid `paths` prefix");
+        }
+    }
+    Ok(())
 }
 
 /// Exact host, optional `:port`. No wildcards, schemes, paths, or whitespace.
@@ -247,8 +293,8 @@ pub fn merge_trusted_secrets(
 
 /// Hardening floor (#417): a repo-committed `.varda` may only NARROW the trusted
 /// secret catalog — select a subset of the configured names and restrict their
-/// `hosts` to a subset. It may never add a secret, widen hosts, or change the
-/// fnox entry, header, mode, or scope. An empty/absent `.varda` table inherits
+/// `hosts` and `paths` to subsets. It may never add a secret, widen hosts or
+/// paths, or change the resolver, header, mode, or scope. An empty/absent `.varda` table inherits
 /// the trusted catalog unchanged; a non-empty one selects exactly its entries.
 /// Returns the effective (narrowed) catalog.
 pub fn narrow_secrets(
@@ -264,7 +310,12 @@ pub fn narrow_secrets(
                  `.varda` may only narrow configured secrets, never add one"
             );
         };
-        if entry.fnox != base.fnox {
+        if entry.command.is_some() || entry.ttl_seconds.is_some() || !entry.scope.is_empty() {
+            bail!(
+                "{origin} declares host resolver settings for secret '{name}'; set them in the trusted central config"
+            );
+        }
+        if entry.fnox.is_some() && entry.fnox != base.fnox {
             bail!(
                 "{origin} changes the `fnox` entry of secret '{name}'; \
                  only the trusted central config may name a fnox entry"
@@ -280,12 +331,20 @@ pub fn narrow_secrets(
         {
             bail!("{origin} changes the `mode` of secret '{name}'; only narrowing is allowed");
         }
-        if !entry.scope.is_empty() && entry.scope != base.scope {
-            bail!(
-                "{origin} changes the fnox scope of secret '{name}'; \
-                 only the trusted central config may scope a resolve"
-            );
-        }
+        let paths = match &entry.paths {
+            None => base.paths.clone(),
+            Some(paths) => {
+                validate_paths(name, Some(paths))?;
+                if let Some(allowed) = &base.paths
+                    && paths
+                        .iter()
+                        .any(|path| !allowed.iter().any(|prefix| path.starts_with(prefix)))
+                {
+                    bail!("{origin} widens the `paths` of secret '{name}'");
+                }
+                Some(paths.clone())
+            }
+        };
         let hosts = if entry.hosts.is_empty() {
             base.hosts.clone()
         } else {
@@ -307,6 +366,7 @@ pub fn narrow_secrets(
             name.clone(),
             SecretConfig {
                 hosts,
+                paths,
                 ..base.clone()
             },
         );
@@ -314,23 +374,40 @@ pub fn narrow_secrets(
     Ok(out)
 }
 
-/// A resolved secret value. Zeroized on drop; never `Clone`, never serialized,
-/// and `Debug` prints a redacted placeholder so a stray `{:?}` cannot leak it.
+pub fn validate_selection(
+    catalog: &BTreeMap<String, SecretConfig>,
+    names: &[String],
+) -> Result<()> {
+    for name in names {
+        if !catalog.contains_key(name) {
+            bail!("task selects secret '{name}', which is not configured in its effective catalog");
+        }
+    }
+    Ok(())
+}
+
+/// A resolved UTF-8 value whose allocation is wiped on drop.
 pub struct SecretValue {
-    bytes: Vec<u8>,
+    bytes: Zeroizing<Vec<u8>>,
+    len: usize,
 }
 
 impl SecretValue {
-    fn new(value: String) -> Self {
-        Self {
-            bytes: value.into_bytes(),
-        }
+    fn from_bytes(bytes: Vec<u8>, name: &str, trim: bool) -> Result<Self> {
+        let bytes = Zeroizing::new(bytes);
+        let value = std::str::from_utf8(&bytes)
+            .map_err(|_| anyhow::anyhow!("secret '{name}' resolved to invalid UTF-8"))?;
+        let len = if trim {
+            value.trim_end_matches(['\n', '\r']).len()
+        } else {
+            value.len()
+        };
+        Ok(Self { bytes, len })
     }
 
     /// The plaintext value, for the injector (step 2) to add to a request.
     pub fn expose(&self) -> &str {
-        // Constructed from a String, so always valid UTF-8.
-        std::str::from_utf8(&self.bytes).expect("secret value must be UTF-8")
+        std::str::from_utf8(&self.bytes[..self.len]).expect("secret value must be UTF-8")
     }
 }
 
@@ -340,24 +417,13 @@ impl std::fmt::Debug for SecretValue {
     }
 }
 
-impl SecretValue {
-    /// Volatile wipe so the compiler cannot elide it. This is the exact routine
-    /// [`Drop`] runs before the allocation is released.
-    fn zeroize(bytes: &mut [u8]) {
-        for byte in bytes {
-            unsafe { std::ptr::write_volatile(byte, 0) };
-        }
-    }
+struct CachedSecret {
+    value: SecretValue,
+    resolved_at: Instant,
 }
 
-impl Drop for SecretValue {
-    fn drop(&mut self) {
-        Self::zeroize(&mut self.bytes);
-    }
-}
-
-/// Per-task lazy secret cache. Resolves a secret on FIRST use through the host
-/// `fnox` (one run = one pass-cli account, scoped per resolve), caches it in
+/// Per-task lazy secret cache. Runs the host resolver on first use
+/// (one pass-cli account per scoped fnox invocation), caches the value in
 /// memory, and zeroizes everything on [`SecretResolver::wipe`] or drop (task
 /// end). Nothing here is ever written to disk or logged.
 pub struct SecretResolver {
@@ -369,7 +435,7 @@ pub struct SecretResolver {
     scope: SecretScope,
     /// fnox program (PATH lookup in production; a fake in tests).
     program: String,
-    cache: BTreeMap<String, SecretValue>,
+    cache: BTreeMap<String, CachedSecret>,
 }
 
 impl SecretResolver {
@@ -382,14 +448,7 @@ impl SecretResolver {
     ) -> Result<Self> {
         validate_secrets(&catalog)?;
         if let Some(names) = &selected {
-            for name in names {
-                if !catalog.contains_key(name) {
-                    bail!(
-                        "task selects secret '{name}', which is not configured; \
-                         add a `[secrets.{name}]` entry to the central config"
-                    );
-                }
-            }
+            validate_selection(&catalog, names)?;
         }
         Ok(Self {
             catalog,
@@ -407,33 +466,48 @@ impl SecretResolver {
     }
 
     pub fn is_cached(&self, name: &str) -> bool {
-        self.cache.contains_key(name)
+        self.cache.get(name).is_some_and(|cached| {
+            self.catalog[name]
+                .ttl_seconds
+                .is_none_or(|ttl| cached.resolved_at.elapsed() < Duration::from_secs(ttl))
+        })
     }
 
-    /// Resolve `name` lazily: the first call runs fnox and caches the value;
-    /// later calls return the cache. Errors name the secret, never the value.
+    /// Resolve on first use and after the cache expires. Errors name the secret.
     pub fn resolve(&mut self, name: &str) -> Result<&SecretValue> {
-        if !self.catalog.contains_key(name) {
-            bail!("secret '{name}' is not configured");
-        }
+        let secret = self
+            .catalog
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("secret '{name}' is not configured"))?;
         if let Some(selected) = &self.selected
             && !selected.iter().any(|s| s == name)
         {
             bail!("secret '{name}' is not selected for this task");
         }
-        if !self.cache.contains_key(name) {
-            let secret = self.catalog.get(name).expect("checked above").clone();
-            let scope = self.scope.merged_with(&secret.scope);
-            let value = self.run_fnox(name, &secret.fnox, &scope)?;
-            if value.is_empty() {
-                bail!(
-                    "secret '{name}' (fnox entry '{}') resolved to an empty value on the host",
-                    secret.fnox
-                );
+        if !self.is_cached(name) {
+            self.cache.remove(name);
+            let value = if let Some(command) = &secret.command {
+                run_secret_command(
+                    name,
+                    "credential command",
+                    Command::new("sh").args(["-c", command]),
+                )?
+            } else {
+                let entry = secret.fnox.as_deref().expect("validated fnox resolver");
+                self.run_fnox(name, entry, &self.scope.merged_with(&secret.scope))?
+            };
+            if value.expose().is_empty() {
+                bail!("secret '{name}' resolved to an empty value on the host");
             }
-            self.cache.insert(name.to_owned(), SecretValue::new(value));
+            self.cache.insert(
+                name.to_owned(),
+                CachedSecret {
+                    value,
+                    resolved_at: Instant::now(),
+                },
+            );
         }
-        Ok(self.cache.get(name).expect("just inserted"))
+        Ok(&self.cache.get(name).expect("just inserted").value)
     }
 
     /// Zeroize and drop every cached value (task end). Also runs on `Drop`.
@@ -441,73 +515,63 @@ impl SecretResolver {
         self.cache.clear();
     }
 
-    /// One scoped fnox run. `entry` is the manifest name; the scope's env
-    /// bindings are resolved on the host first (`${env:VAR}` / `${fnox:NAME}`).
-    fn run_fnox(&self, name: &str, entry: &str, scope: &SecretScope) -> Result<String> {
-        let mut args: Vec<String> = Vec::new();
+    fn fnox_command(&self, entry: &str, scope: &SecretScope) -> Command {
+        let mut command = Command::new(&self.program);
         if let Some(manifest) = &scope.fnox_config {
-            args.push("-c".to_owned());
-            args.push(manifest.clone());
+            command.args(["-c", manifest]);
         }
-        args.push("get".to_owned());
-        args.push(entry.to_owned());
+        command.args(["get", entry]);
+        command
+    }
 
-        let mut env: BTreeMap<String, String> = BTreeMap::new();
+    /// Resolve scope bindings before starting the scoped fnox child.
+    fn run_fnox(&self, name: &str, entry: &str, scope: &SecretScope) -> Result<SecretValue> {
+        let mut command = self.fnox_command(entry, scope);
+        let mut env = BTreeMap::new();
         for (key, value) in &scope.env {
             let resolved = if let Some(var) = value
                 .strip_prefix("${env:")
                 .and_then(|v| v.strip_suffix('}'))
             {
-                std::env::var(var).map_err(|_| {
+                let raw = std::env::var_os(var).ok_or_else(|| {
                     anyhow::anyhow!(
-                        "secret '{name}' scope env '{key}' binds host env '{var}', which is unset"
+                        "secret '{name}' scope env '{key}' binds an unset host variable"
                     )
-                })?
+                })?;
+                SecretValue::from_bytes(raw.into_encoded_bytes(), name, false)?
             } else if let Some(reference) = crate::config::fnox_env_ref(value) {
-                // A PAT stored in fnox itself: resolve with the same manifest
-                // but WITHOUT the custom env (no recursive scoping).
-                let mut sub_args: Vec<String> = Vec::new();
-                if let Some(manifest) = &scope.fnox_config {
-                    sub_args.push("-c".to_owned());
-                    sub_args.push(manifest.clone());
+                if reference.starts_with('-') || reference.contains('\0') {
+                    bail!("secret '{name}' scope env '{key}' has an invalid fnox binding");
                 }
-                sub_args.push("get".to_owned());
-                sub_args.push(reference.to_owned());
-                self.exec_fnox(name, &sub_args, &BTreeMap::new())?
+                // Resolve the binding with the manifest and inherited env only.
+                run_secret_command(name, "fnox", &mut self.fnox_command(reference, scope))?
             } else {
-                value.clone()
+                SecretValue::from_bytes(value.as_bytes().to_vec(), name, false)?
             };
-            env.insert(key.clone(), resolved);
+            if resolved.expose().contains('\0') {
+                bail!("secret '{name}' scope env '{key}' resolved to a value containing NUL");
+            }
+            env.insert(key, resolved);
         }
-        self.exec_fnox(name, &args, &env)
+        command.envs(env.iter().map(|(key, value)| (*key, value.expose())));
+        run_secret_command(name, "fnox", &mut command)
     }
+}
 
-    /// Spawn fnox and return its stdout (trailing newline trimmed). NEVER
-    /// surfaces stdout or stderr in errors — either could carry the value;
-    /// only the secret name, the fnox entry, and the exit status are reported.
-    fn exec_fnox(
-        &self,
-        name: &str,
-        args: &[String],
-        env: &BTreeMap<String, String>,
-    ) -> Result<String> {
-        let output = std::process::Command::new(&self.program)
-            .args(args)
-            .envs(env)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| anyhow::anyhow!("failed to spawn fnox for secret '{name}': {e}"))?;
-        if !output.status.success() {
-            bail!(
-                "fnox get failed for secret '{name}' (exit {}); \
-                 check the fnox entry and its scope",
-                output.status
-            );
-        }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .trim_end_matches(['\n', '\r'])
-            .to_owned())
+/// Keep process diagnostics out of errors, including output from failed commands.
+fn run_secret_command(name: &str, source: &str, command: &mut Command) -> Result<SecretValue> {
+    let output = crate::capture_host_credential_command(command)
+        .map_err(|_| anyhow::anyhow!("failed to start {source} for secret '{name}'"))?;
+    let stderr = Zeroizing::new(output.stderr);
+    let mut stdout = Zeroizing::new(output.stdout);
+    drop(stderr);
+    if !output.status.success() {
+        bail!(
+            "{source} failed for secret '{name}' (exit {})",
+            output.status
+        );
     }
+    SecretValue::from_bytes(std::mem::take(&mut *stdout), name, true)
 }
 
 impl Drop for SecretResolver {
@@ -532,11 +596,14 @@ mod tests {
         BTreeMap::from([(
             "EXAMPLE".to_owned(),
             SecretConfig {
-                fnox: "EXAMPLE_API_KEY".to_owned(),
+                fnox: Some("EXAMPLE_API_KEY".to_owned()),
                 hosts: vec![
                     "api.example.com".to_owned(),
                     "api2.example.com:8443".to_owned(),
                 ],
+                command: None,
+                ttl_seconds: None,
+                paths: None,
                 header: None,
                 mode: None,
                 scope: SecretScope::default(),
@@ -602,7 +669,7 @@ mod tests {
             assert!(err.to_string().contains("EXAMPLE"), "{err}");
         }
         let mut s = parse("");
-        s.fnox = "  ".to_owned();
+        s.fnox = Some("  ".to_owned());
         let err = s.validate("EXAMPLE").expect_err("empty fnox must fail");
         assert!(err.to_string().contains("EXAMPLE"));
         let s = parse("");
@@ -615,7 +682,7 @@ mod tests {
         let untrusted = BTreeMap::from([(
             "EXAMPLE".to_owned(),
             SecretConfig {
-                fnox: "EXAMPLE_API_KEY".to_owned(),
+                fnox: Some("EXAMPLE_API_KEY".to_owned()),
                 hosts: vec!["api.example.com".to_owned()],
                 ..trusted["EXAMPLE"].clone()
             },
@@ -646,8 +713,11 @@ mod tests {
         let unknown = BTreeMap::from([(
             "NEW".to_owned(),
             SecretConfig {
-                fnox: "OTHER".to_owned(),
+                fnox: Some("OTHER".to_owned()),
                 hosts: vec!["api.example.com".to_owned()],
+                command: None,
+                ttl_seconds: None,
+                paths: None,
                 header: None,
                 mode: None,
                 scope: SecretScope::default(),
@@ -669,7 +739,7 @@ mod tests {
         let changed = BTreeMap::from([(
             "EXAMPLE".to_owned(),
             SecretConfig {
-                fnox: "OTHER_KEY".to_owned(),
+                fnox: Some("OTHER_KEY".to_owned()),
                 ..trusted["EXAMPLE"].clone()
             },
         )]);
@@ -751,8 +821,11 @@ mod tests {
         let dir = temp_dir("lazy");
         let log = dir.join("calls.log");
         let program = fake_fnox(&dir);
-        unsafe { std::env::set_var("FAKE_FNOX_LOG", &log) };
-        let mut resolver = SecretResolver::new(catalog(), None, SecretScope::default())
+        let scope = SecretScope {
+            env: BTreeMap::from([("FAKE_FNOX_LOG".to_owned(), log.display().to_string())]),
+            ..Default::default()
+        };
+        let mut resolver = SecretResolver::new(catalog(), None, scope)
             .unwrap()
             .with_program(program);
         assert!(!resolver.is_cached("EXAMPLE"));
@@ -833,27 +906,27 @@ mod tests {
     }
 
     #[test]
-    fn resolver_scope_env_binds_host_env() {
+    fn resolver_scope_env_binds_fnox_output() {
         let dir = temp_dir("envbind");
         let script = dir.join("fnox");
-        std::fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$PROTON_PASS_PAT\"\n").unwrap();
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nif [ \"$2\" = PAT ]; then printf 'pat-from-fnox\\n'; else printf '%s\\n' \"$PROTON_PASS_PAT\"; fi\n",
+        ).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        unsafe { std::env::set_var("VARDA_TEST_PAT_1569", "pat-from-host-env") };
         let mut cat = catalog();
-        cat.get_mut("EXAMPLE").unwrap().scope.env = BTreeMap::from([(
-            "PROTON_PASS_PAT".to_owned(),
-            "${env:VARDA_TEST_PAT_1569}".to_owned(),
-        )]);
+        cat.get_mut("EXAMPLE").unwrap().scope.env =
+            BTreeMap::from([("PROTON_PASS_PAT".to_owned(), "${fnox:PAT}".to_owned())]);
         let mut resolver = SecretResolver::new(cat, None, SecretScope::default())
             .unwrap()
             .with_program(script.display().to_string());
         assert_eq!(
             resolver.resolve("EXAMPLE").unwrap().expose(),
-            "pat-from-host-env"
+            "pat-from-fnox"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -908,15 +981,147 @@ mod tests {
     }
 
     #[test]
-    fn secret_value_zeroize_wipes_and_debug_redacts() {
-        let value = SecretValue::new("hunter2-plaintext".to_owned());
+    fn child_stdout_is_owned_by_the_zeroizing_cache() {
+        use zeroize::Zeroize;
+
+        let dir = temp_dir("zeroize");
+        let path = dir.join("calls.log");
+        let scope = SecretScope {
+            env: BTreeMap::from([("FAKE_FNOX_LOG".to_owned(), path.display().to_string())]),
+            ..Default::default()
+        };
+        let mut resolver = SecretResolver::new(catalog(), None, scope)
+            .unwrap()
+            .with_program(fake_fnox(&dir));
+        let value = resolver.resolve("EXAMPLE").unwrap();
         assert_eq!(format!("{value:?}"), "SecretValue(<redacted>)");
-        // Exercise the exact wipe routine Drop runs, on LIVE memory: reading a
-        // freed allocation would observe allocator freelist metadata, not the
-        // wipe, and is unsound.
-        let mut bytes = value.bytes.clone();
-        SecretValue::zeroize(&mut bytes);
-        assert!(bytes.iter().all(|&b| b == 0), "wipe must zero every byte");
+        assert_eq!(value.expose(), "value-EXAMPLE_API_KEY");
+        let buffer = &mut resolver.cache.get_mut("EXAMPLE").unwrap().value.bytes;
+        assert_eq!(buffer.as_slice(), b"value-EXAMPLE_API_KEY\n");
+        // Exercise zeroize on the actual child output allocation, including
+        // the newline omitted from the exposed value, while it is still live.
+        buffer.as_mut_slice().zeroize();
+        assert!(buffer.iter().all(|&byte| byte == 0));
+        resolver.wipe();
+        assert!(!resolver.is_cached("EXAMPLE"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validates_resolver_and_paths() {
+        let config: SecretConfig = toml::from_str(
+            "command = \"mint\"\nhosts = [\"api.example.com\"]\nttl_seconds = 42\npaths = [\"/feeds/private/\"]",
+        ).unwrap();
+        config.validate("EXAMPLE").unwrap();
+
+        for extra in [
+            "",
+            "command = ' '",
+            "fnox = 'F'\ncommand = 'C'",
+            "fnox = 'F'\nttl_seconds = 1",
+            "command = 'C'\nttl_seconds = 0",
+        ] {
+            let config: SecretConfig =
+                toml::from_str(&format!("hosts = ['api.example.com']\n{extra}")).unwrap();
+            assert!(
+                config
+                    .validate("EXAMPLE")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("EXAMPLE")
+            );
+        }
+        for path in [
+            "relative",
+            "//host/",
+            "/feed/../",
+            "/feed/%2e/",
+            "/feed?query",
+            "/feed#fragment",
+            "/feed\\other",
+            "/feed/./",
+        ] {
+            let mut config = config.clone();
+            config.paths = Some(vec![path.to_owned()]);
+            assert!(config.validate("EXAMPLE").is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn repo_can_narrow_command_secret_paths_but_cannot_supply_a_command() {
+        let base: SecretConfig = toml::from_str(
+            "command = 'mint'\nhosts = ['pkg.example.com', 'other.example.com']\npaths = ['/feeds/']",
+        ).unwrap();
+        let trusted = BTreeMap::from([("FEED".to_owned(), base)]);
+        let mut repo = BTreeMap::from([(
+            "FEED".to_owned(),
+            toml::from_str::<SecretConfig>(
+                "paths = ['/feeds/private/']\nhosts = ['pkg.example.com']",
+            )
+            .unwrap(),
+        )]);
+        let effective = narrow_secrets(&trusted, &repo, "repo").unwrap();
+        assert_eq!(effective["FEED"].command.as_deref(), Some("mint"));
+        assert_eq!(effective["FEED"].hosts, ["pkg.example.com"]);
+        assert_eq!(
+            effective["FEED"].paths.as_deref(),
+            Some(&["/feeds/private/".to_owned()][..])
+        );
+
+        repo.get_mut("FEED").unwrap().command = Some("mint".to_owned());
+        assert!(narrow_secrets(&trusted, &repo, "repo").is_err());
+        let entry = repo.get_mut("FEED").unwrap();
+        entry.command = None;
+        entry.paths = Some(vec!["/".to_owned()]);
+        assert!(narrow_secrets(&trusted, &repo, "repo").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_resolves_lazily_and_refreshes_after_ttl() {
+        let dir = temp_dir("command");
+        let marker = dir.join("called");
+        let mut config: SecretConfig =
+            toml::from_str("command = 'placeholder'\nhosts = ['pkg.example.com']\nttl_seconds = 2")
+                .unwrap();
+        config.command = Some(format!(
+            "if [ -e '{marker}' ]; then printf 'refreshed\\n'; else touch '{marker}'; printf 'initial\\n'; fi",
+            marker = marker.display()
+        ));
+        let mut resolver = SecretResolver::new(
+            BTreeMap::from([("FEED".to_owned(), config)]),
+            None,
+            SecretScope::default(),
+        )
+        .unwrap();
+        assert!(!marker.exists());
+        assert_eq!(resolver.resolve("FEED").unwrap().expose(), "initial");
+        assert!(marker.exists());
+        assert_eq!(resolver.resolve("FEED").unwrap().expose(), "initial");
+        resolver.cache.get_mut("FEED").unwrap().resolved_at =
+            Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        assert!(!resolver.is_cached("FEED"));
+        assert_eq!(resolver.resolve("FEED").unwrap().expose(), "refreshed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_error_omits_source_and_process_output() {
+        let config = toml::from_str(
+            "command = 'echo private-text; echo private-text >&2; exit 7'\nhosts = ['pkg.example.com']",
+        ).unwrap();
+        let mut resolver = SecretResolver::new(
+            BTreeMap::from([("FEED".to_owned(), config)]),
+            None,
+            SecretScope::default(),
+        )
+        .unwrap();
+        let error = resolver.resolve("FEED").unwrap_err().to_string();
+        assert!(error.contains("FEED"));
+        assert!(error.contains('7'));
+        assert!(!error.contains("private-text"));
+        assert!(!resolver.is_cached("FEED"));
     }
 
     #[test]

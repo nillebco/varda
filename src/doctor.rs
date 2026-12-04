@@ -215,11 +215,16 @@ pub fn doctor_task_command(task_ref: &Path) -> Result<()> {
         .map(Path::new)
         .unwrap_or(project);
     let routing_root = crate::routing_root_for(policy_path);
-    let provider = config.resolve_sandbox_for(
-        policy_path,
-        &routing_root,
-        document.frontmatter.sandbox.as_deref(),
-    );
+    let route = crate::routing::match_route_for_task(&config, &document, false).ok();
+    let pinned = document.frontmatter.sandbox.as_deref();
+    let provider = if let Some(agent) = route
+        .as_ref()
+        .and_then(|route| config.agents.get(&route.agent))
+    {
+        config.resolve_sandbox_for_agent(policy_path, &routing_root, pinned, Some(agent))
+    } else {
+        config.resolve_sandbox_for(policy_path, &routing_root, pinned)
+    };
     let log = document
         .frontmatter
         .agent_session_logs
