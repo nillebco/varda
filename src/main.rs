@@ -968,7 +968,7 @@ async fn run_cli() -> Result<()> {
                 )?;
             }
             TaskCommand::SetSandbox { sandbox, task } => {
-                set_sandbox_command(&task, &sandbox)?;
+                set_sandbox_command(&config::config_file()?, &task, &sandbox)?;
             }
             TaskCommand::Resolve { task } => {
                 let config_path = config::config_file()?;
@@ -6191,10 +6191,8 @@ async fn run_captured_resume_command(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn set_sandbox_command(task_ref: &Path, sandbox: &str) -> Result<()> {
-    let config_path = config::config_file()?;
-    let config = config::resolve_config(&config_path)?;
+fn set_sandbox_command(config_path: &Path, task_ref: &Path, sandbox: &str) -> Result<()> {
+    let config = config::resolve_config_for_task_update(config_path)?;
     let task_path = task::resolve_task_reference_without_materializing(&config, task_ref)?;
     let (written, previous) = set_task_sandbox(&config, &task_path, sandbox)?;
     println!(
@@ -6861,6 +6859,32 @@ mod tests {
         assert_eq!(previous.as_deref(), Some("adb-dev"));
         assert_eq!(fm.sandbox.as_deref(), Some("adb-infra"));
         assert!(repin_task_sandbox(&config, &mut fm, "local").is_ok());
+    }
+
+    #[test]
+    fn set_sandbox_command_uses_includes_without_runtime_prerequisites() {
+        let root = std::env::temp_dir().join(format!("varda-repin-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            "include = [\"sandboxes.toml\"]\nrequires_commands = [\"varda-test-missing-runtime-tool\"]\n[defaults]\ntimeout_seconds = 600\noperations_dir = \"operations\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sandboxes.toml"),
+            "[sandboxes.worker]\nimage = \"varda:test\"\n",
+        )
+        .unwrap();
+        let task_path = root.join("7-test.md");
+        fs::write(&task_path, "---\nid: 7\nstatus: ready\n---\n\n# Test\n").unwrap();
+
+        let error = config::resolve_config(&config_path).unwrap_err();
+        assert!(format!("{error:#}").contains("varda-test-missing-runtime-tool"));
+        set_sandbox_command(&config_path, &task_path, "worker").unwrap();
+        let updated = task::load_task(&task_path).unwrap();
+        assert_eq!(updated.frontmatter.sandbox.as_deref(), Some("worker"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
