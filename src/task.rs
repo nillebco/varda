@@ -1349,6 +1349,8 @@ pub fn update_task_fields(
     } else {
         None
     };
+    let state_store = Path::new(&config.defaults.operations_dir).join("tasks");
+    let is_operations_state = seed.is_some() || path_is_within(path, &state_store);
     let home = seed.as_ref().map_or(path, |doc| doc.path.as_path());
     let _lock = TaskLock::acquire(home, TASK_LOCK_TIMEOUT)?;
     let mut doc = if seed.is_some() && !home.try_exists()? {
@@ -1384,7 +1386,13 @@ pub fn update_task_fields(
     doc.frontmatter.status = effective.frontmatter.status;
     match field {
         RoutingField::Assignee => doc.frontmatter.assignee = effective.frontmatter.assignee,
-        RoutingField::Sandbox => doc.frontmatter.sandbox = effective.frontmatter.sandbox,
+        RoutingField::Sandbox => {
+            doc.frontmatter.sandbox = effective.frontmatter.sandbox;
+            if is_operations_state {
+                doc.frontmatter.operator_secret_sandbox =
+                    effective.frontmatter.operator_secret_sandbox;
+            }
+        }
     }
     let paths = write_task_and_definition_routing(&doc, &[field])?;
     Ok((paths, previous))

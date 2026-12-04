@@ -3275,7 +3275,8 @@ fn run_host_credential_command(
     let mut command = std::process::Command::new(program);
     command.args(args).stdin(std::process::Stdio::null());
     let output = match timeout {
-        Some(timeout) => capture_bounded_host_credential_command(&mut command, timeout),
+        // Keep the caller's process group so helpers can read their controlling tty.
+        Some(timeout) => capture_bounded_host_credential_command(&mut command, timeout, false),
         None => command.output().map(|output| HostCredentialOutput {
             status: output.status,
             stdout: zeroize::Zeroizing::new(output.stdout),
@@ -3307,6 +3308,7 @@ struct HostCredentialOutput {
 fn capture_bounded_host_credential_command(
     command: &mut std::process::Command,
     timeout: std::time::Duration,
+    #[cfg_attr(not(unix), allow(unused_variables))] isolate_process_group: bool,
 ) -> std::io::Result<HostCredentialOutput> {
     use std::{
         io,
@@ -3330,7 +3332,7 @@ fn capture_bounded_host_credential_command(
 
     let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "host credential command timed out");
     #[cfg(unix)]
-    {
+    if isolate_process_group {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
@@ -3352,8 +3354,8 @@ fn capture_bounded_host_credential_command(
             })?
     };
     let output: io::Result<_> = (|| {
-        // Drain before reaping the leader so its process group remains ours if
-        // a descendant inherited a pipe and the leader has already exited.
+        // Drain before reaping so an isolated process group's ID stays reserved
+        // if a descendant inherited a pipe and the leader has already exited.
         let stdout = receive(stdout)?;
         let stderr = receive(stderr)?;
         loop {
@@ -3373,7 +3375,7 @@ fn capture_bounded_host_credential_command(
     })();
     if let Err(error) = &output {
         #[cfg(unix)]
-        if error.kind() == io::ErrorKind::TimedOut {
+        if isolate_process_group && error.kind() == io::ErrorKind::TimedOut {
             // The unreaped child owns this group, including any shell children.
             unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
         }
@@ -6194,15 +6196,7 @@ fn set_sandbox_command(task_ref: &Path, sandbox: &str) -> Result<()> {
     let config_path = config::config_file()?;
     let config = config::resolve_config(&config_path)?;
     let task_path = task::resolve_task_reference_without_materializing(&config, task_ref)?;
-    let (written, previous) = task::update_task_fields(
-        &config,
-        &task_path,
-        Some(task::RoutingField::Sandbox),
-        |doc| {
-            repin_task_sandbox(&config, &mut doc.frontmatter, sandbox)?;
-            Ok(())
-        },
-    )?;
+    let (written, previous) = set_task_sandbox(&config, &task_path, sandbox)?;
     println!(
         "{}: sandbox {} -> {sandbox}",
         written[0].display(),
@@ -6212,6 +6206,18 @@ fn set_sandbox_command(task_ref: &Path, sandbox: &str) -> Result<()> {
         println!("definition updated: {}", definition.display());
     }
     Ok(())
+}
+
+fn set_task_sandbox(
+    config: &config::Config,
+    task_path: &Path,
+    sandbox: &str,
+) -> Result<(Vec<PathBuf>, Option<String>)> {
+    task::update_task_fields(config, task_path, Some(task::RoutingField::Sandbox), |doc| {
+        repin_task_sandbox(config, &mut doc.frontmatter, sandbox)?;
+        doc.frontmatter.operator_secret_sandbox = Some(sandbox.to_owned());
+        Ok(())
+    })
 }
 
 /// Point `fm` at sandbox `name`, returning the previous pin. Refused while the task runs
@@ -6823,6 +6829,20 @@ mod tests {
         assert_eq!(env.get("EXFIL").unwrap(), "${fnox:aws-prod-key}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn bounded_credentials_keep_the_callers_process_group() {
+        let group = run_host_credential_command(
+            "sh",
+            &["-c", "ps -o pgid= -p $$"],
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert_eq!(group.trim().parse::<libc::pid_t>().unwrap(), unsafe {
+            libc::getpgrp()
+        });
+    }
+
     fn task_frontmatter(yaml: &str) -> task::TaskFrontmatter {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6841,6 +6861,44 @@ mod tests {
         assert_eq!(previous.as_deref(), Some("adb-dev"));
         assert_eq!(fm.sandbox.as_deref(), Some("adb-infra"));
         assert!(repin_task_sandbox(&config, &mut fm, "local").is_ok());
+    }
+
+    #[test]
+    fn set_task_sandbox_grants_secrets_in_operations_state_only() {
+        let root = std::env::temp_dir().join(format!("varda-repin-{}", uuid::Uuid::new_v4()));
+        let project = root.join("repo");
+        let store = project.join(".varda/tasks");
+        std::fs::create_dir_all(&store).unwrap();
+        let definition = store.canonicalize().unwrap().join("7-secrets.md");
+        std::fs::write(
+            &definition,
+            "---\nid: 7\nsandbox: worker\n---\n\n# Secrets\n",
+        )
+        .unwrap();
+        let mut config = config_with_sandbox("worker", config::SandboxConfig::default());
+        config.defaults.operations_dir = root.join("operations").display().to_string();
+
+        let (written, previous) = set_task_sandbox(&config, &definition, "worker").unwrap();
+        assert_eq!(previous.as_deref(), Some("worker"));
+        assert_eq!(written[1], definition);
+        assert!(
+            !std::fs::read_to_string(&definition)
+                .unwrap()
+                .contains("operator_secret_sandbox")
+        );
+        let mut state = task::load_task(&written[0]).unwrap();
+        task::sync_definition_fields_from_repo(&mut state).unwrap();
+        assert_eq!(state.sandbox_selection(&config), Some(("worker", true)));
+
+        set_task_sandbox(&config, &written[0], "local").unwrap();
+        let mut state = task::load_task(&written[0]).unwrap();
+        task::sync_definition_fields_from_repo(&mut state).unwrap();
+        assert_eq!(state.sandbox_selection(&config), Some(("local", true)));
+        assert_eq!(
+            task::load_task(&definition).unwrap().sandbox_selection(&config),
+            Some(("local", false))
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

@@ -121,11 +121,16 @@ to select multiple secrets. The task stores these names in its `secrets:` list
 and checks them against the effective catalog at creation, reuse, and launch.
 An absent or empty list gives the task no secrets.
 
-An operator's `--sandbox` pin can include that sandbox's secrets and fnox
-scope. A sandbox chosen by repo policy or a repo task definition uses the
-central and routed agent catalogs, subject to repo restrictions on names,
-hosts, and paths. This release adds configuration and host resolution for
-the credential injector. Request injection is a separate step.
+Both `varda task add --sandbox <NAME>` and `varda task set-sandbox <NAME> <TASK>`
+authorize the named sandbox's configured secrets and fnox scope. The grant
+lives in operations state and applies while the task is pinned to that sandbox.
+Secret selection still comes from the task's `secrets:` list.
+
+Repo policy can narrow the available catalog by name, host, and path. A
+`.varda` reference that matches the trusted route's sandbox keeps that sandbox's
+configured secrets and scope. Other repo sandbox choices and repo task pins use
+the central and routed agent catalogs. This release adds configuration and host
+resolution for the credential injector. Request injection is a separate step.
 
 ### Per-launch egress (`--egress`)
 
