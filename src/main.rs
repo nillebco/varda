@@ -2720,6 +2720,115 @@ impl VardaSubtaskHost {
     }
 }
 
+/// A pending `request_user` question (task #1583), kept at
+/// `<operations_dir>/requests/<id>.json` while a broker waits for the answer, so
+/// `varda task resume` can tell "answer the waiting session" from "start a new
+/// one".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingUserRequest {
+    task_id: u64,
+    question: String,
+    /// The varda process whose broker is waiting.
+    pid: u32,
+    /// Unix seconds after which nobody waits any more.
+    deadline_unix: u64,
+}
+
+/// Largest answer file `request_user` reads back.
+const MAX_USER_ANSWER_BYTES: u64 = 64 * 1024;
+
+fn user_requests_dir(config: &config::Config) -> PathBuf {
+    Path::new(&config.defaults.operations_dir).join("requests")
+}
+
+fn user_request_paths(config: &config::Config, id: u64) -> (PathBuf, PathBuf) {
+    let dir = user_requests_dir(config);
+    (dir.join(format!("{id}.json")), dir.join(format!("{id}.answer.md")))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the pid exists and may be signalled.
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    true
+}
+
+/// The question a live broker is waiting on for `doc`, if any: the task is
+/// `needs_user`, the marker exists, its deadline has not passed, and the waiting
+/// process is alive.
+fn pending_user_request(config: &config::Config, doc: &task::TaskDocument) -> Option<PendingUserRequest> {
+    let id = doc.frontmatter.id?;
+    if doc.frontmatter.status != task::TaskStatus::NeedsUser {
+        return None;
+    }
+    let (marker, _) = user_request_paths(config, id);
+    let request: PendingUserRequest = serde_json::from_str(&fs::read_to_string(marker).ok()?).ok()?;
+    (request.task_id == id && request.deadline_unix > unix_now() && process_alive(request.pid))
+        .then_some(request)
+}
+
+/// Hand `answer` to the broker waiting on `task_path`: write the answer file,
+/// then put the task back to `running` (the waiting broker polls the status,
+/// then reads the answer). No new agent session is started.
+fn deliver_user_answer(config: &config::Config, task_path: &Path, id: u64, answer: &str) -> Result<()> {
+    let (_, answer_path) = user_request_paths(config, id);
+    fs::write(&answer_path, answer)
+        .with_context(|| format!("failed to write the answer at {}", answer_path.display()))?;
+    task::update_task_fields(config, task_path, None, |doc| {
+        doc.set_status(task::TaskStatus::Running);
+        doc.frontmatter.requires_user = false;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// `varda task resume` on a task whose session is blocked in `request_user`:
+/// collect the answer in the editor and deliver it to the waiting session
+/// instead of launching a second one.
+fn answer_user_request_command(
+    config: &config::Config,
+    task_path: &Path,
+    request: &PendingUserRequest,
+) -> Result<()> {
+    println!("Task {} is waiting for your answer:", request.task_id);
+    println!();
+    println!("  {}", request.question);
+    println!();
+    let (_, answer_path) = user_request_paths(config, request.task_id);
+    let commented: String = request
+        .question
+        .lines()
+        .map(|line| format!("# {line}\n"))
+        .collect();
+    fs::write(
+        &answer_path,
+        format!("# Write your answer below. Lines starting with '#' are ignored.\n{commented}\n"),
+    )
+    .with_context(|| format!("failed to prepare {}", answer_path.display()))?;
+    open_editor(&answer_path)?;
+    let answer: String = fs::read_to_string(&answer_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    deliver_user_answer(config, task_path, request.task_id, answer.trim())?;
+    println!("Answer delivered; the waiting session continues.");
+    Ok(())
+}
+
 /// The last `lines` lines of the file at `path`, reading at most `max_bytes`
 /// from its end. The flag is true when the file holds more than was returned.
 fn read_file_tail(path: &Path, lines: usize, max_bytes: u64) -> io::Result<(String, bool)> {
@@ -2851,6 +2960,103 @@ impl orchestration::SubtaskHost for VardaSubtaskHost {
             teardown_errors,
             run_aborted: false,
         })
+    }
+
+    /// Record the question as a recap, set the task `needs_user` (only from
+    /// `running`), leave the pending-request marker for `varda task resume`, and
+    /// notify through `notify.rs`. A failed notification undoes it all: a
+    /// question nobody was told about would only wait out its timeout.
+    fn ask_user(&self, project: &Path, id: &str, question: &str, deadline_secs: u64) -> Result<(), String> {
+        let doc = self.task_in_project(project, id)?;
+        let num = doc.frontmatter.id.ok_or("task has no id")?;
+        let recap = format!(
+            "## Question for the user\n\n{question}\n\nAnswer with `varda task resume {num}`.\n"
+        );
+        let mut recap_path = PathBuf::new();
+        let mut state_path = PathBuf::new();
+        task::update_task_fields(&self.config, &doc.path, None, |state| {
+            if state.frontmatter.status != task::TaskStatus::Running {
+                anyhow::bail!(
+                    "request_user: task {num} is '{}', not 'running'",
+                    state.frontmatter.status.as_str()
+                );
+            }
+            recap_path = runner::write_recap(&self.config, &state.path, &recap)?;
+            state_path = state.path.clone();
+            state.set_status(task::TaskStatus::NeedsUser);
+            state.set_recap(recap_path.display().to_string());
+            Ok(())
+        })
+        .map_err(|error| format!("{error:#}"))?;
+
+        let (marker, answer) = user_request_paths(&self.config, num);
+        let pending = PendingUserRequest {
+            task_id: num,
+            question: question.to_owned(),
+            pid: std::process::id(),
+            deadline_unix: unix_now() + deadline_secs,
+        };
+        let _ = fs::remove_file(&answer);
+        let notified = fs::create_dir_all(user_requests_dir(&self.config))
+            .map_err(anyhow::Error::from)
+            .and_then(|()| Ok(fs::write(&marker, serde_json::to_string(&pending)?)?))
+            .and_then(|()| {
+                notify::notify_request_user(
+                    &self.config,
+                    &state_path,
+                    &recap_path,
+                    doc.frontmatter.agent_session_ids.last().map(String::as_str),
+                    num,
+                    question,
+                )
+            });
+        if let Err(error) = notified {
+            self.end_user_request(project, id, false);
+            return Err(format!("request_user: could not notify the user: {error:#}"));
+        }
+        Ok(())
+    }
+
+    /// `Some(answer)` once the task left `needs_user` (the user resumed it); the
+    /// answer file may be absent if they resumed it some other way.
+    fn user_answer(&self, project: &Path, id: &str) -> Result<Option<String>, String> {
+        let doc = self.task_in_project(project, id)?;
+        if doc.frontmatter.status == task::TaskStatus::NeedsUser {
+            return Ok(None);
+        }
+        let num = doc.frontmatter.id.ok_or("task has no id")?;
+        let (_, answer) = user_request_paths(&self.config, num);
+        let text = fs::File::open(&answer)
+            .and_then(|file| {
+                let mut text = String::new();
+                file.take(MAX_USER_ANSWER_BYTES).read_to_string(&mut text)?;
+                Ok(text)
+            })
+            .unwrap_or_default();
+        Ok(Some(text.trim().to_owned()))
+    }
+
+    fn end_user_request(&self, project: &Path, id: &str, answered: bool) {
+        let Ok(doc) = self.task_in_project(project, id) else {
+            return;
+        };
+        let Some(num) = doc.frontmatter.id else {
+            return;
+        };
+        let (marker, answer) = user_request_paths(&self.config, num);
+        let _ = fs::remove_file(marker);
+        let _ = fs::remove_file(answer);
+        if !answered && doc.frontmatter.status == task::TaskStatus::NeedsUser {
+            let restored = task::update_task_fields(&self.config, &doc.path, None, |state| {
+                if state.frontmatter.status == task::TaskStatus::NeedsUser {
+                    state.set_status(task::TaskStatus::Running);
+                }
+                Ok(())
+            });
+            if let Err(error) = restored {
+                eprintln!("warning: request_user could not restore task {num} to running: {error:#}");
+            }
+        }
     }
 
     fn log_tail(
@@ -6571,6 +6777,14 @@ async fn resume_task_command(
     let config_path = config::config_file()?;
     let config = config::resolve_config(&config_path)?;
     let task_path = task::resolve_task_reference(&config, task_path)?;
+    // A session blocked in the broker's `request_user` is waiting for an answer,
+    // not for a second session (task #1583).
+    if let Some(request) = task::load_task(&task_path)
+        .ok()
+        .and_then(|doc| pending_user_request(&config, &doc))
+    {
+        return answer_user_request_command(&config, &task_path, &request);
+    }
     let mut was_needs_user = false;
     let mut task_document = task::prepare_task_dispatch(&task_path, |doc| {
         was_needs_user = doc.frontmatter.status == task::TaskStatus::NeedsUser;
@@ -8003,6 +8217,75 @@ mod tests {
         assert!(!redacted.contains(&body2[..20]), "key body leaked: {redacted}");
         assert!(redacted.contains("after"), "{redacted}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn request_user_round_trip_through_varda_task_resume() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("ask");
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(FakeHostCommands::default());
+        let state_path = || VardaTaskControlPlane::new(config.clone()).find(&project, 7).unwrap().path;
+
+        host.ask_user(&project, "7", "Merge #12 onto main?", 600).unwrap();
+        let doc = task::load_task(state_path()).unwrap();
+        assert_eq!(doc.frontmatter.status, task::TaskStatus::NeedsUser);
+        let recap = fs::read_to_string(doc.frontmatter.recaps.last().unwrap()).unwrap();
+        assert!(recap.contains("Merge #12 onto main?"), "{recap}");
+        let notifications: Vec<_> = fs::read_dir(Path::new(&config.defaults.operations_dir).join("runs"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".notification.json"))
+            .collect();
+        assert_eq!(notifications.len(), 1, "notified through notify.rs");
+        assert_eq!(host.user_answer(&project, "7").unwrap(), None, "still waiting");
+
+        // `varda task resume` sees the live request and answers it instead of
+        // dispatching a second session.
+        let request = pending_user_request(&config, &doc).expect("a live request is pending");
+        assert_eq!(request.question, "Merge #12 onto main?");
+        deliver_user_answer(&config, &state_path(), 7, "yes, after CI").unwrap();
+        assert_eq!(host.user_answer(&project, "7").unwrap().as_deref(), Some("yes, after CI"));
+        host.end_user_request(&project, "7", true);
+        let doc = task::load_task(state_path()).unwrap();
+        assert_eq!(doc.frontmatter.status, task::TaskStatus::Running);
+        assert!(pending_user_request(&config, &doc).is_none());
+        assert!(!user_request_paths(&config, 7).0.exists(), "marker removed");
+
+        // Only a running task can ask.
+        task::update_task_fields(&config, &state_path(), None, |doc| {
+            doc.set_status(task::TaskStatus::Review);
+            Ok(())
+        })
+        .unwrap();
+        let err = host.ask_user(&project, "7", "again?", 600).unwrap_err();
+        assert!(err.contains("not 'running'"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn request_user_timeout_restores_running_and_a_dead_waiter_is_not_pending() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("ask-timeout");
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(FakeHostCommands::default());
+        let state_path = VardaTaskControlPlane::new(config.clone()).find(&project, 7).unwrap().path;
+        host.ask_user(&project, "7", "still there?", 600).unwrap();
+
+        // A marker whose waiter is gone (or whose deadline passed) is ignored by
+        // `varda task resume`, which then starts a normal session.
+        let doc = task::load_task(&state_path).unwrap();
+        let (marker, _) = user_request_paths(&config, 7);
+        let mut stale: PendingUserRequest = serde_json::from_str(&fs::read_to_string(&marker).unwrap()).unwrap();
+        stale.deadline_unix = unix_now() - 1;
+        fs::write(&marker, serde_json::to_string(&stale).unwrap()).unwrap();
+        assert!(pending_user_request(&config, &doc).is_none());
+
+        host.end_user_request(&project, "7", false);
+        let doc = task::load_task(&state_path).unwrap();
+        assert_eq!(doc.frontmatter.status, task::TaskStatus::Running);
+        assert!(!marker.exists());
+        let err = host.ask_user(&root.join("other"), "7", "q", 600).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

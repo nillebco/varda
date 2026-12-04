@@ -118,7 +118,7 @@ varda task dashboard --web --all # kanban board, every project
 varda plan                       # a reviewable plan of ready work
 varda task inspect <task>        # agent, route, live processes
 varda task doctor <task>         # probe the last run
-varda task resume <task>         # continue a needs_user task
+varda task resume <task>         # continue a needs_user task, or answer its request_user question
 ```
 
 → [Tasks](docs/tasks.md) · [Git behavior](docs/git.md)

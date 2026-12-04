@@ -136,6 +136,10 @@ is read-only in the box, and the resident must not build):
   alive (box state, host pids, seconds since last output); `task inspect` is not
   the truth. `cancel_subtask(subtask_id, reason)` tears down a worker you spawned
   and marks it failed — use it on a wedged or superseded worker.
+- `request_user(question)` asks the human a decision only they can make (e.g.
+  approving a merge to `main`) and waits for the answer (`varda task resume`);
+  it returns `timed_out` if nobody answers. Prefer it to ending the session
+  with a question buried in the recap.
 
 1. Prioritize the backlog into the next wave, selecting tasks whose expected
    file footprints are disjoint enough to parallelize. Discover work via the
