@@ -91,8 +91,19 @@ impl<'a> RequestLine<'a> {
             return Some(self.target);
         }
         let (host, path) = self.absolute_http()?;
-        host.eq_ignore_ascii_case(authority).then_some(path)
+        authority_matches(host, authority).then_some(path)
     }
+}
+
+/// `candidate` names the injector's `authority`. A port-less authority (the
+/// chained alias) also matches its explicit default port: tinyproxy rewrites
+/// `http://alias/...` to `http://alias:80/...` when it chains the request.
+pub(super) fn authority_matches(candidate: &str, authority: &str) -> bool {
+    candidate.eq_ignore_ascii_case(authority)
+        || (!authority.contains(':')
+            && candidate
+                .strip_suffix(":80")
+                .is_some_and(|host| host.eq_ignore_ascii_case(authority)))
 }
 
 async fn async_line(reader: &mut BufReader<TcpStream>, max: usize) -> Result<Option<Vec<u8>>> {
@@ -162,6 +173,7 @@ pub(super) fn forward_header(name: &str) -> bool {
             | "content-length"
             | "expect"
             | "forwarded"
+            | "via"
             | "x-original-url"
             | "x-rewrite-url"
             | "x-original-uri"
@@ -277,7 +289,7 @@ pub(super) async fn read_request(
         let mut host = field(&headers, "host");
         if !host
             .next()
-            .is_some_and(|host| host.eq_ignore_ascii_case(authority))
+            .is_some_and(|host| authority_matches(host, authority))
             || host.next().is_some()
         {
             return Err(Failure::Mismatch);

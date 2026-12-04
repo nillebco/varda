@@ -41,6 +41,23 @@ use super::{expand_egress_entry, split_egress_host};
 
 /// The host as seen from an msb guest (same name the MCP broker uses, #546).
 pub(crate) const MSB_ALIAS: &str = "host.microsandbox.internal";
+/// The injector's name for boxes that reach it only THROUGH their forward proxy
+/// (docker `strict`/`proxy` sidecar, processcontainer's relay proxy). The name
+/// never resolves: the box's proxy chains requests for it to the host listener
+/// (tinyproxy `upstream`, or [`egress_proxy`](super::egress_proxy)'s chain).
+pub(crate) const CHAINED_ALIAS: &str = "credentials.varda.internal";
+
+/// How the guest reaches the host-side injector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// msb: directly, as `host.microsandbox.internal:<port>` through msb's
+    /// `allow@host` rule. The alias is added to `NO_PROXY`.
+    Direct,
+    /// docker / processcontainer: only via the box's own forward proxy, as
+    /// `http://credentials.varda.internal/...`. The alias must NOT be in
+    /// `NO_PROXY` (there is no direct route; the proxy chains it).
+    Chained,
+}
 const MAX_CONNECTIONS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -161,6 +178,8 @@ pub(super) struct CredentialProxy {
     token: String,
     state: Arc<State>,
     task: JoinHandle<()>,
+    addr: std::net::SocketAddr,
+    reach: Reach,
 }
 
 struct State {
@@ -177,24 +196,26 @@ struct State {
 }
 
 impl CredentialProxy {
-    /// Start the msb-facing injector: bound to host loopback (msb's `host`
-    /// group reaches it as [`MSB_ALIAS`]), upstream TLS trusting the system
-    /// roots, audit lines appended to `audit_path`.
+    /// Start the injector: bound to host loopback, upstream TLS trusting the
+    /// system roots, audit lines appended to `audit_path`. `reach` decides the
+    /// name the guest uses for it (see [`Reach`]).
     pub(super) async fn start(
         config: &CredentialConfig,
+        reach: Reach,
         task_id: Option<u64>,
         audit_path: &Path,
     ) -> Result<Self> {
         let tls = tokio::task::spawn_blocking(roots::system_tls)
             .await
             .context("system root loader failed")??;
-        Self::start_with(config, task_id, audit_path, tls).await
+        Self::start_with(config, reach, task_id, audit_path, tls).await
     }
 
     /// [`start`](Self::start) with an explicit upstream TLS config (tests inject
     /// a self-signed root here).
     pub(super) async fn start_with(
         config: &CredentialConfig,
+        reach: Reach,
         task_id: Option<u64>,
         audit_path: &Path,
         tls: Arc<ClientConfig>,
@@ -202,21 +223,45 @@ impl CredentialProxy {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .context("bind task credential proxy")?;
-        let authority = format!("{MSB_ALIAS}:{}", listener.local_addr()?.port());
+        let authority = match reach {
+            Reach::Direct => format!("{MSB_ALIAS}:{}", listener.local_addr()?.port()),
+            Reach::Chained => CHAINED_ALIAS.to_owned(),
+        };
         let audit = ProxyLog::required(audit_path).context("open task credential audit log")?;
         Self::spawn(
             listener,
             authority,
+            reach,
             State::new(config, task_id, tls, audit)?,
         )
     }
 
-    fn spawn(listener: TcpListener, authority: String, mut state: State) -> Result<Self> {
+    fn spawn(
+        listener: TcpListener,
+        authority: String,
+        reach: Reach,
+        mut state: State,
+    ) -> Result<Self> {
         state.authority = authority;
+        let addr = listener.local_addr()?;
         let state = Arc::new(state);
         let token = state.token.clone();
         let task = tokio::spawn(serve(listener, Arc::clone(&state)));
-        Ok(Self { token, state, task })
+        Ok(Self {
+            token,
+            state,
+            task,
+            addr,
+            reach,
+        })
+    }
+
+    /// The host loopback address the injector listens on. A chaining forward
+    /// proxy (docker sidecar via `host-gateway`, the processcontainer relay)
+    /// sends [`CHAINED_ALIAS`] requests here. Not a secret: the bearer in the
+    /// guest's base URL is what authorizes a request.
+    pub(super) fn addr(&self) -> std::net::SocketAddr {
+        self.addr
     }
 
     /// Point the guest at the injector: one `<NAME>_BASE_URL` per selected
@@ -235,14 +280,31 @@ impl CredentialProxy {
                 format!("http://{}/{}/{name}", self.state.authority, self.token),
             );
         }
-        // An ambient HTTP(S)_PROXY must not capture the injector's URLs.
-        for key in ["NO_PROXY", "no_proxy"] {
-            let value = env.entry(key.to_owned()).or_default();
-            if !value.split(',').any(|entry| entry.trim() == MSB_ALIAS) {
-                if !value.is_empty() {
-                    value.push(',');
+        match self.reach {
+            // An ambient HTTP(S)_PROXY must not capture the injector's URLs.
+            Reach::Direct => {
+                for key in ["NO_PROXY", "no_proxy"] {
+                    let value = env.entry(key.to_owned()).or_default();
+                    if !value.split(',').any(|entry| entry.trim() == MSB_ALIAS) {
+                        if !value.is_empty() {
+                            value.push(',');
+                        }
+                        value.push_str(MSB_ALIAS);
+                    }
                 }
-                value.push_str(MSB_ALIAS);
+            }
+            // The box's forward proxy is the ONLY route to the injector: drop any
+            // NO_PROXY entry that would send the alias direct (and fail).
+            Reach::Chained => {
+                for key in ["NO_PROXY", "no_proxy"] {
+                    if let Some(value) = env.get_mut(key) {
+                        *value = value
+                            .split(',')
+                            .filter(|entry| !no_proxy_covers(entry.trim(), CHAINED_ALIAS))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                    }
+                }
             }
         }
     }
@@ -270,6 +332,24 @@ impl CredentialProxy {
             });
         }
     }
+}
+
+/// Whether a `NO_PROXY` entry (curl/requests/undici conventions: `*`, a host,
+/// `.suffix` or `*.suffix`, optional `:port`) would make `host` bypass the proxy.
+fn no_proxy_covers(entry: &str, host: &str) -> bool {
+    let entry = split_egress_host(entry)
+        .0
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if entry == "*" {
+        return true;
+    }
+    let domain = entry.trim_start_matches("*.").trim_start_matches('.');
+    !domain.is_empty()
+        && (host == domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.')))
 }
 
 impl Drop for CredentialProxy {

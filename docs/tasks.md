@@ -124,8 +124,13 @@ An absent or empty list gives the task no secrets.
 An operator's `--sandbox` pin can include that sandbox's secrets and fnox
 scope. A sandbox chosen by repo policy or a repo task definition uses the
 central and routed agent catalogs, subject to repo restrictions on names,
-hosts, and paths. This release adds configuration and host resolution for
-the credential injector. Request injection is a separate step.
+hosts, and paths. A launch with selected secrets starts a per-task
+credential injector on the host: the box gets `<NAME>_BASE_URL` (never the
+value), and the injector adds the secret to requests for the declared hosts.
+It runs under `microsandbox`, `docker` (always through the forward-proxy
+sidecar, on an engine whose `host-gateway` reaches the host loopback: Docker
+Desktop, Colima, OrbStack) and `processcontainer`; the `local` sandbox refuses
+a task with secrets.
 
 ### Per-launch egress (`--egress`)
 
