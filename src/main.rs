@@ -2667,7 +2667,7 @@ impl VardaSubtaskHost {
         output
             .stdout
             .lines()
-            .filter(|line| line.contains(box_name))
+            .filter(|line| command_names_box(line, box_name))
             .filter_map(|line| line.split_whitespace().next()?.parse::<u32>().ok())
             .filter(|pid| *pid != std::process::id())
             .collect()
@@ -6468,6 +6468,17 @@ fn plan_resume_launch(
     Ok((route, plan))
 }
 
+/// True when `command_line` names `box_name` as a WHOLE token (#1613): a token
+/// is a maximal run of the box-name charset (`[A-Za-z0-9_.-]`, see
+/// `sanitize_docker_name`), so `varda-sbx-sess-1` does not match
+/// `varda-sbx-sess-10`, while `--name=varda-sbx-sess-1` or a path segment does.
+fn command_names_box(command_line: &str, box_name: &str) -> bool {
+    !box_name.is_empty()
+        && command_line
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+            .any(|token| token == box_name)
+}
+
 /// Resolve or scaffold the RESIDENT task for `workspace`. Reuses an existing
 /// `resident-orchestrator` task under the workspace project when present; otherwise
 /// scaffolds a minimal one whose body points at `.varda/WORKFLOW.md`.
@@ -8479,6 +8490,18 @@ mod tests {
         })
         .unwrap();
         (root, project, config)
+    }
+
+    #[test]
+    fn host_pids_match_the_box_name_as_a_whole_token() {
+        let name = "varda-sbx-sess-1";
+        assert!(command_names_box("msb exec varda-sbx-sess-1 -- claude", name));
+        assert!(command_names_box("docker run --name=varda-sbx-sess-1 img", name));
+        assert!(command_names_box("tail /tmp/varda-sbx-sess-1/log", name));
+        assert!(!command_names_box("msb exec varda-sbx-sess-10 -- claude", name));
+        assert!(!command_names_box("msb exec xvarda-sbx-sess-1 -- claude", name));
+        assert!(!command_names_box("msb exec varda-sbx-sess-1.bak", name));
+        assert!(!command_names_box("anything", ""));
     }
 
     #[test]
