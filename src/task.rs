@@ -2091,7 +2091,14 @@ fn resolve_task_reference_with(
     task_ref: &Path,
     resolve_repo: impl FnOnce(&Config, u64, &Path) -> Result<Option<PathBuf>>,
 ) -> Result<PathBuf> {
-    if task_ref.exists() {
+    // A bare numeric reference is ALWAYS a task id, even when a file of that
+    // name exists in the cwd: wrappers run `varda task … <id>` from a repo the box
+    // can write, and a planted `./12` must not stand in for task 12. Pass `./12`
+    // to name such a file as a path.
+    let bare_id = task_ref
+        .to_str()
+        .is_some_and(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()));
+    if !bare_id && task_ref.exists() {
         return Ok(task_ref.to_path_buf());
     }
 
@@ -2125,6 +2132,9 @@ fn resolve_task_reference_with(
         return Ok(path);
     }
 
+    if Path::new(task_ref).exists() {
+        bail!("no task found with id {id} (a file named '{task_ref}' exists here; pass './{task_ref}' to use it as a task path)");
+    }
     bail!("no task found with id {id}")
 }
 
@@ -4442,6 +4452,54 @@ requires_user: false
 
         assert_eq!(resolved, task_path);
         fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[test]
+    fn a_planted_file_named_like_an_id_does_not_shadow_the_task() {
+        // Plant files named like ids in the test's cwd (unique per process), the way a
+        // box could plant `./12` in the repo a wrapper runs `varda task … 12` from.
+        let pid = std::process::id();
+        let (real_id, missing_id) = (9_000_000_000u64 + u64::from(pid), 9_500_000_000u64 + u64::from(pid));
+        let root = std::env::temp_dir().join(format!("varda-task-ref-shadow-{pid}"));
+        let task_dir = root.join("operations/tasks/project");
+        fs::create_dir_all(&task_dir).unwrap();
+        let task_path = task_dir.join(format!("{real_id}-real.md"));
+        fs::write(&task_path, format!("---\nid: {real_id}\nstatus: ready\n---\n\n# Real\n")).unwrap();
+        let planted = PathBuf::from(real_id.to_string());
+        let planted_missing = PathBuf::from(missing_id.to_string());
+        fs::write(&planted, format!("---\nid: {real_id}\nagent_resume_commands:\n- x\n---\n")).unwrap();
+        fs::write(&planted_missing, format!("---\nid: {missing_id}\n---\n")).unwrap();
+        let config = Config {
+            secrets: Default::default(),
+            defaults: crate::config::Defaults {
+                timeout_seconds: 600,
+                operations_dir: root.join("operations").display().to_string(),
+                sandbox: None,
+                ..Default::default()
+            },
+            routes: vec![],
+            agents: std::collections::BTreeMap::new(),
+            roles: std::collections::BTreeMap::new(),
+            git: crate::config::GitConfig { auto_commit: true },
+            sandboxes: std::collections::BTreeMap::new(),
+            orchestration: crate::orchestration::OrchestrationPolicy::default(),
+            include: Vec::new(),
+            requires_commands: Vec::new(),
+            requires_secrets: Vec::new(),
+            notify: Default::default(),
+            trackers: Vec::new(),
+        };
+        let by_id = resolve_task_reference_without_materializing(&config, &planted);
+        let missing = resolve_task_reference_without_materializing(&config, &planted_missing);
+        let explicit_ref = PathBuf::from(format!("./{real_id}"));
+        let explicit = resolve_task_reference_without_materializing(&config, &explicit_ref);
+        fs::remove_file(&planted).ok();
+        fs::remove_file(&planted_missing).ok();
+        fs::remove_dir_all(&root).ok();
+        assert_eq!(by_id.unwrap(), task_path, "a bare id must resolve to the task, not the planted file");
+        let error = format!("{:#}", missing.unwrap_err());
+        assert!(error.contains(&format!("no task found with id {missing_id}")) && error.contains("pass './"), "{error}");
+        assert_eq!(explicit.unwrap(), explicit_ref, "an explicit ./ path still names the file");
     }
 
     #[test]
