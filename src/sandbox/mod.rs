@@ -1150,7 +1150,10 @@ impl SandboxProvider for LocalProvider {
 
     async fn prepare(&self, ctx: &SandboxContext<'_>) -> Result<Box<dyn SandboxSession>> {
         if ctx.credentials.is_some() {
-            bail!("task secrets require an isolating sandbox (the injector is wired for msb only)");
+            bail!(
+                "task secrets require an isolating sandbox (the injector is wired for \
+                 microsandbox, docker and processcontainer)"
+            );
         }
         Ok(Box::new(LocalSession))
     }
