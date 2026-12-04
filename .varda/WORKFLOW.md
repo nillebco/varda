@@ -130,7 +130,9 @@ is read-only in the box, and the resident must not build):
 - `update_task(id, ...)` re-pins a task's assignee/sandbox, sets its bounds, or
   appends to its brief, written through to the repo definition. Use it instead
   of asking the human to re-pin; a sandbox outside the orchestration policy (or
-  `local`) is refused.
+  `local`) is refused. On your OWN task it never appends: `section` +
+  `section_body` replace your `## Current state` or `## Current instructions`
+  (see "The resident brief" below).
 - `verify_subtask(subtask_id)` runs the route's `verify` (build + tests) on the
   host in the worker's checkout and returns the exit code and an output tail.
   Use it to check a worker's change; never build in your own box.
@@ -215,6 +217,31 @@ is read-only in the box, and the resident must not build):
    into `main` is not yours to decide.
 8. Loop to the next wave until the backlog is drained or the operator ends the
    session.
+
+### The resident brief: standing part + replaceable sections (task #1633)
+
+The resident's task brief is fed to the model on every launch and every turn, so
+it is REPLACED, never grown:
+
+- The standing brief (role, contract, pointer to this file) is the operator's.
+  The box cannot change it.
+- `## Current state` is yours. Keep it short and current with
+  `update_task(<your id>, section="Current state (<date>)", section_body=...)`;
+  the next fresh session starts from it. Max 8 KiB, no `#`/`##` headings inside.
+- `## Current instructions` holds the operator's standing instructions for the
+  current epic. The operator replaces it (you may too, with `section`), and it
+  is emptied when the epic ends.
+- One-shot decisions for a relaunch go in `.varda/INBOX.md`. The host delivers
+  it once (as `OPERATOR STEERING INPUT`) at the next fresh launch or
+  continuation hop, then clears it.
+- Never append `### Operator decisions (relaunch N)` or a brief addendum to the
+  resident task: that is how the brief grew to 17 stale decision blocks by
+  2026-12-04. `update_task` refuses `body_addendum` on your own brief.
+
+`varda orchestrate` always starts a FRESH session; `varda task resume` on the
+resident replays the captured session only when the brief is unchanged since it
+started, and otherwise starts fresh. Either way, `## Current state` is your
+memory across launches.
 
 ### Cold start: no cross-session memory (task #635)
 

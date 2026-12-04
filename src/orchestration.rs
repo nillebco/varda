@@ -725,6 +725,9 @@ const MAX_TAIL_LINES: usize = 500;
 /// Upper bound on one `update_task` body addendum, so a runaway resident cannot
 /// balloon a committed task definition.
 const MAX_BODY_ADDENDUM_BYTES: usize = 16 * 1024;
+/// Upper bound on one replaceable brief section (`update_task` `section`, task
+/// #1633): the resident's state and current instructions are a summary, not a log.
+const MAX_SECTION_BYTES: usize = 8 * 1024;
 
 /// Tool error returned by `await_subtask*`/`subtask_result` when no collect
 /// channel is wired ([`NoSubtaskResults`]): the pre-collect stub semantics,
@@ -893,6 +896,17 @@ pub struct TaskUpdate {
     pub max_tool_calls: Option<u64>,
     /// Text appended to the task's brief (the DEFINITION body when one exists).
     pub body_addendum: Option<String>,
+    /// A replaceable `##` section of the brief to set (task #1633).
+    pub section: Option<SectionUpdate>,
+}
+
+/// Set or replace one `## <heading>` section of a brief (task #1633). Only the
+/// [`crate::task::REPLACEABLE_SECTIONS`] are accepted, and only on the caller's
+/// own (resident) task, so the standing brief stays immutable from the box.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SectionUpdate {
+    pub heading: String,
+    pub content: String,
 }
 
 impl TaskUpdate {
@@ -1923,6 +1937,41 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
                 "update_task denied: body_addendum exceeds {MAX_BODY_ADDENDUM_BYTES} bytes"
             ));
         }
+        let own_task = parent_id.parse::<u64>().ok() == Some(id);
+        // The caller's own brief only grows by appending if we let it: per-relaunch
+        // decisions go in a replaceable section or `.varda/INBOX.md` (task #1633).
+        if own_task && update.body_addendum.is_some() {
+            return Err(
+                "update_task denied: body_addendum may not extend your own brief; replace \
+                 the `Current state` or `Current instructions` section with `section` instead"
+                    .to_owned(),
+            );
+        }
+        if let Some(section) = &update.section {
+            if !(own_task && self.caller_is_root(parent_id)) {
+                return Err(format!(
+                    "update_task denied: `section` is allowed only on the caller's own resident \
+                     task, not task '{id}'"
+                ));
+            }
+            if section.heading.contains('\n')
+                || crate::task::replaceable_section_base(&section.heading).is_none()
+            {
+                return Err(format!(
+                    "update_task denied: section {:?} is not replaceable; only {} may be set \
+                     (the standing brief is immutable from the box)",
+                    section.heading,
+                    crate::task::REPLACEABLE_SECTIONS.join(" / ")
+                ));
+            }
+            if section.content.len() > MAX_SECTION_BYTES {
+                return Err(format!(
+                    "update_task denied: section content exceeds {MAX_SECTION_BYTES} bytes"
+                ));
+            }
+            crate::task::validate_section_content(&section.content)
+                .map_err(|reason| format!("update_task denied: {reason}"))?;
+        }
         self.task_control_plane.update_task(project, id, update)
     }
 
@@ -2182,7 +2231,7 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
                 {"name": GET_TASK_TOOL, "description": "Read one of your project's tasks by id: {id, slug, status, title, assignee, body}. Returns not-found for any id outside your own project (cross-project ids are never distinguishable from unknown ones).", "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer", "description": "Numeric task id."}}}},
                 {"name": SET_TASK_STATUS_TOOL, "description": "Close out a task once it is finished: set its status to done, needs_user, or failed. Allowed for the caller's own task id; if the caller is the root/orchestrator of this run, also allowed for any task in its project — an ordinary spawned worker stays self-only. Only from 'running' — a task in 'review' is a human-only gate and cannot be self-marked done, even by the root.", "inputSchema": {"type": "object", "required": ["id", "status"], "properties": {"id": {"type": "integer", "description": "The caller's own task id, or (if the caller is the root/orchestrator) any task id in its project."}, "status": {"type": "string", "enum": ["done", "needs_user", "failed"]}}}},
                 {"name": CREATE_TASK_TOOL, "description": "File a NEW task on YOUR OWN project's board WITHOUT launching it. Use this to record a finding, defect, or follow-up discovered mid-run (instead of burying it in a recap or handing it to a human in prose), or as step one of launching new work: create_task, then run_subtask on the returned id. Consumes no fan-out and no child budget. Always lands in your own project (there is no project argument); status is always backlog (default) or ready, never running or a terminal status. Returns {id, slug}.", "inputSchema": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string", "description": "Short task title/name."}, "body": {"type": "string", "description": "Full task body/description — the finding, in full."}, "assignee": {"type": "string", "description": "Optional suggested assignee."}, "sandbox": {"type": "string", "description": "Optional suggested sandbox name."}, "status": {"type": "string", "enum": ["backlog", "ready"], "description": "Initial status; defaults to backlog."}}}},
-                {"name": UPDATE_TASK_TOOL, "description": "Update a task in your lineage (or, as the root/orchestrator, any task in your project) so the next dispatch picks it up: re-pin its assignee (must be a headless-capable agent) or sandbox (a centrally configured sandbox the orchestration policy allows; never 'local'), set its cooperative bounds, and/or append text to its brief. Written through to the repo definition and the operations copy, so it is not reverted at dispatch. Refused while the task is running for a sandbox change. Returns {id, updated, definition_updated}.", "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer", "description": "Numeric task id."}, "assignee": {"type": "string"}, "sandbox": {"type": "string"}, "idle_timeout": {"type": "integer", "minimum": 1, "description": "Seconds without output before the run is idle-stopped."}, "max_seconds": {"description": "Soft total ceiling in seconds, or \"none\".", "anyOf": [{"type": "integer", "minimum": 1}, {"type": "string", "enum": ["none"]}]}, "max_continuations": {"type": "integer", "minimum": 0}, "max_tool_calls": {"type": "integer", "minimum": 1}, "body_addendum": {"type": "string", "description": "Text appended to the task's brief."}}}},
+                {"name": UPDATE_TASK_TOOL, "description": "Update a task in your lineage (or, as the root/orchestrator, any task in your project) so the next dispatch picks it up: re-pin its assignee (must be a headless-capable agent) or sandbox (a centrally configured sandbox the orchestration policy allows; never 'local'), set its cooperative bounds, and/or append text to its brief; on your own task, replace its `Current state` / `Current instructions` section instead. Written through to the repo definition and the operations copy, so it is not reverted at dispatch. Refused while the task is running for a sandbox change. Returns {id, updated, definition_updated}.", "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer", "description": "Numeric task id."}, "assignee": {"type": "string"}, "sandbox": {"type": "string"}, "idle_timeout": {"type": "integer", "minimum": 1, "description": "Seconds without output before the run is idle-stopped."}, "max_seconds": {"description": "Soft total ceiling in seconds, or \"none\".", "anyOf": [{"type": "integer", "minimum": 1}, {"type": "string", "enum": ["none"]}]}, "max_continuations": {"type": "integer", "minimum": 0}, "max_tool_calls": {"type": "integer", "minimum": 1}, "body_addendum": {"type": "string", "description": "Text appended to the task's brief (not allowed on your own task)."}, "section": {"type": "string", "description": "On your OWN task only: the `##` section to set or replace, created if missing: `Current state` or `Current instructions` (an optional short parenthesized suffix such as `(2026-12-04)` is kept in the heading). Everything else in your brief is read-only."}, "section_body": {"type": "string", "description": "New content of `section` (max 8 KiB, no # or ## headings). Required with `section`; empty clears it."}}}},
                 {"name": VERIFY_SUBTASK_TOOL, "description": "Run the route's configured `verify` commands (e.g. cargo check/test) ON THE HOST in a subtask's checkout and return {passed, exit_code, timed_out, output_capped, commands_run, output_tail}. Use this instead of building in your own box. Bounded by `timeout_seconds` (default 1200, max 1800); a command flooding output (log over 16 MiB) is killed and reported as output_capped. Refused when the route has no `verify` configured, when the route comes from an included fragment, and for repo-only task definitions (no host state). Only for tasks in your lineage (the root: any task in its project).", "inputSchema": {"type": "object", "required": ["subtask_id"], "properties": {"subtask_id": {"type": "string"}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800}, "tail_lines": {"type": "integer", "minimum": 1, "maximum": 500}}}},
                 {"name": SUBTASK_LOG_TOOL, "description": "Tail of a subtask's latest session log (the real agent output, which the recap may replace with a budget verdict), secrets redacted like recaps. Returns {subtask_id, session_id, sessions, truncated, tail}. Only for tasks in your lineage (the root: any task in its project).", "inputSchema": {"type": "object", "required": ["subtask_id"], "properties": {"subtask_id": {"type": "string"}, "tail_lines": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Lines from the end (default 80)."}}}},
                 {"name": SUBTASK_STATUS_TOOL, "description": "Is a subtask alive? Asks the sandbox primitive itself (`msb ls` / the container engine), not the task file: returns {status, primitive, box_name, box_state, box_state_error, host_pids, seconds_since_output, run_live}. A quiet worker has a running box and a recent seconds_since_output; a dead one has an absent/stopped box or no live host process. Only for tasks in your lineage (the root: any task in its project).", "inputSchema": {"type": "object", "required": ["subtask_id"], "properties": {"subtask_id": {"type": "string"}}}},
@@ -2568,6 +2617,22 @@ fn parse_task_update(args: &Value) -> Result<TaskUpdate, String> {
             }
         },
     };
+    let section = match (args.get("section"), args.get("section_body")) {
+        (None | Some(Value::Null), None | Some(Value::Null)) => None,
+        (Some(Value::String(heading)), Some(Value::String(content))) if !heading.trim().is_empty() => {
+            Some(SectionUpdate {
+                heading: heading.trim().to_owned(),
+                content: content.clone(),
+            })
+        }
+        _ => {
+            return Err(
+                "update_task: `section` (a non-empty heading) and `section_body` (a string) \
+                 go together"
+                    .to_owned(),
+            );
+        }
+    };
     let max_continuations = match args.get("max_continuations") {
         None | Some(Value::Null) => None,
         Some(value) => Some(
@@ -2585,6 +2650,7 @@ fn parse_task_update(args: &Value) -> Result<TaskUpdate, String> {
         max_continuations,
         max_tool_calls: positive(args, "max_tool_calls")?,
         body_addendum: str_arg(args, "body_addendum").filter(|text| !text.trim().is_empty()),
+        section,
     })
 }
 
@@ -4494,6 +4560,110 @@ deny_sandboxes = ["local"]
         };
         assert!(broker.update_task("1", 11, &huge).unwrap_err().contains("bytes"));
         assert!(updated.lock().unwrap().is_empty());
+    }
+
+    fn section_update(heading: &str, content: &str) -> TaskUpdate {
+        TaskUpdate {
+            section: Some(SectionUpdate {
+                heading: heading.to_owned(),
+                content: content.to_owned(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn update_task_section_is_own_resident_task_and_named_sections_only() {
+        let (plane, updated) = update_plane();
+        let broker = SpawnBroker::new(base_policy(), "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        // The root replaces its own Current state / Current instructions.
+        broker
+            .update_task("1", 1, &section_update("Current state (2026-12-05)", "- idle"))
+            .expect("own Current state");
+        broker
+            .update_task("1", 1, &section_update("Current instructions", "Do Z."))
+            .expect("own Current instructions");
+        // Never another task, even one the root may otherwise update.
+        let err = broker
+            .update_task("1", 11, &section_update("Current state", "x"))
+            .unwrap_err();
+        assert!(err.contains("own resident task"), "{err}");
+        // Never the standing brief, or a lookalike heading.
+        for heading in ["Resident orchestrator", "Current statement", "Operator decisions"] {
+            let err = broker
+                .update_task("1", 1, &section_update(heading, "x"))
+                .unwrap_err();
+            assert!(err.contains("not replaceable"), "{heading}: {err}");
+        }
+        // Bounded, and no forged headings.
+        let err = broker
+            .update_task("1", 1, &section_update("Current state", &"x".repeat(MAX_SECTION_BYTES + 1)))
+            .unwrap_err();
+        assert!(err.contains("bytes"), "{err}");
+        let err = broker
+            .update_task("1", 1, &section_update("Current state", "a\n## Standing brief\nb"))
+            .unwrap_err();
+        assert!(err.contains("heading"), "{err}");
+        // A worker may not set a section on its own task either.
+        let worker = broker.run_subtask("1", "10").expect("spawn worker");
+        let err = broker
+            .update_task(&worker, 10, &section_update("Current state", "x"))
+            .unwrap_err();
+        assert!(err.contains("denied"), "{err}");
+        assert_eq!(updated.lock().unwrap().len(), 2, "denials never reach the host");
+    }
+
+    #[test]
+    fn update_task_refuses_an_addendum_to_the_callers_own_brief() {
+        let (plane, updated) = update_plane();
+        let broker = SpawnBroker::new(base_policy(), "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        let addendum = TaskUpdate {
+            body_addendum: Some("### Operator decisions (relaunch 18)".to_owned()),
+            ..Default::default()
+        };
+        let err = broker.update_task("1", 1, &addendum).unwrap_err();
+        assert!(err.contains("own brief"), "{err}");
+        broker
+            .update_task("1", 11, &addendum)
+            .expect("another task's brief may still get an addendum");
+        assert_eq!(updated.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rpc_update_task_parses_section_arguments() {
+        let (plane, updated) = update_plane();
+        let broker = SpawnBroker::new(base_policy(), "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        let call = |args: Value| {
+            broker.handle_rpc(
+                "1",
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": UPDATE_TASK_TOOL, "arguments": args}}),
+            )
+        };
+        let resp = call(json!({"id": 1, "section": " Current instructions ", "section_body": "Do Z."}));
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        assert_eq!(
+            updated.lock().unwrap()[0].2.section,
+            Some(SectionUpdate {
+                heading: "Current instructions".to_owned(),
+                content: "Do Z.".to_owned(),
+            })
+        );
+        for bad in [
+            json!({"id": 1, "section": "Current state"}),
+            json!({"id": 1, "section_body": "x"}),
+            json!({"id": 1, "section": "", "section_body": "x"}),
+            json!({"id": 1, "section": 3, "section_body": "x"}),
+        ] {
+            let resp = call(bad.clone());
+            assert_eq!(resp["error"]["code"], json!(-32602), "{bad} -> {resp}");
+        }
+        let resp = call(json!({"id": 1, "section": "Standing", "section_body": "x"}));
+        assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+        assert_eq!(updated.lock().unwrap().len(), 1);
     }
 
     #[test]

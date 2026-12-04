@@ -2536,6 +2536,24 @@ impl orchestration::TaskControlPlane for VardaTaskControlPlane {
         let summary = self
             .find(project_path, id)
             .ok_or_else(|| format!("task '{id}' not found in this project"))?;
+        // The resident's standing brief is immutable from the box (#1633): only
+        // its replaceable sections change, and only a resident task has them. The
+        // broker already limits `section` to the caller's own task; this is the
+        // host's independent check of what that task is.
+        let resident = is_resident_task_path(&summary.path);
+        if update.section.is_some() && !resident {
+            return Err(format!(
+                "update_task denied: task '{id}' is not a resident task; `section` only sets \
+                 the resident's Current state / Current instructions"
+            ));
+        }
+        if update.body_addendum.is_some() && resident {
+            return Err(
+                "update_task denied: the resident brief does not take addenda; set its \
+                 Current state / Current instructions section instead"
+                    .to_owned(),
+            );
+        }
         if let Some(agent) = update.assignee.as_deref() {
             routing::ensure_headless_agent(&self.config, agent).map_err(|error| error.to_string())?;
         }
@@ -2583,10 +2601,13 @@ impl orchestration::TaskControlPlane for VardaTaskControlPlane {
             update.max_continuations.is_some(),
         );
         note(task::RoutingField::MaxToolCalls, "max_tool_calls", update.max_tool_calls.is_some());
-        let write_body = update.body_addendum.is_some();
-        if write_body {
+        if update.body_addendum.is_some() {
             updated.push("body".to_owned());
         }
+        if update.section.is_some() {
+            updated.push("section".to_owned());
+        }
+        let write_body = update.body_addendum.is_some() || update.section.is_some();
 
         let paths = task::update_task_definition_fields(
             &self.config,
@@ -2618,6 +2639,10 @@ impl orchestration::TaskControlPlane for VardaTaskControlPlane {
                 }
                 if let Some(addendum) = &update.body_addendum {
                     doc.body = append_body_addendum(&doc.body, addendum);
+                }
+                if let Some(section) = &update.section {
+                    doc.body =
+                        task::replace_body_section(&doc.body, &section.heading, &section.content);
                 }
                 Ok(())
             },
@@ -3236,6 +3261,15 @@ impl orchestration::SubtaskHost for VardaSubtaskHost {
             commands_run: result.commands_run,
             output_tail: result.output_tail,
         })
+    }
+}
+
+/// Route role instructions followed by the operator's inbox steering, for the
+/// first prompt of a fresh resident session (#1633).
+fn with_operator_steering(role: Option<&str>, steering: &str) -> String {
+    match role.map(str::trim).filter(|role| !role.is_empty()) {
+        Some(role) => format!("{role}\n\n{steering}"),
+        None => steering.to_owned(),
     }
 }
 
@@ -6447,6 +6481,18 @@ credential in the box. If the host wired the `git` sidecar (you have `git_push` 
 WORKFLOW.md step 5b says; otherwise pushing back out is a separate, human-gated step \
 performed on the host. Merging into `main` is always a human decision. \
 Stop and signal `needs_user` when the workflow calls for a human decision.
+
+Everything above is the standing brief. The two sections below are REPLACED, never \
+appended to (WORKFLOW.md, \"The resident brief\"): keep `## Current state` current \
+with `update_task` `section`; one-shot operator decisions arrive via `.varda/INBOX.md`.
+
+## Current state
+
+No state recorded yet.
+
+## Current instructions
+
+None.
 ";
 
 /// Ensure the resident task at `task_path` is runnable before `run_task_command`
@@ -6578,6 +6624,91 @@ fn record_resident_workspace(
         .and_then(|dir| dir.sync_all())
         .with_context(|| format!("failed to fsync {}", parent.display()))?;
     Ok(())
+}
+
+/// Host-owned digests of the brief each resident session was launched with
+/// (#1633), one file per resident task under the operations store.
+const RESIDENT_BRIEFS_DIR: &str = "resident-briefs";
+
+fn sha256_hex(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(input.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Digest of a brief as the agent sees it; surrounding whitespace is not a change.
+fn brief_digest(body: &str) -> String {
+    sha256_hex(body.trim())
+}
+
+fn resident_brief_record_path(config: &config::Config, task_path: &Path) -> PathBuf {
+    let key = sha256_hex(&canonical_or_self(task_path).display().to_string());
+    Path::new(&config.defaults.operations_dir)
+        .join(RESIDENT_BRIEFS_DIR)
+        .join(format!("{}.sha256", &key[..32]))
+}
+
+/// Record the brief a fresh resident session starts with, so a later
+/// `varda task resume` can tell whether the captured session still matches it.
+fn record_resident_brief(config: &config::Config, task_path: &Path, body: &str) -> Result<()> {
+    let path = resident_brief_record_path(config, task_path);
+    let parent = path.parent().context("resident brief record has no parent")?;
+    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&tmp, brief_digest(body))
+        .with_context(|| format!("failed to write {}", tmp.display()))?;
+    fs::rename(&tmp, &path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+    .with_context(|| format!("failed to write resident brief record {}", path.display()))
+}
+
+/// Whether resuming the resident's captured session would bring back a stale
+/// brief (#1633): the brief changed since that session started. An absent or
+/// unreadable record counts as changed — resuming is only safe when the brief is
+/// known to be the same, and a fresh session costs one cold start.
+fn resident_brief_changed(recorded: Option<&str>, body: &str) -> bool {
+    recorded.map(str::trim) != Some(brief_digest(body).as_str())
+}
+
+fn recorded_resident_brief(config: &config::Config, task_path: &Path) -> Option<String> {
+    fs::read_to_string(resident_brief_record_path(config, task_path)).ok()
+}
+
+/// Size above which a resident brief draws a warning at dispatch (#1633).
+const RESIDENT_BRIEF_WARN_BYTES: usize = 16 * 1024;
+/// Appended addenda above which a resident brief draws a warning.
+const RESIDENT_BRIEF_WARN_ADDENDA: usize = 2;
+
+/// Warnings for a resident brief that is growing instead of being replaced:
+/// every relaunch feeds all of it to the model, superseded parts included.
+fn resident_brief_warnings(body: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if body.len() > RESIDENT_BRIEF_WARN_BYTES {
+        warnings.push(format!(
+            "resident brief is {} KiB (over {} KiB); every turn pays for it — move history out \
+             and keep only the standing brief plus `## Current state` / `## Current instructions`",
+            body.len() / 1024,
+            RESIDENT_BRIEF_WARN_BYTES / 1024
+        ));
+    }
+    let addenda = body
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            line.starts_with('#')
+                && (line.contains("Addendum (update_task)") || line.contains("Operator decisions"))
+        })
+        .count();
+    if addenda > RESIDENT_BRIEF_WARN_ADDENDA {
+        warnings.push(format!(
+            "resident brief carries {addenda} appended addenda / operator-decision sections; \
+             replace `## Current instructions` or use `.varda/INBOX.md` instead of appending"
+        ));
+    }
+    warnings
 }
 
 /// Remove `resident-workspaces.json.<uuid>.tmp` leftovers next to `record`.
@@ -6924,6 +7055,9 @@ async fn run_task_command_inner(
         enforce_resident_plan(&config, &route.agent, agent_config, &plan, workspace)
             .context("resident dispatch refused: the resident task's effective launch violates resident policy")?;
         say!(to_stderr, "orchestrate: resident dispatch request validated");
+        for warning in resident_brief_warnings(&task_document.body) {
+            eprintln!("warning: {warning}");
+        }
     }
     let client = client_from_plan(&config, &display_name, agent_config, plan)?;
     // Wire the nested-orchestration broker onto the interactive resident: when
@@ -6991,10 +7125,24 @@ async fn run_task_command_inner(
         Some(Vec::new())
     };
     let stream = !quiet && !interactive && !result_output.requested();
+    // A fresh resident session (#1633): record the brief it starts with, so a
+    // later `task resume` knows whether the captured session is stale, and hand
+    // it the operator's one-shot `.varda/INBOX.md` — per-relaunch decisions go
+    // there (or in `## Current instructions`), never appended to the brief.
+    let mut role_instructions = route.role_instructions.clone();
+    if let Some(workspace) = resident_workspace.as_deref() {
+        if let Err(error) = record_resident_brief(&config, &task_path, &task_document.body) {
+            eprintln!("warning: {error:#}; the next `task resume` will start fresh");
+        }
+        if let Some(steering) = runner::take_operator_inbox(workspace)? {
+            say!(to_stderr, "orchestrate: delivering .varda/INBOX.md to the resident (inbox cleared)");
+            role_instructions = Some(with_operator_steering(role_instructions.as_deref(), &steering));
+        }
+    }
     let mut outcome = runner::run_task(
         &config,
         &display_name,
-        route.role_instructions.as_deref(),
+        role_instructions.as_deref(),
         &task_path,
         orchestrated_client
             .as_ref()
@@ -7409,7 +7557,23 @@ async fn resume_task_command(
         task::sync_definition_fields_from_repo(&mut task_document)?;
     }
 
-    let captured_resume_command = if fresh {
+    // A resident's captured session carries the brief it was launched with; when
+    // the brief changed since, resuming would bring superseded instructions back
+    // with the old conversation, so start fresh (#1633).
+    let stale_resident_session = !fresh
+        && is_resident_task_path(&task_path)
+        && latest_agent_resume_command(&task_document).is_some()
+        && resident_brief_changed(
+            recorded_resident_brief(&config, &task_path).as_deref(),
+            &task_document.body,
+        );
+    if stale_resident_session {
+        println!(
+            "The resident brief changed since the captured session (or was never recorded); \
+             starting a fresh session so superseded instructions do not come back."
+        );
+    }
+    let captured_resume_command = if fresh || stale_resident_session {
         None
     } else {
         latest_agent_resume_command(&task_document)
@@ -7432,7 +7596,7 @@ async fn resume_task_command(
         } else {
             println!("Starting a fresh agent session.");
         }
-    } else if !fresh {
+    } else if !fresh && !stale_resident_session {
         println!("No captured resume command found for this task — starting a fresh session.");
     }
 
@@ -8492,6 +8656,104 @@ mod tests {
         // A resident re-pin never carries an operator secret grant.
         assert_eq!(state.sandbox_selection(&config), Some(("wide", false)));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn update_task_section_replaces_the_resident_section_in_definition_and_state() {
+        use orchestration::TaskControlPlane;
+        let (root, project, _definition, config) = update_task_fixture("section");
+        let resident = project.join(".varda/tasks/8-resident-orchestrator.md");
+        std::fs::write(
+            &resident,
+            "---\nid: 8\nassignee: claude-worker\nsandbox: worker\n---\n\n# Resident\n\nStanding brief.\n\n## Current state (2026-12-04)\n\n- old\n",
+        )
+        .unwrap();
+        let plane = VardaTaskControlPlane::new(config.clone());
+        let section = |heading: &str, content: &str| orchestration::TaskUpdate {
+            section: Some(orchestration::SectionUpdate {
+                heading: heading.to_owned(),
+                content: content.to_owned(),
+            }),
+            ..Default::default()
+        };
+        let result = plane
+            .update_task(&project, 8, &section("Current state (2026-12-05)", "- new"))
+            .expect("section replace lands");
+        assert!(result.definition_updated);
+        assert_eq!(result.updated, ["section"]);
+        plane
+            .update_task(&project, 8, &section("Current instructions", "Do Z."))
+            .expect("missing section is created");
+
+        let text = std::fs::read_to_string(&resident).unwrap();
+        assert!(
+            text.ends_with(
+                "# Resident\n\nStanding brief.\n\n## Current state (2026-12-05)\n\n- new\n\n## Current instructions\n\nDo Z.\n"
+            ),
+            "{text}"
+        );
+        let summary = plane.find(&project, 8).expect("state exists");
+        let state = std::fs::read_to_string(&summary.path).unwrap();
+        assert!(state.contains("## Current state (2026-12-05)\n\n- new\n"), "{state}");
+        assert!(!state.contains("- old"), "{state}");
+
+        // Only a resident task has replaceable sections, and its brief takes no addenda.
+        let err = plane
+            .update_task(&project, 7, &section("Current state", "x"))
+            .unwrap_err();
+        assert!(err.contains("not a resident task"), "{err}");
+        let addendum = orchestration::TaskUpdate {
+            body_addendum: Some("Operator decisions".to_owned()),
+            ..Default::default()
+        };
+        let err = plane.update_task(&project, 8, &addendum).unwrap_err();
+        assert!(err.contains("does not take addenda"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn resident_resume_goes_fresh_when_the_brief_changed_or_was_never_recorded() {
+        let root = std::env::temp_dir().join(format!("varda-brief-{}", uuid::Uuid::new_v4()));
+        let mut config = config_with_sandbox("worker", config::SandboxConfig::default());
+        config.defaults.operations_dir = root.join("operations").display().to_string();
+        let task_path = root.join("641-resident-orchestrator.md");
+        let brief = "# Resident\n\nStanding.\n\n## Current state\n\n- idle\n";
+
+        // Never recorded (e.g. launched before #1633): resuming is not known safe.
+        assert!(resident_brief_changed(
+            recorded_resident_brief(&config, &task_path).as_deref(),
+            brief
+        ));
+        record_resident_brief(&config, &task_path, brief).unwrap();
+        let recorded = recorded_resident_brief(&config, &task_path);
+        // Same brief (whitespace aside): resume the captured session.
+        assert!(!resident_brief_changed(recorded.as_deref(), brief));
+        assert!(!resident_brief_changed(recorded.as_deref(), &format!("\n{brief}\n\n")));
+        // A replaced Current state is a changed brief: start fresh.
+        let replaced = task::replace_body_section(brief, "Current state", "- busy");
+        assert!(resident_brief_changed(recorded.as_deref(), &replaced));
+        // Records are per task.
+        let other = root.join("7-resident-orchestrator.md");
+        assert!(recorded_resident_brief(&config, &other).is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn resident_brief_warnings_flag_size_and_appended_addenda() {
+        assert!(resident_brief_warnings("# R\n\n## Current state\n\n- ok\n").is_empty());
+        let big = "x".repeat(RESIDENT_BRIEF_WARN_BYTES + 1);
+        assert_eq!(resident_brief_warnings(&big).len(), 1);
+        let grown = "# R\n\n### Operator decisions (relaunch 1)\n\n### Operator decisions (relaunch 2)\n\n## Addendum (update_task)\n\nx\n";
+        let warnings = resident_brief_warnings(grown);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("3 appended"), "{warnings:?}");
+    }
+
+    #[test]
+    fn operator_steering_follows_the_route_role() {
+        assert_eq!(with_operator_steering(None, "STEER"), "STEER");
+        assert_eq!(with_operator_steering(Some("  "), "STEER"), "STEER");
+        assert_eq!(with_operator_steering(Some("Role."), "STEER"), "Role.\n\nSTEER");
     }
 
     #[test]
