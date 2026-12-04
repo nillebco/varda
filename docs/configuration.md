@@ -32,6 +32,27 @@ The important files are:
 
 `varda init` also runs `git init` in the control-plane folder. This matters because `varda task run` commits task updates, recaps, and notifications into that repository.
 
+## Interactive notifications
+
+Varda records interactive blocker notifications under `operations/runs/` and
+requests a desktop notification on macOS. To also forward them to a service
+such as Telegram, configure a host executable in the central `config.toml`.
+
+```toml
+[notify]
+command = ["/absolute/path/to/forward-varda-notification", "--interactive"]
+```
+
+Varda starts the executable directly with the configured arguments and supplies
+`VARDA_NOTIFY_TITLE`, `VARDA_NOTIFY_BODY`, `VARDA_NOTIFY_TASK` (the task path),
+and `VARDA_NOTIFY_SESSION` (the session UUID) in its environment. Treat the
+body as untrusted text. The executable runs on the host with a five-second
+timeout, so it can use host credentials for the forwarding service. A failed
+command is reported on stderr and the notification record remains available.
+Leaving the command empty enables record and platform delivery alone.
+Project `.varda` files and included fragments cannot configure notification
+commands.
+
 # Add Project Routes
 
 Routes match project paths, not task file paths.

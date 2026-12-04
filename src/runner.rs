@@ -432,6 +432,7 @@ async fn run_auto_resume_loop(
                         resume_command: Some(resume),
                         orchestration_socket_path: None,
                         orchestration_addr: None,
+                        notification_outbox: None,
                     };
                     retried_never_booted = false;
                     continue;
@@ -625,6 +626,7 @@ pub async fn run_task(
         resume_command: None,
         orchestration_socket_path: None,
         orchestration_addr: None,
+        notification_outbox: None,
     };
 
     // M10 cooperative model: an interactive run stays fully user-driven (no
@@ -649,7 +651,7 @@ pub async fn run_task(
         .and_then(|agent| agent.streams_output)
         .unwrap_or(false);
     let (session_outcome, _interactive_finalization_guard) = if interactive {
-        let agent_result = Ok(client.run_task(request).await);
+        let agent_result = Ok(run_interactive_with_notifications(config, client, request).await);
         let guard = InteractiveFinalizationGuard::activate()?;
         (
             single_session_outcome(agent_result, &session_id, &session_log_path, task_path)?,
@@ -767,6 +769,45 @@ pub async fn run_task(
     })
 }
 
+async fn run_interactive_with_notifications(
+    config: &Config,
+    client: &(impl AgentClient + ?Sized),
+    mut request: AgentRunRequest,
+) -> Result<AgentRunResult> {
+    let watched = crate::notify::interactive_outbox(&request).and_then(|path| {
+        let watcher = crate::notify::InteractiveWatcher::new(config, &request, &path)?;
+        Ok((path, watcher))
+    });
+    let (path, mut watcher) = match watched {
+        Ok(watched) => watched,
+        Err(error) => {
+            eprintln!("warning: interactive notifications unavailable: {error:#}");
+            return client.run_task(request).await;
+        }
+    };
+    request.notification_outbox = Some(path);
+    let (finished, mut shutdown) = tokio::sync::oneshot::channel();
+    let run = async {
+        let result = client.run_task(request).await;
+        let _ = finished.send(());
+        result
+    };
+    let watch = async {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => break,
+                _ = interval.tick() => watcher.poll().await,
+            }
+        }
+        watcher.poll().await;
+        watcher.discard();
+    };
+    tokio::join!(run, watch).0
+}
+
 pub async fn resume_interactive_task(
     config: &Config,
     agent_name: &str,
@@ -814,9 +855,10 @@ pub async fn resume_interactive_task(
         resume_command: Some(resume_command),
         orchestration_socket_path: None,
         orchestration_addr: None,
+        notification_outbox: None,
     };
 
-    let session_result = match client.run_task(request).await {
+    let session_result = match run_interactive_with_notifications(config, client, request).await {
         Ok(result) => result,
         Err(error) => {
             // The Running status written above must not outlive a failed resume
@@ -1022,6 +1064,7 @@ pub async fn plan_task(
         resume_command: None,
         orchestration_socket_path: None,
         orchestration_addr: None,
+        notification_outbox: None,
     };
 
     let result = match run_under_ceiling(
@@ -1258,6 +1301,7 @@ async fn interpret_interactive_session(
         resume_command: None,
         orchestration_socket_path: None,
         orchestration_addr: None,
+        notification_outbox: None,
     };
 
     eprintln!();
@@ -2042,6 +2086,67 @@ Do it.
                 self.session_response.clone()
             })
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interactive_child_receives_host_notification_before_exit() {
+        let root = std::env::temp_dir().join(format!("varda-live-notify-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let forwarded = root.join("forwarded");
+        let forwarded_arg = forwarded.display().to_string();
+        let mut config = test_config(root.join("operations").display().to_string());
+        config.notify.command = vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            r#"printf '%s' "$VARDA_NOTIFY_BODY" > "$1.tmp" && mv "$1.tmp" "$1""#.to_owned(),
+            "host-notifier".to_owned(),
+            forwarded_arg.clone(),
+        ];
+        let agent = config.agents.get_mut("codex").unwrap();
+        agent.interactive_command = Some("/bin/sh".to_owned());
+        agent.interactive_args = Some(vec![
+            "-c".to_owned(),
+            r#"
+                set -eu
+                printf '%s\n' 'Please enable the PR tool.' > "$VARDA_NOTIFY_OUTBOX.tmp"
+                mv "$VARDA_NOTIFY_OUTBOX.tmp" "$VARDA_NOTIFY_OUTBOX"
+                tries=0
+                until [ -s "$1" ]; do
+                  tries=$((tries + 1))
+                  [ "$tries" -lt 100 ] || exit 1
+                  sleep 0.1
+                done
+            "#.to_owned(),
+            "interactive-child".to_owned(),
+            forwarded_arg,
+        ]);
+        let client = crate::acp::AcpSubprocessClient::new("shell", agent);
+        let mut frontmatter = default_frontmatter();
+        frontmatter.project = Some(root.display().to_string());
+        let request = AgentRunRequest {
+            agent_name: "shell".to_owned(),
+            role_instructions: None,
+            task_path: "example.md".to_owned(),
+            frontmatter,
+            body: String::new(),
+            timeout: Duration::from_secs(10),
+            session_id: Uuid::new_v4().to_string(),
+            session_log_path: None,
+            interactive: true,
+            interpret: false,
+            stream: false,
+            resume_command: None,
+            orchestration_socket_path: None,
+            orchestration_addr: None,
+            notification_outbox: None,
+        };
+
+        let result = run_interactive_with_notifications(&config, &client, request).await;
+        let message = fs::read_to_string(&forwarded);
+        fs::remove_dir_all(&root).unwrap();
+        result.expect("interactive child observed forwarding before exit");
+        assert_eq!(message.unwrap(), "Blocked: Please enable the PR tool.");
     }
 
     #[tokio::test]
@@ -3141,6 +3246,7 @@ Help interactively.
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         }
     }
