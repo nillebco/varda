@@ -823,6 +823,14 @@ pub struct SandboxConfig {
     /// memory, not a reservation. Keep it well under `memory`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tmpfs: Vec<String>,
+    /// Per-session HOST processes (`[[sandboxes.X.sidecars]]`) varda starts
+    /// before the sandbox and kills with it — e.g. a git/GitHub broker the box
+    /// reaches over loopback without holding the credential. Trusted central
+    /// config only: an inline `.varda` or an included fragment may not declare
+    /// one, and a sandbox selected by an untrusted origin runs without them.
+    /// See [`crate::sidecar`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidecars: Vec<SidecarConfig>,
     /// Provenance, NOT a TOML field (never (de)serialized — set only by
     /// [`resolve_includes`] after merge). `true` when this sandbox was declared by
     /// an included, less-trusted fragment rather than the central config. Mirrors
@@ -831,6 +839,117 @@ pub struct SandboxConfig {
     /// cannot bind a fnox secret through its own `env` map.
     #[serde(skip)]
     pub untrusted: bool,
+}
+
+/// One `[[sandboxes.X.sidecars]]` entry: a host process started per session.
+///
+/// Varda picks a free loopback port and mints a random bearer token, starts
+/// `command` (placeholders `{port}`, `{project}`, `{mother_project}`,
+/// `{session}`) with the token in the `token_env` environment variable (never
+/// on argv), waits until the port accepts connections, and hands the box
+/// `<NAME>_URL` / `<NAME>_TOKEN`. The process group is killed when the session
+/// ends; its output goes to `operations/runs/<session>.<name>.log`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SidecarConfig {
+    /// `[a-z0-9_-]+`, unique per sandbox. Upper-cased (`-` → `_`) for the
+    /// guest env names and used as the MCP server name.
+    pub name: String,
+    /// Host argv. The first element is the program.
+    pub command: Vec<String>,
+    /// Environment variable the sidecar reads its bearer token from.
+    pub token_env: String,
+    /// Path appended to `<NAME>_URL` (e.g. `"/mcp"`). Empty by default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url_path: String,
+    /// Also register the sidecar as an HTTP MCP server for the agent: varda
+    /// stages an MCP config (token included) in the box, exports its path as
+    /// `VARDA_SIDECAR_MCP_CONFIG`, and passes it to a Claude agent via
+    /// `--mcp-config`.
+    #[serde(default)]
+    pub mcp: bool,
+    /// How long to wait for the port to accept connections. Default 20s, max 120s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_timeout_secs: Option<u64>,
+}
+
+impl SidecarConfig {
+    /// Guest env prefix: the name upper-cased with `-` mapped to `_`.
+    pub fn env_prefix(&self) -> String {
+        self.name.to_ascii_uppercase().replace('-', "_")
+    }
+}
+
+/// Primitives a sidecar can be reached from. docker needs a sidecar network
+/// and processcontainer a loopback grant; neither is wired yet.
+pub const SIDECAR_PRIMITIVES: &[&str] = &["local", "microsandbox"];
+
+/// Upper bound on `ready_timeout_secs`.
+pub const SIDECAR_MAX_READY_SECS: u64 = 120;
+
+/// Validate one sandbox's sidecars: names, argv, token env, origin, primitive.
+pub fn validate_sidecars(sandbox_name: &str, sandbox: &SandboxConfig) -> Result<()> {
+    if sandbox.sidecars.is_empty() {
+        return Ok(());
+    }
+    if sandbox.untrusted {
+        bail!(
+            "sandbox '{sandbox_name}' comes from an included fragment and declares sidecars; \
+             sidecars start host processes and are central-config only"
+        );
+    }
+    if !SIDECAR_PRIMITIVES.contains(&sandbox.primitive.as_str()) {
+        bail!(
+            "sandbox '{sandbox_name}' declares sidecars but uses primitive '{}'; \
+             sidecars are supported on {} only",
+            sandbox.primitive,
+            SIDECAR_PRIMITIVES.join(", ")
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    for sidecar in &sandbox.sidecars {
+        let name = &sidecar.name;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
+            bail!(
+                "sandbox '{sandbox_name}' sidecar name '{name}' must match [a-z0-9_-]+"
+            );
+        }
+        if !seen.insert(sidecar.env_prefix()) {
+            bail!("sandbox '{sandbox_name}' declares sidecar '{name}' twice");
+        }
+        if sidecar.command.first().is_none_or(|program| program.trim().is_empty()) {
+            bail!("sandbox '{sandbox_name}' sidecar '{name}' has an empty `command`");
+        }
+        let token_env = &sidecar.token_env;
+        let mut chars = token_env.chars();
+        let valid = chars
+            .next()
+            .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+            && chars.all(|c| c == '_' || c.is_ascii_alphanumeric());
+        if !valid {
+            bail!(
+                "sandbox '{sandbox_name}' sidecar '{name}' `token_env` '{token_env}' is not a \
+                 valid environment variable name"
+            );
+        }
+        if !sidecar.url_path.is_empty() && !sidecar.url_path.starts_with('/') {
+            bail!("sandbox '{sandbox_name}' sidecar '{name}' `url_path` must start with '/'");
+        }
+        if sidecar
+            .ready_timeout_secs
+            .is_some_and(|secs| secs == 0 || secs > SIDECAR_MAX_READY_SECS)
+        {
+            bail!(
+                "sandbox '{sandbox_name}' sidecar '{name}' `ready_timeout_secs` must be \
+                 between 1 and {SIDECAR_MAX_READY_SECS}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Default isolation primitive when a `[sandboxes.<name>]` entry omits one.
@@ -938,6 +1057,9 @@ pub fn validate_trackers(trackers: &[TrackerConfig]) -> Result<()> {
 /// value — the config surface carries only fnox entry NAMES.
 fn validate_config_secrets(config: &mut Config) -> Result<()> {
     crate::secrets::validate_secrets(&mut config.secrets)?;
+    for (name, sandbox) in &config.sandboxes {
+        validate_sidecars(name, sandbox)?;
+    }
     for sandbox in config.sandboxes.values_mut() {
         crate::secrets::validate_secrets(&mut sandbox.secrets)?;
     }
@@ -955,6 +1077,19 @@ impl SandboxConfig {
             );
         }
         Ok(())
+    }
+
+    /// Drop the sidecars of a sandbox selected by an origin the operator did
+    /// not authorize (a repo pin, a `.varda` reference to another sandbox, a
+    /// fragment route): an untrusted selection must not start host processes.
+    pub(crate) fn restrict_sandbox_sidecars(&mut self, name: &str) {
+        if !self.sidecars.is_empty() {
+            eprintln!(
+                "sandbox: '{name}' sidecars not started: the sandbox was selected by an \
+                 untrusted origin (pin it from the operator or the central route)"
+            );
+            self.sidecars.clear();
+        }
     }
 
     pub(crate) fn restrict_sandbox_secrets(&mut self) -> Result<()> {
@@ -980,6 +1115,16 @@ fn reject_varda_central_fields(text: &str, varda_path: &Path) -> Result<()> {
                 "`.varda` at {} declares a tracker; trackers are central-config only \
                  (~/.varda/config.toml) and a repo-committed `.varda` may not declare, \
                  override or redirect one",
+                varda_path.display()
+            );
+        }
+        if table
+            .get("sandbox")
+            .is_some_and(|sandbox| sandbox.get("sidecars").is_some())
+        {
+            bail!(
+                "`.varda` at {} declares sidecars; sidecars start host processes and are \
+                 central-config only (~/.varda/config.toml)",
                 varda_path.display()
             );
         }
@@ -1190,6 +1335,7 @@ impl Config {
             let mut config = self.sandbox_config_by_name(name);
             if !operator_selected {
                 config.restrict_sandbox_secrets()?;
+                config.restrict_sandbox_sidecars(name);
             }
             let mut secrets = self.trusted_secrets_for(&config, agent)?;
             if !operator_selected && let Some(path) = find_nearest_varda(project_path, routing_root)
@@ -1218,6 +1364,7 @@ impl Config {
             let mut config = self.sandbox_config_by_name(&central_name);
             if !central_sandbox_authorized {
                 config.restrict_sandbox_secrets()?;
+                config.restrict_sandbox_sidecars(&central_name);
             }
             let secrets = self.trusted_secrets_for(&config, agent)?;
             let env = merge_static_env(&config.env, &route_env, &BTreeMap::new());
@@ -1249,6 +1396,7 @@ impl Config {
                 self.enforce_varda_primitive_floor(&config.primitive, &varda_path)?;
                 if name != &central_name || !central_sandbox_authorized {
                     config.restrict_sandbox_secrets()?;
+                    config.restrict_sandbox_sidecars(name);
                 }
                 let baseline = self.trusted_secrets_for(&config, agent)?;
                 let secrets = narrow_varda_secrets(&baseline, &parsed, &varda_path)?;
@@ -1485,6 +1633,7 @@ impl Default for SandboxConfig {
             memory: None,
             cpus: None,
             tmpfs: Vec::new(),
+            sidecars: Vec::new(),
             untrusted: false,
         }
     }
@@ -2930,6 +3079,7 @@ pub(crate) const SANDBOX_CONFIG_FIELDS: &[&str] = &[
     "tmpfs",
     "secrets",
     "secrets_scope",
+    "sidecars",
 ];
 pub(crate) const AGENT_CONFIG_FIELDS: &[&str] = &[
     "kind",
@@ -6763,6 +6913,104 @@ command = "codex"
             .unwrap();
         assert!(operator.secrets.contains_key("EXTRA"));
         assert!(!operator.config.secrets_scope.is_empty());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    const SIDECAR_SANDBOX_TOML: &str = "[sandboxes.orch]\nprimitive = 'microsandbox'\n\
+         [[sandboxes.orch.sidecars]]\nname = 'git'\n\
+         command = ['gcp-broker', 'serve', '--git-only', '--repo', '{mother_project}', '--port', '{port}']\n\
+         token_env = 'GCP_BROKER_BEARER_TOKEN'\nurl_path = '/mcp'\nmcp = true\n";
+
+    #[test]
+    fn sidecars_parse_and_validate() {
+        let config: Config =
+            toml::from_str(&format!("{}\n{SIDECAR_SANDBOX_TOML}", minimal_config_toml())).unwrap();
+        let sidecar = &config.sandboxes["orch"].sidecars[0];
+        assert_eq!(sidecar.env_prefix(), "GIT");
+        assert!(sidecar.mcp);
+        validate_sidecars("orch", &config.sandboxes["orch"]).unwrap();
+
+        let bad = |edit: &dyn Fn(&mut SandboxConfig), needle: &str| {
+            let mut sandbox = config.sandboxes["orch"].clone();
+            edit(&mut sandbox);
+            let error = validate_sidecars("orch", &sandbox).unwrap_err().to_string();
+            assert!(error.contains(needle), "{error}");
+        };
+        bad(&|s| s.sidecars[0].name = "Git!".into(), "[a-z0-9_-]+");
+        bad(&|s| s.sidecars.push(s.sidecars[0].clone()), "twice");
+        bad(&|s| s.sidecars[0].command.clear(), "empty `command`");
+        bad(&|s| s.sidecars[0].token_env = "A B".into(), "token_env");
+        bad(&|s| s.sidecars[0].url_path = "mcp".into(), "url_path");
+        bad(&|s| s.sidecars[0].ready_timeout_secs = Some(0), "ready_timeout_secs");
+        bad(&|s| s.primitive = "docker".into(), "primitive 'docker'");
+        bad(&|s| s.untrusted = true, "central-config only");
+        // Unknown keys inside a sidecar are refused, not ignored.
+        assert!(
+            toml::from_str::<Config>(&format!(
+                "{}\n{SIDECAR_SANDBOX_TOML}token = 'x'\n",
+                minimal_config_toml()
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fragment_sandbox_cannot_declare_sidecars() {
+        let root = temp_dir("sidecar-fragment");
+        fs::write(root.join("frag.toml"), SIDECAR_SANDBOX_TOML).unwrap();
+        let mut config: Config = toml::from_str(&minimal_config_toml()).unwrap();
+        config.include = vec![IncludeEntry::Path("frag.toml".to_owned())];
+        resolve_includes(&root, &mut config, VerifyMode::Strict).unwrap();
+        let error = validate_config_secrets(&mut config).unwrap_err().to_string();
+        assert!(error.contains("central-config only"), "{error}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn untrusted_selection_drops_sidecars_and_inline_varda_is_refused() {
+        let root = temp_dir("sidecar-selection");
+        let mut config: Config =
+            toml::from_str(&format!("{}\n{SIDECAR_SANDBOX_TOML}", minimal_config_toml())).unwrap();
+
+        // Operator pin and the central route keep them.
+        let operator = config
+            .resolve_sandbox_for_task(&root, &root, Some(("orch", true)), None)
+            .unwrap();
+        assert_eq!(operator.config.sidecars.len(), 1);
+        config.routes[0].sandbox = Some("orch".into());
+        let routed = config.resolve_sandbox_for(&root, &root, None).unwrap();
+        assert_eq!(routed.config.sidecars.len(), 1);
+        // A `.varda` restating the route's own sandbox keeps them too.
+        fs::write(root.join(VARDA_FILE), "sandbox = 'orch'\n").unwrap();
+        let restated = config.resolve_sandbox_for(&root, &root, None).unwrap();
+        assert_eq!(restated.config.sidecars.len(), 1);
+
+        // A repo pin, a `.varda` picking another sandbox, a fragment route: none.
+        for (route_sandbox, untrusted, pin) in [
+            (None, false, None),
+            (Some("orch"), true, None),
+            (Some("orch"), false, Some(("orch", false))),
+        ] {
+            config.routes[0].sandbox = route_sandbox.map(str::to_owned);
+            config.routes[0].untrusted = untrusted;
+            let resolved = config
+                .resolve_sandbox_for_task(&root, &root, pin, None)
+                .unwrap();
+            assert_eq!(resolved.name, "orch");
+            assert!(resolved.config.sidecars.is_empty());
+        }
+
+        fs::write(
+            root.join(VARDA_FILE),
+            "[sandbox]\nprimitive = 'microsandbox'\n[[sandbox.sidecars]]\nname = 'x'\n\
+             command = ['nc', '-l', '{port}']\ntoken_env = 'T'\n",
+        )
+        .unwrap();
+        let error = config
+            .resolve_sandbox_for(&root, &root, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("declares sidecars"), "{error}");
         fs::remove_dir_all(&root).ok();
     }
 

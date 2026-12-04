@@ -2051,7 +2051,7 @@ fn staged_temp_suffix(content: &str) -> String {
 /// `msb --copy-file` preserve the source mode — lands read-only in the guest.
 /// The prompt uses the default (world-readable) perms so a non-root agent can
 /// still read it. Returns the host temp path.
-fn write_stage_temp(content: &str, read_only: bool) -> Result<PathBuf> {
+pub(crate) fn write_stage_temp(content: &str, read_only: bool) -> Result<PathBuf> {
     // Unique per call, never content-addressed: concurrent sessions staging the
     // SAME value (parallel workers sharing a scoped token, or the same prompt)
     // would otherwise share one path, and one session's teardown would delete
@@ -3205,8 +3205,10 @@ impl SandboxSession for MicrosandboxSession {
         // host via `host.microsandbox.internal`, but msb DENIES host access by
         // default, so the `host` net-rule group must be allowed — scoped strictly
         // to broker-enabled runs, and never broadened past the local `host` group.
-        let broker_active =
-            spec.env.contains_key("VARDA_MCP_HOST") || spec.env.contains_key("VARDA_MCP_ADDR");
+        // Per-session host sidecars (`crate::sidecar`) are reached the same way.
+        let broker_active = spec.env.contains_key("VARDA_MCP_HOST")
+            || spec.env.contains_key("VARDA_MCP_ADDR")
+            || spec.env.contains_key(crate::sidecar::SIDECAR_HOST_ENV);
 
         // Egress: empty (and no broker) ⇒ fully offline; otherwise default-deny
         // egress plus an allow rule per host (and `allow@host` for the broker).
@@ -3585,6 +3587,26 @@ impl SandboxSession for MicrosandboxSession {
             .status()
             .await;
         Ok(())
+    }
+}
+
+/// A microsandbox session with no identity, for wrap-level tests elsewhere in
+/// the crate (its `teardown` only shells out to `msb stop/rm`, best-effort).
+#[cfg(test)]
+pub(crate) fn test_microsandbox_session(egress: Vec<String>) -> MicrosandboxSession {
+    MicrosandboxSession {
+        image: "varda-agents:latest".to_owned(),
+        project_root: PathBuf::from("/ws"),
+        mounts: Vec::new(),
+        egress,
+        session_store: PathBuf::from("/host/store"),
+        sandbox: "varda-sbx-test".to_owned(),
+        home: "/home/agent".to_owned(),
+        memory: None,
+        cpus: None,
+        tmpfs: Vec::new(),
+        identity: SandboxIdentity::default(),
+        staged_files: std::sync::Mutex::new(Vec::new()),
     }
 }
 

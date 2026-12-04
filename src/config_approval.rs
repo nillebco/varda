@@ -748,6 +748,9 @@ mod tests {
             // regardless of what was approved for the fragment pin.
             "secrets",
             "secrets_scope",
+            // Host processes; refused outright for included sandboxes
+            // (`validate_sidecars`), so no fragment approval can grant one.
+            "sidecars",
         ];
 
         const AGENT_CAPABILITY_BEARING: &[&str] = &[

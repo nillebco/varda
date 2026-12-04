@@ -23,6 +23,7 @@ mod orchestration;
 mod routing;
 mod runner;
 mod sandbox;
+mod sidecar;
 mod secrets;
 mod task;
 mod tracker;
@@ -2737,7 +2738,16 @@ fn build_client(
             );
             untrusted_env_keys = resolved.varda_env_keys.clone();
             static_env = resolved.env;
-            sandbox::provider_from_config(&resolved.name, &resolved.config, mounts, &identity)?
+            let provider =
+                sandbox::provider_from_config(&resolved.name, &resolved.config, mounts, &identity)?;
+            // Per-session host sidecars: only a trusted selection keeps them
+            // (`resolve_sandbox_for_task` clears them otherwise).
+            sidecar::SidecarProvider::wrap_if_any(
+                provider,
+                &resolved.config.sidecars,
+                &resolved.config.primitive,
+                sidecar::runs_dir(&config.defaults.operations_dir),
+            )
         }
         None => {
             if !selected_secrets.is_empty() {
@@ -2760,6 +2770,11 @@ fn build_client(
             // here too, not only on the `Some(project_path)` path.
             let mut sandbox_untrusted_keys = Vec::new();
             if let Some(sandbox_config) = config.sandboxes.get(sandbox_name) {
+                if !sandbox_config.sidecars.is_empty() {
+                    eprintln!(
+                        "sandbox: '{sandbox_name}' sidecars not started: the task has no project"
+                    );
+                }
                 static_env.extend(sandbox_config.env.clone());
                 sandbox_untrusted_keys =
                     config::untrusted_env_keys_if(&sandbox_config.env, sandbox_config.untrusted);

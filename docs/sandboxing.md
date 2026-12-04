@@ -295,6 +295,40 @@ Current limitations:
 
 - **Resume under `microsandbox` is `local`-only.** Fresh interactive sessions run under `docker`/`microsandbox` (the real `claude`/`codex`/`copilot` agents attach to your TTY inside the box — see [Interactive sandbox](#interactive-sandbox-real-agents-tty-prompt-staging-injected-auth-and-the-docker-lifecycle)). **Resuming** an interactive session under `docker` re-seeds the task-keyed session store into a fresh container before the agent starts, same as a fresh `docker` interactive launch; resuming under any other non-`local` sandbox (`microsandbox` included) still returns a clear error rather than falling back to the host.
 
+## Session sidecars (host processes per session)
+
+A sandbox can declare **sidecars**: host processes Varda starts for each session, before the box, and kills with it. They give the box a narrow, token-gated service that holds a credential the box never sees (e.g. `gcp-broker serve --git-only`, which pushes branches and opens PRs with the host's `git`/`gh`).
+
+```toml
+[sandboxes.orchestrate]
+primitive = "microsandbox"
+
+[[sandboxes.orchestrate.sidecars]]
+name = "git"                                   # [a-z0-9_-]+; guest env prefix GIT_
+command = ["gcp-broker", "serve", "--git-only", "--repo", "{mother_project}", "--port", "{port}"]
+token_env = "GCP_BROKER_BEARER_TOKEN"          # how the sidecar receives the bearer token
+url_path = "/mcp"                              # appended to GIT_URL (optional)
+mcp = true                                     # also register it as an MCP server for the agent
+# ready_timeout_secs = 20                      # readiness wait, 1..=120
+```
+
+Per session Varda:
+
+1. picks a free loopback port and mints a random 256-bit bearer token;
+2. starts `command` in its own process group, cwd = the task project, placeholders `{port}`, `{project}`, `{mother_project}` (the policy/mother repo for an isolated worker, else the project) and `{session}` expanded; the token is passed **only** in the `token_env` environment variable — never on an argv, never logged, never written to a task file;
+3. appends the sidecar's stdout/stderr to `operations/runs/<session>.<name>.log`;
+4. waits until the port accepts connections (bounded by `ready_timeout_secs`; a sidecar that exits or never listens fails the launch and is killed);
+5. hands the box `<NAME>_URL` (e.g. `GIT_URL=http://host.microsandbox.internal:<port>/mcp`) and `<NAME>_TOKEN`; with `mcp = true` it also stages an MCP config (`{"mcpServers": {"<name>": {"type": "http", "url": …, "headers": {"Authorization": "Bearer …"}}}}`), exports its path as `VARDA_SIDECAR_MCP_CONFIG`, and passes `--mcp-config <path>` to a Claude agent launched directly (an interactive `sh -c` wrapper can reference `"$VARDA_SIDECAR_MCP_CONFIG"` itself, or a `.mcp.json` can use `${GIT_URL}`/`${GIT_TOKEN}`);
+6. on session end (normal exit, failure, or cancel) sends SIGTERM to the process group, then SIGKILL after 3 s.
+
+Reachability by primitive:
+
+- `microsandbox` — the guest dials `host.microsandbox.internal`; the run's env carries `VARDA_SIDECAR_HOST`, which makes `MicrosandboxSession::wrap` add `--net-rule allow@host` (the same mechanism as the MCP broker; msb denies host access otherwise). The token and the MCP config cross the boundary as staged `--copy-file` files under `/opt/varda/` (sourced by a `sh -c` wrapper), never as `--env` on the `msb run` argv.
+- `local` — `127.0.0.1`; the token is set in the agent's process env.
+- `docker`, `processcontainer` — **not supported yet** (a sidecar network / a loopback grant is still to be wired); config load refuses sidecars on these primitives.
+
+**Trust.** Sidecars start host processes, so only the central `config.toml` can declare them: an inline `.varda` `[sandbox]` with `sidecars`, or an included fragment's sandbox with `sidecars`, is refused at load. A sandbox *selected* by an untrusted origin — a repo-authored task pin, a `.varda` reference to a sandbox other than the route's, or a fragment route — runs **without** its sidecars (a warning says so). Operator pins and the central route keep them. Keep a sidecar-bearing sandbox out of the orchestration policy's spawnable sandboxes (`deny_sandboxes`) unless workers should get it too.
+
 ## Per-folder `.varda` overrides
 
 A project subtree can pin its own sandbox by placing a `.varda` file in (or above) the task's project directory. At launch Varda walks up from the project path to the git root and uses the **nearest** `.varda`, with precedence:
