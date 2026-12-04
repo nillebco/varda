@@ -511,8 +511,18 @@ pub(crate) fn path_is_within(path: &Path, ancestor: &Path) -> bool {
 
 /// Find the definition in the repo store by its numeric filename prefix.
 fn find_definition_document(store: &Path, id: u64) -> Result<Option<TaskDocument>> {
+    find_definition_document_reporting(store, id).map(|(doc, _)| doc)
+}
+
+/// [`find_definition_document`], also returning the legacy-name warnings this
+/// call emitted (see [`warn_legacy_definitions`]).
+fn find_definition_document_reporting(
+    store: &Path,
+    id: u64,
+) -> Result<(Option<TaskDocument>, Vec<String>)> {
     let mut candidates = Vec::new();
-    collect_definition_candidates(store, id, &mut candidates)?;
+    let mut legacy = Vec::new();
+    collect_definition_candidates(store, id, &mut candidates, &mut legacy)?;
     let mut documents = Vec::new();
     for path in candidates {
         let doc = parse_task_raw(&path)
@@ -527,19 +537,74 @@ fn find_definition_document(store: &Path, id: u64) -> Result<Option<TaskDocument
         }
         documents.push(doc);
     }
-    match documents.len() {
-        0 | 1 => Ok(documents.pop()),
+    let found = match documents.len() {
+        0 | 1 => documents.pop(),
         _ => bail!(
             "multiple task definitions found with id {id} in {}",
             store.display()
         ),
-    }
+    };
+    let warnings = warn_legacy_definitions(&legacy, id, found.as_ref().map(|doc| &doc.path));
+    Ok((found, warnings))
 }
 
+/// Legacy definitions are NOT matched (#1590): lookup only recognises
+/// `<id>-<slug>.md` and `<id>.md`. A non-numeric file whose frontmatter `id`
+/// is the sought one is therefore silently shadowed — dispatch runs the stale
+/// operations copy (or the numeric file) instead. Say so loudly, once per file
+/// per process, naming the rename to make (#1601). Unparsable legacy files are
+/// skipped: they never matched and must not break the lookup.
+fn warn_legacy_definitions(legacy: &[PathBuf], id: u64, used: Option<&PathBuf>) -> Vec<String> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static WARNED: OnceLock<Mutex<HashSet<(PathBuf, u64)>>> = OnceLock::new();
+
+    let mut emitted = Vec::new();
+    for path in legacy {
+        let Ok(doc) = parse_task_raw(path) else {
+            continue;
+        };
+        if doc.frontmatter.id != Some(id) {
+            continue;
+        }
+        let first = WARNED
+            .get_or_init(Default::default)
+            .lock()
+            .map(|mut warned| warned.insert((path.clone(), id)))
+            .unwrap_or(true);
+        if !first {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("task");
+        let renamed = path.with_file_name(format!("{id}-{stem}.md"));
+        let instead = match used {
+            Some(used) => format!("{} is used instead", used.display()),
+            None => "the operations copy runs instead".to_owned(),
+        };
+        let message = format!(
+            "WARNING: task definition {} declares id {id} but its filename is not `<id>-<slug>.md`, \
+             so it is IGNORED ({instead}). Rename it: git mv {} {}",
+            path.display(),
+            path.display(),
+            renamed.display()
+        );
+        eprintln!("{message}");
+        emitted.push(message);
+    }
+    emitted
+}
+
+/// Collect `<id>-*.md`/`<id>.md` files into `candidates`, and every `.md`
+/// whose filename prefix is not numeric into `legacy` (see
+/// [`warn_legacy_definitions`]).
 fn collect_definition_candidates(
     path: &Path,
     id: u64,
     candidates: &mut Vec<PathBuf>,
+    legacy: &mut Vec<PathBuf>,
 ) -> Result<()> {
     for entry in fs::read_dir(path)
         .with_context(|| format!("failed to read task directory {}", path.display()))?
@@ -552,7 +617,7 @@ fn collect_definition_candidates(
             .with_context(|| format!("failed to inspect {}", entry_path.display()))?;
 
         if file_type.is_dir() {
-            collect_definition_candidates(&entry_path, id, candidates)?;
+            collect_definition_candidates(&entry_path, id, candidates, legacy)?;
             continue;
         }
 
@@ -568,7 +633,9 @@ fn collect_definition_candidates(
             .and_then(|name| name.to_str())
             .unwrap_or("");
         let prefix = stem.split_once('-').map_or(stem, |(prefix, _)| prefix);
-        if prefix.bytes().all(|byte| byte.is_ascii_digit()) && prefix.parse::<u64>() == Ok(id) {
+        if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
+            legacy.push(entry_path);
+        } else if prefix.parse::<u64>() == Ok(id) {
             candidates.push(entry_path);
         }
     }
@@ -4381,6 +4448,45 @@ requires_user: false
         );
 
         fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[test]
+    fn legacy_non_numeric_definition_warns_once_and_is_never_matched() {
+        // #1601: a non-numeric definition whose frontmatter id matches is not
+        // used (#1590), but must not be silently ignored either.
+        let store = std::env::temp_dir().join(format!(
+            "varda-legacy-def-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(store.join("nested")).unwrap();
+        let legacy = store.join("nested/fix-the-thing.md");
+        fs::write(&legacy, "---\nid: 41\nassignee: claude\n---\n\n# Legacy\n").unwrap();
+        // Non-numeric files for other ids, or unparsable ones, stay quiet.
+        fs::write(store.join("other.md"), "---\nid: 42\n---\n\n# Other\n").unwrap();
+        fs::write(store.join("broken.md"), "---\nid: [\n").unwrap();
+
+        let (doc, warnings) = find_definition_document_reporting(&store, 41).unwrap();
+        assert!(doc.is_none(), "legacy names are not matched");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(&legacy.display().to_string()), "{}", warnings[0]);
+        assert!(
+            warnings[0].contains(&store.join("nested/41-fix-the-thing.md").display().to_string()),
+            "names the rename: {}",
+            warnings[0]
+        );
+        assert!(warnings[0].contains("operations copy"), "{}", warnings[0]);
+        let (_, again) = find_definition_document_reporting(&store, 41).unwrap();
+        assert!(again.is_empty(), "fires once per file: {again:?}");
+
+        // A numeric definition still wins; the shadowed legacy file is named.
+        fs::write(store.join("43-real.md"), "---\nid: 43\n---\n\n# Real\n").unwrap();
+        fs::write(store.join("legacy-43.md"), "---\nid: 43\n---\n\n# Stale\n").unwrap();
+        let (doc, warnings) = find_definition_document_reporting(&store, 43).unwrap();
+        assert_eq!(doc.unwrap().path, store.join("43-real.md"));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("43-real.md is used instead"), "{}", warnings[0]);
+
+        fs::remove_dir_all(store).unwrap();
     }
 
     #[test]
