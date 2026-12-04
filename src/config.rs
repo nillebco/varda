@@ -2074,7 +2074,8 @@ pub fn resident_egress_allowlist_for_agent(agent: &str) -> Result<&'static [&'st
 /// Read ONLY from the agent's central config env (`agent_env`), never from
 /// sandbox/route/`.varda` env, so a repo cannot widen the resident's egress. The
 /// sandbox must separately list the exact host in its egress policy. Only an
-/// HTTPS URL with an ASCII DNS-style host and no userinfo counts. GitHub push
+/// HTTPS URL with an ASCII DNS-style host (never an IP literal) and no userinfo
+/// counts. GitHub push
 /// and package endpoints are excluded.
 pub fn resident_base_url_host(agent: &str, agent_env: &BTreeMap<String, String>) -> Option<String> {
     let a = agent.to_ascii_lowercase();
@@ -2108,7 +2109,14 @@ pub fn resident_base_url_host(agent: &str, agent_env: &BTreeMap<String, String>)
                 && !label.starts_with('-')
                 && !label.ends_with('-')
                 && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        });
+        })
+        // A DNS name's TLD is never all digits: this rejects dotted-quad IPv4
+        // literals (`140.82.112.3`, a GitHub IP) that would otherwise pass as a
+        // "DNS-style host" and open direct-IP egress.
+        && host
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| !tld.bytes().all(|byte| byte.is_ascii_digit()));
     let github = ["github.com", "githubusercontent.com", "ghcr.io"]
         .iter()
         .any(|g| host == *g || host.ends_with(&format!(".{g}")));
@@ -5459,9 +5467,16 @@ mod resident_tests {
             "https://bücher.example",
             "https://[2001:db8::1]:443",
             "https://?x",
+            // IPv4 literals are not DNS hosts (direct-IP egress, e.g. a GitHub IP).
+            "https://140.82.112.3",
+            "https://140.82.112.3:443/v1",
+            "https://10.0.0.1.",
+            "https://gateway.example.123",
         ] {
             assert_eq!(host(invalid), None, "{invalid}");
         }
+        // Numeric labels are fine anywhere but the TLD.
+        assert_eq!(host("https://1.example.com").as_deref(), Some("1.example.com"));
         assert_eq!(resident_base_url_host("codex", &env("https://opencode.ai")), None);
         let openai = BTreeMap::from([("OPENAI_BASE_URL".to_owned(), "https://llm.example.org/v1".to_owned())]);
         assert_eq!(resident_base_url_host("codex", &openai).as_deref(), Some("llm.example.org"));
