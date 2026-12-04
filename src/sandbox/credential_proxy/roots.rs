@@ -1,7 +1,8 @@
 //! System trust anchors for the injector's upstream TLS leg. `SSL_CERT_FILE`
-//! wins; otherwise the OS store (macOS System Roots keychain, or the first
-//! distribution CA bundle on Linux/BSD). No user-added roots on macOS: a
-//! credential is only ever sent to a publicly trusted endpoint.
+//! wins; otherwise the OS store (macOS System Roots keychain, the Windows
+//! LocalMachine ROOT store, or the first distribution CA bundle on Linux/BSD).
+//! No user-added roots on macOS or Windows: a credential is only ever sent to
+//! an endpoint the machine trusts.
 
 use std::sync::Arc;
 
@@ -61,9 +62,50 @@ fn platform_certificates() -> Result<Vec<CertificateDer<'static>>> {
 
 #[cfg(windows)]
 fn platform_certificates() -> Result<Vec<CertificateDer<'static>>> {
-    // The injector is wired for msb only (#1570); the Windows store loader
-    // lands with the processcontainer wiring. SSL_CERT_FILE still works.
-    anyhow::bail!("credential proxy: Windows system roots are not supported yet; set SSL_CERT_FILE")
+    // The LocalMachine `ROOT` system store, read-only: the OS-managed trust
+    // anchors plus enterprise (GPO) roots, but not the current user's added
+    // roots. Windows fills this store lazily (automatic root update), so a
+    // rarely used public root may be missing on a fresh host; SSL_CERT_FILE
+    // overrides.
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_LOCAL_MACHINE,
+        CertCloseStore, CertEnumCertificatesInStore, CertOpenStore,
+    };
+    let name: Vec<u16> = "ROOT\0".encode_utf16().collect();
+    // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
+    let store = unsafe {
+        CertOpenStore(
+            CERT_STORE_PROV_SYSTEM_W,
+            0,
+            0,
+            CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_READONLY_FLAG,
+            name.as_ptr().cast(),
+        )
+    };
+    ensure!(
+        !store.is_null(),
+        "open the Windows LocalMachine ROOT certificate store"
+    );
+    let mut certificates = Vec::new();
+    let mut context = std::ptr::null();
+    loop {
+        // SAFETY: `store` is open; passing the previous context continues the
+        // enumeration (and frees it), and a null return ends it.
+        context = unsafe { CertEnumCertificatesInStore(store, context) };
+        if context.is_null() {
+            break;
+        }
+        // SAFETY: a non-null context points at a valid CERT_CONTEXT whose
+        // encoded bytes stay alive until the next enumeration call.
+        let encoded = unsafe {
+            let context = &*context;
+            std::slice::from_raw_parts(context.pbCertEncoded, context.cbCertEncoded as usize)
+        };
+        certificates.push(CertificateDer::from(encoded.to_vec()));
+    }
+    // SAFETY: the enumeration ended (context freed); close the store once.
+    unsafe { CertCloseStore(store, 0) };
+    Ok(certificates)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
