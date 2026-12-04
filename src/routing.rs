@@ -266,6 +266,33 @@ fn resolve_selection(config: &Config, name: &str) -> (String, Option<String>, Op
     }
 }
 
+/// Refuse a pin that headless dispatch cannot run, AT SET TIME (task #1576).
+/// `name` may be an agent or a role; it must resolve to a configured agent
+/// with non-empty headless `args`. An interactive-only entry (e.g.
+/// `command = "sh"` with only `interactive_args`) used to be accepted by
+/// `task update --set-agent` / `task add --agent` and fail only at dispatch,
+/// where the task brief is piped into the bare shell ("sh: 1: You: not
+/// found"). Callers that pin an assignee for a headless run invoke this
+/// before writing anything.
+pub fn ensure_headless_agent(config: &Config, name: &str) -> Result<()> {
+    let backend = resolve_backend(config, name);
+    let Some(agent) = config.agents.get(backend) else {
+        bail!(
+            "agent or role '{name}' does not resolve to a configured agent; \
+             add an `[agents.{name}]` entry (or a role pointing at one) before pinning it"
+        );
+    };
+    if agent.args.is_empty() {
+        bail!(
+            "agent '{name}' is interactive-only: [agents.{backend}] has no headless `args`, \
+             so a headless dispatch would pipe the task brief into `{}`. \
+             Add headless `args` to `[agents.{backend}]` or pin an agent that has them",
+            agent.command
+        );
+    }
+    Ok(())
+}
+
 fn agent_fits_prompt_budget(
     config: &Config,
     backend: &str,
@@ -361,9 +388,111 @@ fn project_instructions_len(project: &str) -> usize {
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::config::{AgentConfig, AgentKind, Defaults, GitConfig};
+    use crate::config::{AgentConfig, AgentKind, Defaults, GitConfig, RoleConfig};
 
     use super::*;
+
+    fn pin_test_agent(
+        command: &str,
+        args: Vec<String>,
+        interactive_args: Option<Vec<String>>,
+    ) -> AgentConfig {
+        AgentConfig {
+            untrusted: false,
+            kind: AgentKind::Acp,
+            command: command.to_owned(),
+            args,
+            max_prompt_tokens: None,
+            working_dir: None,
+            env: BTreeMap::new(),
+            interactive_command: None,
+            interactive_args,
+            auth_token_env: None,
+            auth_token_target: None,
+            credentials: Vec::new(),
+            streams_output: None,
+            resume_command_template: None,
+            interpreter_agent: None,
+            skip_recap: false,
+        }
+    }
+
+    fn pin_test_config() -> Config {
+        Config {
+            defaults: Defaults {
+                timeout_seconds: 600,
+                operations_dir: ".varda/operations".to_owned(),
+                sandbox: None,
+                ..Default::default()
+            },
+            routes: vec![],
+            agents: BTreeMap::from([
+                (
+                    "claude-worker".to_owned(),
+                    pin_test_agent("claude", vec!["-p".to_owned()], None),
+                ),
+                (
+                    // The #1576 shape: `command = "sh"`, no headless args,
+                    // only an interactive invocation.
+                    "varda-dev".to_owned(),
+                    pin_test_agent("sh", vec![], Some(vec!["-i".to_owned()])),
+                ),
+            ]),
+            roles: BTreeMap::from([
+                (
+                    "worker-lead".to_owned(),
+                    RoleConfig {
+                        backend: "claude-worker".to_owned(),
+                        instructions: None,
+                    },
+                ),
+                (
+                    "dev-lead".to_owned(),
+                    RoleConfig {
+                        backend: "varda-dev".to_owned(),
+                        instructions: None,
+                    },
+                ),
+            ]),
+            git: GitConfig { auto_commit: true },
+            sandboxes: BTreeMap::new(),
+            orchestration: crate::orchestration::OrchestrationPolicy::default(),
+            include: Vec::new(),
+            requires_commands: Vec::new(),
+            requires_secrets: Vec::new(),
+            trackers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ensure_headless_agent_accepts_headless_and_refuses_interactive_only() {
+        let config = pin_test_config();
+        ensure_headless_agent(&config, "claude-worker")
+            .expect("an agent with headless args must be accepted");
+
+        let error = ensure_headless_agent(&config, "varda-dev")
+            .expect_err("an interactive-only agent must be refused at set time");
+        let message = error.to_string();
+        assert!(message.contains("interactive-only"), "{message}");
+        assert!(message.contains("headless"), "{message}");
+
+        let error = ensure_headless_agent(&config, "ghost")
+            .expect_err("an unknown agent must be refused at set time");
+        assert!(
+            error.to_string().contains("does not resolve to a configured agent"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn ensure_headless_agent_resolves_roles_to_their_backend() {
+        let config = pin_test_config();
+        ensure_headless_agent(&config, "worker-lead")
+            .expect("a role with a headless backend must be accepted");
+        let error = ensure_headless_agent(&config, "dev-lead")
+            .expect_err("a role with an interactive-only backend must be refused");
+        assert!(error.to_string().contains("interactive-only"), "{error}");
+    }
 
     #[test]
     fn matches_first_configured_route() {

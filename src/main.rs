@@ -165,6 +165,8 @@ enum TaskCommand {
         #[arg(long)]
         project: Option<PathBuf>,
         /// Agent to assign the task to. Skips the interactive assignee prompt.
+        /// Without `--interactive`, must be a headless-capable agent (non-empty
+        /// `args`); interactive-only agents are refused at creation.
         #[arg(long)]
         agent: Option<String>,
         /// Pin this task to a named central sandbox (`[sandboxes.<NAME>]`),
@@ -327,7 +329,9 @@ enum TaskCommand {
     },
     /// Pin a task to another configured sandbox (or `local`). Takes effect at its next
     /// run or resume; the agent's saved session moves with the task, so `varda task
-    /// resume` continues the same conversation in the new sandbox.
+    /// resume` continues the same conversation in the new sandbox. When the task has a
+    /// repo-local `.varda/tasks/` definition, the pin is written through to it too (the
+    /// definition wins at dispatch); a definition that cannot be written fails the command.
     SetSandbox {
         /// Configured sandbox name, or `local`.
         sandbox: String,
@@ -357,7 +361,9 @@ enum TaskCommand {
         /// Set the task status (backlog, ready, running, review, needs_user, failed, done). Legacy `pending` is accepted as an alias for `review`.
         #[arg(long, value_name = "STATUS")]
         set_status: Option<String>,
-        /// Set the task assignee.
+        /// Set the task assignee. Must be a headless-capable agent (non-empty `args`);
+        /// interactive-only agents are refused. Written through to the repo-local
+        /// `.varda/tasks/` definition when one exists (the definition wins at dispatch).
         #[arg(long, value_name = "AGENT")]
         set_agent: Option<String>,
         /// Only update tasks with this status (repeatable for OR logic).
@@ -816,6 +822,11 @@ async fn run_cli() -> Result<()> {
                     resolve_task_mount_specs(&config, &project_path, sandbox.as_deref(), &mounts)?;
                 let assignee = if let Some(ref agent_name) = agent {
                     routing::match_route(&config, &project_path, Some(agent_name))?;
+                    // A non-interactive task dispatches headless: refuse an
+                    // interactive-only pin at creation, not at run time (#1576).
+                    if !interactive {
+                        routing::ensure_headless_agent(&config, agent_name)?;
+                    }
                     Some(agent_name.clone())
                 } else {
                     let default_route = routing::match_route(&config, &project_path, None)?;
@@ -6073,12 +6084,18 @@ fn set_sandbox_command(task_ref: &Path, sandbox: &str) -> Result<()> {
     let task_path = task::resolve_task_reference(&config, task_ref)?;
     let mut doc = task::load_task(&task_path)?;
     let previous = repin_task_sandbox(&config, &mut doc.frontmatter, sandbox)?;
-    task::write_task(&doc)?;
+    // Write-through: the repo-local DEFINITION wins at dispatch
+    // (`sync_definition_fields_from_repo`), so a pin written only to the
+    // operations copy would be silently reverted on the next run (#1576).
+    let written = task::write_task_and_definition_routing(&doc, &[task::RoutingField::Sandbox])?;
     println!(
         "{}: sandbox {} -> {sandbox}",
         task_path.display(),
         previous.as_deref().unwrap_or("(route default)")
     );
+    if let Some(definition) = written.get(1) {
+        println!("definition updated: {}", definition.display());
+    }
     Ok(())
 }
 
@@ -6125,7 +6142,20 @@ fn update_tasks_command(
         .collect::<Result<Vec<_>>>()?;
 
     let config_path = config::config_file()?;
-    let config = config::load_config(&config_path)?;
+    // Validating an agent pin needs the MERGED agent set (include fragments
+    // may define agents), so the --set-agent path resolves includes; the
+    // status-only path keeps the plain central load it always had.
+    let config = if set_agent.is_some() {
+        config::resolve_config(&config_path)?
+    } else {
+        config::load_config(&config_path)?
+    };
+    // Refuse an interactive-only (or unknown) agent BEFORE anything is
+    // written: the failure used to surface only at dispatch, where the brief
+    // is piped into the agent's bare command (#1576).
+    if let Some(agent) = set_agent {
+        routing::ensure_headless_agent(&config, agent)?;
+    }
 
     let task_paths: Vec<PathBuf> = if let Some(task_ref) = task_ref {
         vec![task::resolve_task_reference(&config, task_ref)?]
@@ -6182,9 +6212,20 @@ fn update_tasks_command(
         }
         if let Some(agent) = set_agent {
             doc.set_assignee(agent);
+            // Write-through: the repo-local DEFINITION wins at dispatch
+            // (`sync_definition_fields_from_repo`), so the pin must land in
+            // both files or the next run silently reverts it (#1576). Status
+            // stays operations-copy-only (it is runtime STATE).
+            let written =
+                task::write_task_and_definition_routing(&doc, &[task::RoutingField::Assignee])?;
+            println!("updated {}", path.display());
+            if let Some(definition) = written.get(1) {
+                println!("updated definition {}", definition.display());
+            }
+        } else {
+            task::write_task(&doc)?;
+            println!("updated {}", path.display());
         }
-        task::write_task(&doc)?;
-        println!("updated {}", path.display());
     }
 
     println!("updated {} task(s)", task_paths.len());

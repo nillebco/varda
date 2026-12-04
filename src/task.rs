@@ -1082,6 +1082,201 @@ fn write_task_and_definition_body_with(
     Ok(written)
 }
 
+/// A DEFINITION-owned routing field a setter commits through
+/// [`write_task_and_definition_routing`]. These are exactly the fields
+/// [`sync_definition_fields_from_repo`] lets the DEFINITION win at dispatch,
+/// so a setter that wrote only the operations copy would be silently reverted
+/// on the next run (task #1576).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingField {
+    Assignee,
+    Sandbox,
+}
+
+impl RoutingField {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Assignee => "assignee",
+            Self::Sandbox => "sandbox",
+        }
+    }
+
+    fn value<'a>(self, frontmatter: &'a TaskFrontmatter) -> Option<&'a str> {
+        match self {
+            Self::Assignee => frontmatter.assignee.as_deref(),
+            Self::Sandbox => frontmatter.sandbox.as_deref(),
+        }
+    }
+}
+
+/// Write `task` to its home STATE file AND commit the listed routing `fields`
+/// (already set on `task.frontmatter`) into the repo-local DEFINITION's
+/// frontmatter, when one exists for the same id. The definition's BODY and
+/// every other frontmatter byte are preserved; only the named keys' lines are
+/// rewritten (or inserted when absent). This is the write-through that keeps
+/// `varda task update --set-agent` / `varda task set-sandbox` from being
+/// silently reverted by [`sync_definition_fields_from_repo`] at the next
+/// dispatch (#1576).
+///
+/// Ordering mirrors [`write_task_and_definition_body`]: both texts are computed
+/// first, the DEFINITION is written first and the home file last, so a
+/// definition failure (read-only mount, parse error) leaves the operations copy
+/// untouched and the caller gets a loud error — never a "success" dispatch will
+/// revert. Returns every path written (home file first).
+pub fn write_task_and_definition_routing(
+    task: &TaskDocument,
+    fields: &[RoutingField],
+) -> Result<Vec<PathBuf>> {
+    let home_text = render_task_document(task)?;
+    let mut definition_update = None;
+    if let Some((store, id)) = definition_store_for(task)
+        && let Some(definition) = find_definition_document(&store, id)?
+    {
+        let content = fs::read_to_string(&definition.path).with_context(|| {
+            format!("failed to read task definition {}", definition.path.display())
+        })?;
+        let mut updated = content;
+        for field in fields {
+            updated = set_definition_routing_field(
+                &updated,
+                field.key(),
+                field.value(&task.frontmatter),
+            )
+            .with_context(|| {
+                format!(
+                    "failed to rewrite `{}` in task definition {}",
+                    field.key(),
+                    definition.path.display()
+                )
+            })?;
+        }
+        // Safety net: the rewritten text must parse AND carry exactly the
+        // intended values, so a pathological definition (quoted keys, exotic
+        // YAML) fails loudly here instead of landing a corrupt write.
+        let reparsed = parse_task(&definition.path, &updated).with_context(|| {
+            format!(
+                "rewritten task definition {} failed to parse",
+                definition.path.display()
+            )
+        })?;
+        for field in fields {
+            if field.value(&reparsed.frontmatter) != field.value(&task.frontmatter) {
+                bail!(
+                    "rewrite of `{}` did not take in task definition {}",
+                    field.key(),
+                    definition.path.display()
+                );
+            }
+        }
+        definition_update = Some((definition.path.clone(), updated));
+    }
+    let mut written = vec![task.path.clone()];
+    if let Some((path, updated)) = definition_update {
+        write_task_text(&path, &updated)
+            .with_context(|| format!("failed to write task definition {}", path.display()))?;
+        written.push(path);
+    }
+    write_task_text(&task.path, &home_text)?;
+    Ok(written)
+}
+
+/// Rewrite one top-level scalar frontmatter key in a DEFINITION's raw text,
+/// byte-preserving everywhere else (other keys, comments, ordering, body) —
+/// the same surgical approach as [`rewrite_legacy_pending_status`], extended
+/// to insert a missing key and to remove one. `Some(value)` replaces the key's
+/// line (inserting it just before the closing fence when absent); `None`
+/// removes the line so the definition carries "no opinion" again (the #1087
+/// absent-field semantics of [`sync_definition_fields_from_repo`]). Indented
+/// continuation lines of an existing multi-line value are consumed with the
+/// key line. A trailing inline comment on a REWRITTEN line is dropped (it
+/// described the old value); comments on every other line survive. Only bare
+/// (unquoted) top-level keys are matched — a quoted-key definition fails the
+/// caller's post-rewrite parse/value check instead of being corrupted.
+fn set_definition_routing_field(content: &str, key: &str, value: Option<&str>) -> Result<String> {
+    frontmatter_block_end(content).context("missing or unterminated frontmatter")?;
+
+    // Locate the end of the opening fence line and the start of the closing
+    // fence line (both guaranteed to exist by the check above).
+    let mut line_start = 0usize;
+    let mut body_start = None;
+    let mut fence_start = None;
+    while line_start < content.len() {
+        let line_end = content[line_start..]
+            .find('\n')
+            .map(|index| line_start + index)
+            .unwrap_or(content.len());
+        if content[line_start..line_end].trim() == "---" {
+            if body_start.is_none() {
+                body_start = Some((line_end + 1).min(content.len()));
+            } else {
+                fence_start = Some(line_start);
+                break;
+            }
+        }
+        line_start = line_end + 1;
+    }
+    let (body_start, fence_start) = body_start
+        .zip(fence_start)
+        .context("missing or unterminated frontmatter")?;
+
+    let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let rendered = match value {
+        Some(value) => {
+            let scalar = serde_yaml::to_string(value)
+                .context("failed to serialize routing field value")?;
+            Some(format!("{key}: {}{eol}", scalar.trim_end()))
+        }
+        None => None,
+    };
+
+    let mut start = body_start;
+    while start < fence_start {
+        let line_end = content[start..fence_start]
+            .find('\n')
+            .map(|index| start + index)
+            .unwrap_or(fence_start);
+        let line = &content[start..line_end];
+        let is_key_line = line
+            .strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+        if is_key_line {
+            // Consume indented continuation lines (a multi-line scalar value
+            // belongs to this key); a blank or unindented line ends the value.
+            let mut end = (line_end + 1).min(fence_start);
+            while end < fence_start {
+                let next_end = content[end..fence_start]
+                    .find('\n')
+                    .map(|index| end + index)
+                    .unwrap_or(fence_start);
+                if content[end..next_end].starts_with([' ', '\t']) {
+                    end = (next_end + 1).min(fence_start);
+                } else {
+                    break;
+                }
+            }
+            let mut result = String::with_capacity(content.len());
+            result.push_str(&content[..start]);
+            if let Some(rendered) = &rendered {
+                result.push_str(rendered);
+            }
+            result.push_str(&content[end..]);
+            return Ok(result);
+        }
+        start = (line_end + 1).min(fence_start);
+    }
+
+    // Key absent: insert before the closing fence, or no-op when clearing.
+    let Some(rendered) = rendered else {
+        return Ok(content.to_owned());
+    };
+    let mut result = String::with_capacity(content.len() + rendered.len());
+    result.push_str(&content[..fence_start]);
+    result.push_str(&rendered);
+    result.push_str(&content[fence_start..]);
+    Ok(result)
+}
+
 /// Byte offset just past the closing `---` fence line (including its line
 /// terminator, if any) of the frontmatter block in `content`. Fences are
 /// recognised the same way as in [`rewrite_legacy_pending_status`]: the first
@@ -3928,6 +4123,293 @@ requires_user: false
         assert!(!reread.frontmatter.requires_user);
 
         fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[test]
+    fn write_through_routing_rewrites_definition_and_operations_copy() {
+        // #1576: `task update --set-agent` must land the pin in BOTH files, or
+        // the next dispatch's `sync_definition_fields_from_repo` silently
+        // reverts it to the definition's stale value.
+        let root =
+            std::env::temp_dir().join(format!("varda-routing-wt-agent-{}", std::process::id()));
+        let operations_dir = root.join("operations");
+        let project = root.join("repo");
+        let store = project.join(".varda/tasks");
+        fs::create_dir_all(&store).expect("repo store should be created");
+        let definition_path = store.join("80-write-through.md");
+        let definition_text = "---\nid: 80\nassignee: claude\nsandbox: resident\nallow_commands:\n  - cargo\n---\n\n# Write Through\n\nDefinition body stays.\n";
+        fs::write(&definition_path, definition_text).expect("repo definition should write");
+
+        let task_dir = operations_dir
+            .join("tasks")
+            .join(project_task_folder(&project).expect("project should slugify"));
+        fs::create_dir_all(&task_dir).expect("home task dir should be created");
+        let state_path = task_dir.join("80-write-through.md");
+        fs::write(
+            &state_path,
+            format!(
+                "---\nid: 80\nstatus: ready\nproject: {}\nassignee: claude\nsandbox: resident\n---\n\n# Write Through\n",
+                project.display()
+            ),
+        )
+        .expect("operations copy should write");
+
+        let mut doc = load_task(&state_path).expect("state should load");
+        doc.set_assignee("claude-worker");
+        let written = write_task_and_definition_routing(&doc, &[RoutingField::Assignee])
+            .expect("write-through should succeed");
+        assert_eq!(written, vec![state_path.clone(), definition_path.clone()]);
+
+        // Only the assignee line changed in the definition: sandbox,
+        // allow_commands, and the body are byte-identical.
+        let definition_after = fs::read_to_string(&definition_path).expect("definition should read");
+        assert_eq!(
+            definition_after,
+            definition_text.replace("assignee: claude\n", "assignee: claude-worker\n")
+        );
+        let state_after = fs::read_to_string(&state_path).expect("state should read");
+        assert!(state_after.contains("assignee: claude-worker"));
+
+        // The dispatch sync must no longer revert the fresh pin.
+        let mut reloaded = load_task(&state_path).expect("state should reload");
+        sync_definition_fields_from_repo(&mut reloaded).expect("sync should not fail");
+        assert_eq!(reloaded.frontmatter.assignee.as_deref(), Some("claude-worker"));
+
+        fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[test]
+    fn write_through_routing_inserts_absent_sandbox_key_in_definition() {
+        let root =
+            std::env::temp_dir().join(format!("varda-routing-wt-sandbox-{}", std::process::id()));
+        let operations_dir = root.join("operations");
+        let project = root.join("repo");
+        let store = project.join(".varda/tasks");
+        fs::create_dir_all(&store).expect("repo store should be created");
+        let definition_path = store.join("81-sandbox-pin.md");
+        // A definition with NO sandbox key (the #1087 "no opinion" shape).
+        let definition_text = "---\nid: 81\nassignee: claude-worker\n---\n\n# Sandbox Pin\n";
+        fs::write(&definition_path, definition_text).expect("repo definition should write");
+
+        let task_dir = operations_dir
+            .join("tasks")
+            .join(project_task_folder(&project).expect("project should slugify"));
+        fs::create_dir_all(&task_dir).expect("home task dir should be created");
+        let state_path = task_dir.join("81-sandbox-pin.md");
+        fs::write(
+            &state_path,
+            format!(
+                "---\nid: 81\nstatus: ready\nproject: {}\nassignee: claude-worker\nsandbox: resident\n---\n\n# Sandbox Pin\n",
+                project.display()
+            ),
+        )
+        .expect("operations copy should write");
+
+        let mut doc = load_task(&state_path).expect("state should load");
+        doc.frontmatter.sandbox = Some("worker".to_owned());
+        let written = write_task_and_definition_routing(&doc, &[RoutingField::Sandbox])
+            .expect("write-through should succeed");
+        assert_eq!(written, vec![state_path.clone(), definition_path.clone()]);
+
+        let definition_after = fs::read_to_string(&definition_path).expect("definition should read");
+        assert_eq!(
+            definition_after,
+            "---\nid: 81\nassignee: claude-worker\nsandbox: worker\n---\n\n# Sandbox Pin\n"
+        );
+        let state_after = fs::read_to_string(&state_path).expect("state should read");
+        assert!(state_after.contains("sandbox: worker"));
+
+        fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[test]
+    fn write_through_routing_without_definition_writes_operations_only() {
+        let root =
+            std::env::temp_dir().join(format!("varda-routing-wt-nodef-{}", std::process::id()));
+        let operations_dir = root.join("operations");
+        let project = root.join("repo");
+        fs::create_dir_all(&project).expect("project should be created");
+
+        let task_dir = operations_dir
+            .join("tasks")
+            .join(project_task_folder(&project).expect("project should slugify"));
+        fs::create_dir_all(&task_dir).expect("home task dir should be created");
+        let state_path = task_dir.join("82-adhoc.md");
+        fs::write(
+            &state_path,
+            format!(
+                "---\nid: 82\nstatus: ready\nproject: {}\nassignee: claude\n---\n\n# Adhoc\n",
+                project.display()
+            ),
+        )
+        .expect("operations copy should write");
+
+        let mut doc = load_task(&state_path).expect("state should load");
+        doc.set_assignee("claude-worker");
+        let written = write_task_and_definition_routing(&doc, &[RoutingField::Assignee])
+            .expect("write-through should succeed");
+        assert_eq!(written, vec![state_path.clone()]);
+        let state_after = fs::read_to_string(&state_path).expect("state should read");
+        assert!(state_after.contains("assignee: claude-worker"));
+
+        fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[test]
+    fn write_through_routing_definition_parse_error_leaves_operations_untouched() {
+        let root =
+            std::env::temp_dir().join(format!("varda-routing-wt-broken-{}", std::process::id()));
+        let operations_dir = root.join("operations");
+        let project = root.join("repo");
+        let store = project.join(".varda/tasks");
+        fs::create_dir_all(&store).expect("repo store should be created");
+        let definition_path = store.join("83-broken.md");
+        fs::write(
+            &definition_path,
+            "---\nid: 83\nassignee: [unclosed\n---\n\n# Broken\n",
+        )
+        .expect("broken definition should write");
+
+        let task_dir = operations_dir
+            .join("tasks")
+            .join(project_task_folder(&project).expect("project should slugify"));
+        fs::create_dir_all(&task_dir).expect("home task dir should be created");
+        let state_path = task_dir.join("83-broken.md");
+        let state_text = format!(
+            "---\nid: 83\nstatus: ready\nproject: {}\nassignee: claude\n---\n\n# Broken\n",
+            project.display()
+        );
+        fs::write(&state_path, &state_text).expect("operations copy should write");
+
+        // load_task itself surfaces the broken definition; either way the
+        // write-through must fail loudly and leave the operations copy alone.
+        let mut doc = load_task(&state_path).unwrap_or_else(|_| {
+            parse_task_raw(&state_path).expect("raw state should parse")
+        });
+        doc.set_assignee("claude-worker");
+        write_task_and_definition_routing(&doc, &[RoutingField::Assignee])
+            .expect_err("a definition that cannot be parsed must fail the write-through");
+        assert_eq!(
+            fs::read_to_string(&state_path).expect("state should read"),
+            state_text
+        );
+
+        fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_through_routing_readonly_definition_leaves_operations_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses directory permissions, so the failure cannot be
+        // injected there; the parse-error test above covers the loud-failure
+        // contract on every platform.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("varda-routing-wt-readonly-{}", std::process::id()));
+        let operations_dir = root.join("operations");
+        let project = root.join("repo");
+        let store = project.join(".varda/tasks");
+        fs::create_dir_all(&store).expect("repo store should be created");
+        let definition_path = store.join("84-readonly.md");
+        fs::write(
+            &definition_path,
+            "---\nid: 84\nassignee: claude\n---\n\n# Read Only\n",
+        )
+        .expect("repo definition should write");
+
+        let task_dir = operations_dir
+            .join("tasks")
+            .join(project_task_folder(&project).expect("project should slugify"));
+        fs::create_dir_all(&task_dir).expect("home task dir should be created");
+        let state_path = task_dir.join("84-readonly.md");
+        let state_text = format!(
+            "---\nid: 84\nstatus: ready\nproject: {}\nassignee: claude\n---\n\n# Read Only\n",
+            project.display()
+        );
+        fs::write(&state_path, &state_text).expect("operations copy should write");
+
+        let mut doc = load_task(&state_path).expect("state should load");
+        doc.set_assignee("claude-worker");
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o555))
+            .expect("store should become read-only");
+        let result = write_task_and_definition_routing(&doc, &[RoutingField::Assignee]);
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755))
+            .expect("store permissions should restore for cleanup");
+        result.expect_err("a read-only definition store must fail the write-through");
+        assert_eq!(
+            fs::read_to_string(&state_path).expect("state should read"),
+            state_text
+        );
+
+        fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[test]
+    fn set_definition_routing_field_replaces_inserts_and_removes() {
+        let content =
+            "---\nid: 7\n# keep me\nassignee: old  # stale comment\nsandbox: resident\n---\n\n# Body\n";
+        // Replacement rewrites only the key's line (the stale inline comment
+        // goes with the old value); every other byte survives.
+        let replaced = set_definition_routing_field(content, "assignee", Some("new"))
+            .expect("replacement should succeed");
+        assert_eq!(
+            replaced,
+            "---\nid: 7\n# keep me\nassignee: new\nsandbox: resident\n---\n\n# Body\n"
+        );
+        let removed = set_definition_routing_field(content, "assignee", None)
+            .expect("removal should succeed");
+        assert_eq!(
+            removed,
+            "---\nid: 7\n# keep me\nsandbox: resident\n---\n\n# Body\n"
+        );
+        let inserted = set_definition_routing_field(
+            "---\nid: 7\n---\n\n# Body\n",
+            "sandbox",
+            Some("worker"),
+        )
+        .expect("insertion should succeed");
+        assert_eq!(inserted, "---\nid: 7\nsandbox: worker\n---\n\n# Body\n");
+        let absent_remove = set_definition_routing_field("---\nid: 7\n---\n", "sandbox", None)
+            .expect("absent removal should no-op");
+        assert_eq!(absent_remove, "---\nid: 7\n---\n");
+    }
+
+    #[test]
+    fn set_definition_routing_field_handles_crlf_continuations_and_prefixes() {
+        let crlf = "---\r\nid: 7\r\nassignee: old\r\n---\r\n\r\n# Body\r\n";
+        let replaced = set_definition_routing_field(crlf, "assignee", Some("new"))
+            .expect("CRLF replacement should succeed");
+        assert_eq!(
+            replaced,
+            "---\r\nid: 7\r\nassignee: new\r\n---\r\n\r\n# Body\r\n"
+        );
+
+        // A multi-line (block scalar) value's indented continuation lines are
+        // consumed with the key line, never orphaned.
+        let multiline =
+            "---\nid: 7\nassignee: |\n  old\n  lines\nsandbox: resident\n---\n\n# Body\n";
+        let replaced = set_definition_routing_field(multiline, "assignee", Some("new"))
+            .expect("multiline replacement should succeed");
+        assert_eq!(
+            replaced,
+            "---\nid: 7\nassignee: new\nsandbox: resident\n---\n\n# Body\n"
+        );
+
+        // A key that merely shares the prefix is NOT the target key.
+        let prefixed = "---\nassignee_extra: keep\n---\n";
+        let inserted = set_definition_routing_field(prefixed, "assignee", Some("new"))
+            .expect("prefix-safe insertion should succeed");
+        assert_eq!(inserted, "---\nassignee_extra: keep\nassignee: new\n---\n");
+
+        assert!(
+            set_definition_routing_field("# no frontmatter\n", "assignee", Some("x")).is_err(),
+            "a file without frontmatter must fail loudly"
+        );
     }
 
     const EXTERNAL_TASK: &str = r#"---

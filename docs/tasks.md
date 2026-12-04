@@ -227,8 +227,8 @@ two:
 
 - **Definition** (committed, travels with the code) —
   `.varda/tasks/<id>-<slug>.md` holds the frontmatter spec (`id`, `project`,
-  `assignee`, `allow_commands`, cooperative bounds, `requires_user`) plus the
-  brief. It NEVER carries runtime state.
+  `assignee`, `sandbox`, `allow_commands`, cooperative bounds, `requires_user`)
+  plus the brief. It NEVER carries runtime state.
 - **State** (control plane, not committed to the code repo) — status
   transitions, recaps, session logs, and notifications stay under `~/.varda`,
   linked to the definition by `{repo, task_id}`.
@@ -237,6 +237,16 @@ Behavior:
 
 - `varda task add` in a repo that has a `.varda/` directory writes the definition
   to `.varda/tasks/` and registers state in `~/.varda`.
+- `varda task update --set-agent <AGENT>` and
+  `varda task set-sandbox <NAME> <TASK>` write the routing pin through to BOTH
+  the operations copy and the repo-local definition (frontmatter only; the
+  definition body and every other key are untouched), and print both paths.
+  The definition wins at dispatch, so an operations-only edit would be silently
+  reverted on the next run. If the definition cannot be written (read-only
+  mount, parse error), the command fails loudly and the operations copy is left
+  untouched. `--set-agent` — and `task add --agent` without `--interactive` —
+  refuses an interactive-only agent (one whose `[agents.<NAME>]` has no headless
+  `args`) at set time, instead of failing only at dispatch.
 - `varda task run <id>` reads the definition from the repo and writes state to
   `~/.varda`. A fresh clone/worktree that carries only the definition
   materializes its home state on first run — state is never committed back into
