@@ -375,9 +375,13 @@ pub(super) fn path_deps_outside(metadata: &[u8], root: &Path) -> Result<Vec<Path
             .and_then(serde_json::Value::as_str)
             .map(PathBuf::from)
             .context("cargo metadata package has no manifest_path")?;
-        let resolved = manifest.canonicalize().unwrap_or_else(|_| manifest.clone());
-        if !resolved.starts_with(root) {
-            outside.push(manifest);
+        // Fail closed: a manifest that cannot be resolved (e.g. its symlink
+        // target was deleted after `cargo metadata` read it) is refused too,
+        // so a timed deletion cannot smuggle an out-of-root path dep past the
+        // check by falling back to the raw in-root path (#1619 review of #1600).
+        match manifest.canonicalize() {
+            Ok(resolved) if resolved.starts_with(root) => {}
+            _ => outside.push(manifest),
         }
     }
     Ok(outside)
@@ -864,6 +868,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             expected.push(root.join("escape/Cargo.toml"));
         }
         assert_eq!(outside, expected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A path-dep manifest that cannot be canonicalized (its symlink target
+    /// vanished after `cargo metadata` read it) must be refused, not passed
+    /// through on the raw in-root path (#1619: fail closed against a timed
+    /// deletion that would otherwise smuggle an out-of-root dep past the check).
+    #[cfg(unix)]
+    #[test]
+    fn path_deps_with_unresolvable_manifest_are_refused() {
+        let dir = scratch("pathdeps-dangling").canonicalize().unwrap();
+        let root = dir.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Cargo.toml"), "").unwrap();
+        // `escape` points at a target that does not exist: canonicalize fails.
+        std::os::unix::fs::symlink(dir.join("gone"), root.join("escape")).unwrap();
+        let metadata = serde_json::json!({ "packages": [
+            { "source": null, "manifest_path": root.join("Cargo.toml") },
+            { "source": null, "manifest_path": root.join("escape/Cargo.toml") },
+        ]});
+        let outside =
+            path_deps_outside(serde_json::to_vec(&metadata).unwrap().as_slice(), &root).unwrap();
+        assert_eq!(outside, vec![root.join("escape/Cargo.toml")]);
         fs::remove_dir_all(dir).unwrap();
     }
 
