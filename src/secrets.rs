@@ -23,6 +23,11 @@ use zeroize::Zeroizing;
 /// `Authorization: Bearer <value>`.
 pub const DEFAULT_SECRET_HEADER: &str = "Authorization: Bearer";
 
+/// Default start of a MITM placeholder (`<NAME>=vplaceholder_<random>`). Any
+/// header carrying this marker that is not one of the task's own placeholders
+/// is refused (an unknown or expired placeholder fails closed).
+pub const DEFAULT_PLACEHOLDER_PREFIX: &str = "vplaceholder_";
+
 const SECRET_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How the injector delivers a secret to the sandbox (plan §Decisions).
@@ -104,6 +109,11 @@ pub struct SecretConfig {
     /// Per-secret fnox scope; overrides the sandbox default field-by-field.
     #[serde(default, skip_serializing_if = "SecretScope::is_empty")]
     pub scope: SecretScope,
+    /// MITM mode only: start of the placeholder the box gets, for clients that
+    /// validate a token's format (e.g. `github_pat_`). Unset ⇒
+    /// [`DEFAULT_PLACEHOLDER_PREFIX`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder_prefix: Option<String>,
 }
 
 impl SecretConfig {
@@ -188,6 +198,19 @@ impl SecretConfig {
             .any(|b| b == b'\r' || b == b'\n')
         {
             bail!("secret '{name}' has a `header` containing CR/LF");
+        }
+        if let Some(prefix) = &self.placeholder_prefix {
+            if self.effective_mode() != SecretMode::Mitm {
+                bail!("secret '{name}' sets `placeholder_prefix`, which only applies to `mode = \"mitm\"`");
+            }
+            if prefix.is_empty()
+                || prefix.len() > 64
+                || !prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                bail!("secret '{name}' has an invalid `placeholder_prefix` (1-64 of A-Z a-z 0-9 _ -)");
+            }
         }
         if let Some(manifest) = &self.scope.fnox_config
             && manifest.trim().is_empty()
@@ -350,6 +373,11 @@ pub fn narrow_secrets(
             && header != base.effective_header()
         {
             bail!("{origin} changes the `header` of secret '{name}'; only narrowing is allowed");
+        }
+        if entry.placeholder_prefix.is_some() && entry.placeholder_prefix != base.placeholder_prefix {
+            bail!(
+                "{origin} changes the `placeholder_prefix` of secret '{name}'; only narrowing is allowed"
+            );
         }
         if let Some(mode) = entry.mode
             && mode != base.effective_mode()
@@ -646,6 +674,7 @@ mod tests {
                 header: None,
                 mode: None,
                 scope: SecretScope::default(),
+                placeholder_prefix: None,
             },
         )])
     }
@@ -760,6 +789,7 @@ mod tests {
                 header: None,
                 mode: None,
                 scope: SecretScope::default(),
+                placeholder_prefix: None,
             },
         )]);
         let err = narrow_secrets(&trusted, &unknown, "origin").expect_err("must refuse add");
@@ -1161,6 +1191,29 @@ mod tests {
             config.paths = Some(vec![path.to_owned()]);
             assert!(config.validate("EXAMPLE").is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn repo_cannot_change_the_placeholder_prefix() {
+        let base: SecretConfig = toml::from_str(
+            "fnox = 'GH'\nhosts = ['api.github.com']\nmode = 'mitm'\nplaceholder_prefix = 'github_pat_'",
+        )
+        .unwrap();
+        let trusted = BTreeMap::from([("GH".to_owned(), base)]);
+        let narrow = |extra: &str| {
+            let repo = BTreeMap::from([(
+                "GH".to_owned(),
+                toml::from_str::<SecretConfig>(extra).unwrap(),
+            )]);
+            narrow_secrets(&trusted, &repo, "repo")
+        };
+        assert!(narrow("placeholder_prefix = 'ghp_'").is_err());
+        let kept = narrow("placeholder_prefix = 'github_pat_'").unwrap();
+        assert_eq!(kept["GH"].placeholder_prefix.as_deref(), Some("github_pat_"));
+        assert_eq!(
+            narrow("").unwrap()["GH"].placeholder_prefix.as_deref(),
+            Some("github_pat_")
+        );
     }
 
     #[test]

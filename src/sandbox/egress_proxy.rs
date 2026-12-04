@@ -203,11 +203,41 @@ impl ProxyLog {
     }
 }
 
+/// Requests for a few names that are NOT dialed: the whole request (CONNECT or
+/// absolute-form HTTP, head and any pipelined bytes) is handed verbatim to a
+/// loopback upstream proxy — the task's credential injector (#1598). Same role as
+/// tinyproxy's `upstream` rule in the docker sidecar.
+#[derive(Debug, Clone)]
+pub struct Chain {
+    /// The injector's host listener. Must be loopback.
+    pub addr: SocketAddr,
+    /// Names chained to `addr` (allow-list syntax; `CONNECT` ports 443/563 and
+    /// HTTP port 80 unless an entry names its port).
+    pub hosts: AllowList,
+}
+
 /// Bind `127.0.0.1:0` and start serving. The bound address is fixed for the
 /// proxy's lifetime, so the port cannot be re-taken by another host process
 /// while the container runs (the identity-less proxy's squatting risk is only
 /// the window before this bind).
+#[cfg(test)]
 pub async fn start(allow: AllowList, log_path: Option<PathBuf>) -> Result<EgressProxy> {
+    start_chained(allow, None, log_path).await
+}
+
+/// [`start`] with an optional [`Chain`] to the task's credential injector.
+pub async fn start_chained(
+    allow: AllowList,
+    chain: Option<Chain>,
+    log_path: Option<PathBuf>,
+) -> Result<EgressProxy> {
+    if let Some(chain) = &chain {
+        anyhow::ensure!(
+            chain.addr.ip().is_loopback(),
+            "the credential injector chain must be a loopback address"
+        );
+    }
+    let chain = Arc::new(chain);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .context("failed to bind the egress proxy on 127.0.0.1")?;
@@ -221,9 +251,10 @@ pub async fn start(allow: AllowList, log_path: Option<PathBuf>) -> Result<Egress
                 continue;
             };
             let allow = allow.clone();
+            let chain = chain.clone();
             let log = log.clone();
             tokio::spawn(async move {
-                if let Err(error) = handle(stream, &allow, &log).await {
+                if let Err(error) = handle(stream, &allow, chain.as_ref().as_ref(), &log).await {
                     log.line(&format!("error {error:#}"));
                 }
             });
@@ -242,7 +273,12 @@ async fn respond(stream: &mut TcpStream, status: &str) -> Result<()> {
     Ok(())
 }
 
-async fn handle(stream: TcpStream, allow: &AllowList, log: &ProxyLog) -> Result<()> {
+async fn handle(
+    stream: TcpStream,
+    allow: &AllowList,
+    chain: Option<&Chain>,
+    log: &ProxyLog,
+) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).await? == 0 {
@@ -268,9 +304,45 @@ async fn handle(stream: TcpStream, allow: &AllowList, log: &ProxyLog) -> Result<
     let target = parts.next().unwrap_or_default().to_owned();
     let version = parts.next().unwrap_or("HTTP/1.1").to_owned();
 
+    if let Some(chain) = chain {
+        let chained = if method.eq_ignore_ascii_case("CONNECT") {
+            split_authority(&target)
+                .filter(|(host, port)| chain.hosts.allows_connect(host, *port))
+        } else {
+            split_absolute_http(&target)
+                .filter(|(host, port, _)| chain.hosts.allows_http(host, *port))
+                .map(|(host, port, _)| (host, port))
+        };
+        if let Some((host, port)) = chained {
+            // The target and headers can carry the injector's bearer: log the
+            // name only.
+            let mut upstream = match TcpStream::connect(chain.addr).await {
+                Ok(upstream) => upstream,
+                Err(error) => {
+                    log.line(&format!("FAIL CHAIN {host}:{port} {error}"));
+                    return respond(reader.get_mut(), "502 Bad Gateway").await;
+                }
+            };
+            log.line(&format!("CHAIN {host}:{port}"));
+            let mut head = request_line.clone();
+            for header in &headers {
+                head.push_str(header);
+            }
+            head.push_str("\r\n");
+            upstream.write_all(head.as_bytes()).await?;
+            let buffered = reader.buffer().to_vec();
+            if !buffered.is_empty() {
+                upstream.write_all(&buffered).await?;
+            }
+            let mut client = reader.into_inner();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            return Ok(());
+        }
+    }
+
     if method.eq_ignore_ascii_case("CONNECT") {
         let Some((host, port)) = split_authority(&target) else {
-            log.line(&format!("DENY malformed CONNECT {target}"));
+            log.line("DENY malformed CONNECT");
             return respond(reader.get_mut(), "400 Bad Request").await;
         };
         if !allow.allows_connect(&host, port) {
@@ -299,7 +371,8 @@ async fn handle(stream: TcpStream, allow: &AllowList, log: &ProxyLog) -> Result<
     }
 
     let Some((host, port, path)) = split_absolute_http(&target) else {
-        log.line(&format!("DENY non-proxy request {method} {target}"));
+        // Never log the target: an origin-form path can carry a bearer.
+        log.line("DENY non-proxy request");
         return respond(reader.get_mut(), "400 Bad Request").await;
     };
     if !allow.allows_http(&host, port) {

@@ -29,6 +29,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use super::credential_proxy::{CredentialProxy, Launch, Reach};
 use super::{
     CommandSpec, LaunchMode, MountOrigin, SandboxContext, SandboxIdentity, SandboxProvider,
     SandboxSession, sanitize_docker_name, session_store_key, staged_temp_suffix,
@@ -51,6 +52,13 @@ pub struct RelayRequest {
     pub egress: Vec<String>,
     /// Where the proxy logs its ALLOW/DENY decisions.
     pub proxy_log: Option<PathBuf>,
+    /// Task credentials (#1598): the session's host-side injector, which the
+    /// relay's proxy chains `credentials.varda.internal` to. Loopback only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_injector: Option<std::net::SocketAddr>,
+    /// The names chained to `credential_injector` (allow-list syntax).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_hosts: Vec<String>,
 }
 
 /// One `mounts` entry for this primitive: a host path, read-only unless it
@@ -352,10 +360,6 @@ impl SandboxProvider for ProcessContainerProvider {
     }
 
     async fn prepare(&self, ctx: &SandboxContext<'_>) -> Result<Box<dyn SandboxSession>> {
-        // Fail closed until the injector is wired here (#1570 wires msb first).
-        if ctx.credentials.is_some() {
-            bail!("task secrets are not supported on the processcontainer primitive yet (use an msb sandbox)");
-        }
         if !cfg!(windows) {
             bail!(
                 "sandbox '{}' uses primitive 'processcontainer', which is Windows-only (MXC)",
@@ -391,10 +395,50 @@ impl SandboxProvider for ProcessContainerProvider {
         }
         let handle = sanitize_docker_name(ctx.session_id);
         let handle: String = handle.chars().take(48).collect();
+        // Task credentials (#1598): secret hosts leave the direct allow-list, and
+        // the box reaches the host-side injector only through the relay's proxy
+        // (MXC lets it reach that one loopback endpoint), which chains
+        // `credentials.varda.internal` to it.
+        let (egress, credential_proxy) = match ctx.credentials {
+            Some(config) => {
+                let dropped = config.removed_egress(&self.egress);
+                if !dropped.is_empty() {
+                    eprintln!(
+                        "sandbox: task secrets remove direct egress (secret hosts, overlapping wildcards, IP/CIDR rules): {}",
+                        dropped.join(", ")
+                    );
+                }
+                let proxy = CredentialProxy::start(
+                    config,
+                    Launch {
+                        reach: Reach::Chained,
+                        task_id: ctx.task_id,
+                        audit_path: &super::credential_audit_path(ctx.session_id),
+                        passthrough: Vec::new(),
+                    },
+                )
+                .await?;
+                // MITM (#1571): the CA certificate and bundle go into the
+                // read-only staged dir; the container env points at them.
+                for (path, pem) in proxy.guest_ca_files(&staged.display().to_string()) {
+                    std::fs::write(&path, pem)
+                        .with_context(|| format!("failed to stage {path}"))?;
+                }
+                let hosts = super::credential_chain_hosts(config);
+                (config.restrict_egress(&self.egress), Some((proxy, hosts)))
+            }
+            None => (self.egress.clone(), None),
+        };
+        let (credential_proxy, credential_hosts) = match credential_proxy {
+            Some((proxy, hosts)) => (Some(proxy), hosts),
+            None => (None, Vec::new()),
+        };
         Ok(Box::new(ProcessContainerSession {
             project_root: plain_path(ctx.project_root),
             mounts: self.mounts.clone(),
-            egress: self.egress.clone(),
+            egress,
+            credential_proxy,
+            credential_hosts,
             env: self.env.clone(),
             identity: self.identity.clone(),
             container_id: format!("varda-{handle}"),
@@ -410,6 +454,10 @@ pub struct ProcessContainerSession {
     project_root: PathBuf,
     mounts: Vec<HostMount>,
     egress: Vec<String>,
+    /// Per-task credential injector (#1598); `None` without task secrets.
+    credential_proxy: Option<CredentialProxy>,
+    /// Names the relay's proxy chains to the injector (alias + MITM hosts).
+    credential_hosts: Vec<String>,
     env: BTreeMap<String, String>,
     identity: SandboxIdentity,
     container_id: String,
@@ -552,20 +600,30 @@ impl SandboxSession for ProcessContainerSession {
             }
         }
 
+        let mut env = self.container_env(&spec.env, &extra_path);
+        // `<NAME>_BASE_URL` only — never the secret (any env entry named after a
+        // selected secret is dropped here, last, so nothing can re-add it).
+        if let Some(proxy) = &self.credential_proxy {
+            proxy.guest_env(&mut env, Some(&self.staged.display().to_string()));
+        }
         let inputs = RequestInputs {
             container_id: self.container_id.clone(),
             command_line: resolved.command_line,
             cwd: spec.cwd.clone().unwrap_or_else(|| self.project_root.clone()),
-            env: self.container_env(&spec.env, &extra_path),
+            env,
             readwrite,
             readonly,
-            online: !self.egress.is_empty(),
+            // The injector is reached through the relay's proxy, so a
+            // credential-enabled box is online even with no other egress.
+            online: !self.egress.is_empty() || self.credential_proxy.is_some(),
         };
         let request = RelayRequest {
             interactive: mode == LaunchMode::Interactive,
             mxc: build_mxc_request(&inputs),
             egress: self.egress.clone(),
             proxy_log: Some(self.relay.join("egress-proxy.log")),
+            credential_injector: self.credential_proxy.as_ref().map(CredentialProxy::addr),
+            credential_hosts: self.credential_hosts.clone(),
         };
         let path = self.write_relay(&request)?;
         let exe = std::env::current_exe().context("failed to locate the varda executable")?;
@@ -615,7 +673,10 @@ impl SandboxSession for ProcessContainerSession {
         Some(targets)
     }
 
-    async fn teardown(self: Box<Self>) -> Result<()> {
+    async fn teardown(mut self: Box<Self>) -> Result<()> {
+        // Stop the credential injector first (no new upstream request; its
+        // resolver cache is wiped).
+        drop(self.credential_proxy.take());
         let files = std::mem::take(&mut *self.relay_files.lock().expect("relay_files mutex poisoned"));
         for file in files {
             let _ = std::fs::remove_file(file);
@@ -668,9 +729,16 @@ pub async fn run_relay(request_path: &Path) -> Result<i32> {
         .with_context(|| format!("failed to read relay request {}", request_path.display()))?;
     let request: RelayRequest = serde_json::from_str(&body).context("malformed relay request")?;
     let mut mxc = request.mxc.clone();
-    if !request.egress.is_empty() {
-        let proxy = super::egress_proxy::start(
+    if !request.egress.is_empty() || request.credential_injector.is_some() {
+        let chain = request
+            .credential_injector
+            .map(|addr| super::egress_proxy::Chain {
+                addr,
+                hosts: super::egress_proxy::AllowList::parse(&request.credential_hosts),
+            });
+        let proxy = super::egress_proxy::start_chained(
             super::egress_proxy::AllowList::parse(&request.egress),
+            chain,
             request.proxy_log.clone(),
         )
         .await?;
@@ -942,6 +1010,87 @@ fn container_path(sandbox_path: Option<&str>, extra_path: &[PathBuf], system_roo
 mod tests {
     use super::*;
 
+    /// #1598: a credential-enabled processcontainer launch is online (the relay
+    /// proxy is the box's only route, even with no other egress), its relay
+    /// request names the injector for the proxy to chain to, and the container
+    /// env carries `<NAME>_BASE_URL` on the alias only — never the value, which
+    /// also must not appear anywhere in the relay file. Binds a loopback socket.
+    #[tokio::test]
+    #[ignore = "binds a host loopback socket; run on the host with --ignored"]
+    async fn credential_launch_chains_the_relay_proxy_to_the_injector() {
+        let root = std::env::temp_dir().join(format!("varda-pc-cred-{}", uuid::Uuid::new_v4()));
+        let relay = root.join("relay");
+        std::fs::create_dir_all(&relay).unwrap();
+        let entry: crate::secrets::SecretConfig =
+            toml::from_str("command = 'printf x'\nhosts = ['pkg.example.com']").unwrap();
+        let config = super::super::CredentialConfig::new(
+            BTreeMap::from([("FEED".to_owned(), entry)]),
+            &["FEED".to_owned()],
+            crate::secrets::SecretScope::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let tls = std::sync::Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let proxy =
+            CredentialProxy::start_for_test(&config, Reach::Chained, Some(3), &root.join("a.log"), tls)
+                .await
+                .unwrap();
+        let injector = proxy.addr();
+        let session = ProcessContainerSession {
+            project_root: root.clone(),
+            mounts: Vec::new(),
+            egress: config.restrict_egress(&["pkg.example.com".to_owned()]),
+            credential_proxy: Some(proxy),
+            credential_hosts: super::super::credential_chain_hosts(&config),
+            env: BTreeMap::from([("FEED".to_owned(), "stale-raw-value".to_owned())]),
+            identity: SandboxIdentity::default(),
+            container_id: "varda-test".to_owned(),
+            home: root.join("home"),
+            staged: root.join("staged"),
+            relay: relay.clone(),
+            relay_files: std::sync::Mutex::new(Vec::new()),
+        };
+        session
+            .wrap(
+                CommandSpec {
+                    program: "copilot".to_owned(),
+                    args: vec![],
+                    env: BTreeMap::from([("NO_PROXY".to_owned(), "*".to_owned())]),
+                    cwd: None,
+                },
+                LaunchMode::Batch,
+            )
+            .unwrap();
+        let path = session.relay_files.lock().unwrap()[0].clone();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("stale-raw-value"), "{text}");
+        let request: RelayRequest = serde_json::from_str(&text).unwrap();
+        assert!(request.egress.is_empty(), "the secret host left the allow-list");
+        assert_eq!(request.credential_injector, Some(injector));
+        assert_eq!(request.mxc["network"]["ingress"]["hostLoopback"], "allow");
+        let env: Vec<&str> = request.mxc["process"]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert!(
+            env.iter().any(|e| e.starts_with(
+                "FEED_BASE_URL=http://credentials.varda.internal/"
+            ) && e.ends_with("/FEED")),
+            "{env:?}"
+        );
+        assert!(!env.iter().any(|e| e.starts_with("FEED=")), "{env:?}");
+        assert!(env.contains(&"NO_PROXY="), "{env:?}");
+        Box::new(session).teardown().await.unwrap();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn host_mounts_parse_drive_paths_and_modes() {
         assert_eq!(
@@ -1092,6 +1241,8 @@ mod tests {
             mxc: build_mxc_request(&inputs(true)),
             egress: vec!["api.githubcopilot.com".to_owned()],
             proxy_log: Some(PathBuf::from(r"C:\log")),
+            credential_injector: None,
+            credential_hosts: Vec::new(),
         };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(serde_json::from_str::<RelayRequest>(&json).unwrap(), request);

@@ -24,7 +24,7 @@ mod cargo_vendor;
 use cargo_vendor::CargoVendor;
 
 pub mod egress_proxy;
-use credential_proxy::{CredentialConfig, CredentialProxy};
+use credential_proxy::{CredentialConfig, CredentialProxy, Launch, Reach};
 pub mod processcontainer;
 pub mod pty_host;
 
@@ -1154,7 +1154,10 @@ impl SandboxProvider for LocalProvider {
 
     async fn prepare(&self, ctx: &SandboxContext<'_>) -> Result<Box<dyn SandboxSession>> {
         if ctx.credentials.is_some() {
-            bail!("task secrets require an isolating sandbox (the injector is wired for msb only)");
+            bail!(
+                "task secrets require an isolating sandbox (the injector is wired for \
+                 microsandbox, docker and processcontainer)"
+            );
         }
         Ok(Box::new(LocalSession))
     }
@@ -1665,11 +1668,6 @@ impl SandboxProvider for DockerProvider {
     }
 
     async fn prepare(&self, ctx: &SandboxContext<'_>) -> Result<Box<dyn SandboxSession>> {
-        // Fail closed until the injector is reachable from a docker box (#1570
-        // wires msb first; docker needs a sidecar relay to the host listener).
-        if ctx.credentials.is_some() {
-            bail!("task secrets are not supported on the docker primitive yet (use an msb sandbox)");
-        }
         let cargo_vendor = CargoVendor::prepare(self.cargo_vendor, self.cargo_vendor_git, ctx).await;
         // Non-empty egress is enforced one of two ways. `strict`/`proxy` route the
         // box through an allow-listing forward-proxy sidecar (real enforcement,
@@ -1692,8 +1690,28 @@ impl SandboxProvider for DockerProvider {
                 expanded
             })
             .collect();
-        let use_proxy =
-            !egress.is_empty() && docker_uses_egress_proxy("docker", self.egress_mode);
+        // Task credentials (#1598): the secret hosts leave the direct allow-list
+        // (with overlapping wildcards and IP/CIDR rules), and the box reaches the
+        // host-side injector ONLY through the forward-proxy sidecar, which chains
+        // `credentials.varda.internal` to it (tinyproxy `upstream`). That needs the
+        // sidecar, so a credential-enabled box always runs in proxy mode — even
+        // under `dns-pin` (which cannot enforce anything for a bypassing client)
+        // and even with no other egress (the sidecar then admits only the alias).
+        let egress = match ctx.credentials {
+            Some(config) => {
+                let dropped = config.removed_egress(&egress);
+                if !dropped.is_empty() {
+                    eprintln!(
+                        "sandbox: task secrets remove direct egress (secret hosts, overlapping wildcards, IP/CIDR rules): {}",
+                        dropped.join(", ")
+                    );
+                }
+                docker_credential_egress(config, &egress)
+            }
+            None => egress,
+        };
+        let use_proxy = ctx.credentials.is_some()
+            || (!egress.is_empty() && docker_uses_egress_proxy("docker", self.egress_mode));
         let mut egress_pins = Vec::new();
         let mut egress_hosts = Vec::new();
         if use_proxy {
@@ -1734,6 +1752,31 @@ impl SandboxProvider for DockerProvider {
         // Dockerfile here (once, content-addressed) rather than at config load;
         // a devcontainer source discovers `.devcontainer/` under the project root.
         let image = self.resolve_image(ctx.project_root).await?;
+        // The injector starts BEFORE the sidecar: the sidecar's tinyproxy config
+        // names its host port. Dropping the session (teardown, or an error before
+        // it is returned) stops it.
+        let credential_proxy = match ctx.credentials {
+            Some(config) => Some(
+                CredentialProxy::start(
+                    config,
+                    Launch {
+                        reach: Reach::Chained,
+                        task_id: ctx.task_id,
+                        audit_path: &credential_audit_path(ctx.session_id),
+                        passthrough: Vec::new(),
+                    },
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let chain = ctx
+            .credentials
+            .zip(credential_proxy.as_ref())
+            .map(|(config, proxy)| CredentialChain {
+                port: proxy.addr().port(),
+                hosts: credential_chain_hosts(config),
+            });
         // Proxy egress: stand up the internal network + allow-listing forward proxy
         // BEFORE the sandbox is wrapped/started so its only route out already
         // exists. Teardown removes both (best-effort, idempotent by name).
@@ -1744,6 +1787,7 @@ impl SandboxProvider for DockerProvider {
                 &egress_hosts,
                 &self.egress_proxy_image,
                 &egress_proxy_scratch_dir(&handle),
+                chain.as_ref(),
             )
             .await?;
         }
@@ -1759,6 +1803,7 @@ impl SandboxProvider for DockerProvider {
             ),
             egress_pins,
             egress_hosts,
+            credential_proxy,
             session_store,
             volume: format!("varda-sbx-{handle}"),
             container: format!("varda-sbx-{handle}"),
@@ -1770,6 +1815,25 @@ impl SandboxProvider for DockerProvider {
             staged_guest_paths: std::sync::Mutex::new(Vec::new()),
         }))
     }
+}
+
+/// A credential-enabled docker box's sidecar allow-list: the configured egress
+/// without the secret hosts (and overlapping wildcards, IP/CIDR rules), plus the
+/// injector's alias, which the sidecar chains to the host (never dials).
+fn docker_credential_egress(config: &CredentialConfig, egress: &[String]) -> Vec<String> {
+    let mut egress = config.restrict_egress(egress);
+    // The filter must admit every chained name (tinyproxy filters before it
+    // routes upstream); MITM hosts keep their `:port` for `ConnectPort`.
+    egress.extend(credential_chain_hosts(config));
+    egress
+}
+
+/// The names a box's forward proxy chains to the injector instead of dialing:
+/// the reverse-mode alias, and each MITM secret's declared `host[:port]`.
+pub(super) fn credential_chain_hosts(config: &CredentialConfig) -> Vec<String> {
+    let mut hosts = vec![credential_proxy::CHAINED_ALIAS.to_owned()];
+    hosts.extend(config.mitm_hosts());
+    hosts
 }
 
 /// Deterministic per-session names for the forward-proxy sidecar resources, derived
@@ -1862,7 +1926,21 @@ fn tinyproxy_filter(hosts: &[String]) -> String {
         + "\n"
 }
 
-fn tinyproxy_conf(hosts: &[String]) -> String {
+/// Chain from the docker sidecar to the task's host-side credential injector
+/// (#1598): tinyproxy forwards requests (and CONNECTs) for `hosts` to
+/// `DOCKER_HOST_ALIAS:port` as its upstream proxy instead of dialing them.
+struct CredentialChain {
+    port: u16,
+    hosts: Vec<String>,
+}
+
+/// The sidecar's name for the docker host, mapped with `--add-host
+/// …:host-gateway`. VM-backed engines (Docker Desktop, Colima, OrbStack)
+/// forward it to the host's loopback, where the injector listens; a native
+/// Linux engine does not, and the readiness probe then fails the launch closed.
+const DOCKER_HOST_ALIAS: &str = "varda-host.internal";
+
+fn tinyproxy_conf(hosts: &[String], chain: Option<&CredentialChain>) -> String {
     // 443/563 are the defaults every HTTPS client needs; anything else must be opted
     // into per host via an explicit `host:port` egress entry.
     let mut ports: std::collections::BTreeSet<&str> = ["443", "563"].into_iter().collect();
@@ -1875,6 +1953,22 @@ fn tinyproxy_conf(hosts: &[String]) -> String {
         .iter()
         .map(|p| format!("ConnectPort {p}\n"))
         .collect::<String>();
+    // Exact-name upstream rules; the filter above still has to admit each name.
+    let upstreams = chain
+        .map(|chain| {
+            chain
+                .hosts
+                .iter()
+                .map(|host| {
+                    format!(
+                        "upstream http {DOCKER_HOST_ALIAS}:{} \"{}\"\n",
+                        chain.port,
+                        split_egress_host(host).0
+                    )
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_default();
     format!(
         "Port {EGRESS_PROXY_PORT}\n\
          Listen 0.0.0.0\n\
@@ -1884,7 +1978,8 @@ fn tinyproxy_conf(hosts: &[String]) -> String {
          FilterExtended On\n\
          FilterCaseSensitive Off\n\
          FilterDefaultDeny Yes\n\
-         Filter \"/etc/varda-proxy/filter\"\n"
+         Filter \"/etc/varda-proxy/filter\"\n\
+         {upstreams}"
     )
 }
 
@@ -1898,8 +1993,9 @@ fn egress_proxy_create_args<'a>(
     container: &'a str,
     network: &'a str,
     image: &'a str,
+    host_gateway: Option<&'a str>,
 ) -> Vec<&'a str> {
-    vec![
+    let mut args = vec![
         "create",
         "--restart",
         "on-failure",
@@ -1913,12 +2009,20 @@ fn egress_proxy_create_args<'a>(
         network,
         "--network-alias",
         EGRESS_PROXY_ALIAS,
+    ];
+    // Only a credential-enabled sidecar gets a name for the host (the box never
+    // does: it is on the internal network and has no route there).
+    if let Some(mapping) = host_gateway {
+        args.extend(["--add-host", mapping]);
+    }
+    args.extend([
         image,
         "tinyproxy",
         "-d",
         "-c",
         "/etc/varda-proxy/tinyproxy.conf",
-    ]
+    ]);
+    args
 }
 
 /// Stand up the allow-listing forward-proxy sidecar for `hosts`:
@@ -1944,6 +2048,7 @@ async fn setup_egress_proxy(
     hosts: &[String],
     image: &str,
     scratch_dir: &Path,
+    chain: Option<&CredentialChain>,
 ) -> Result<()> {
     let network = egress_proxy_network(handle);
     let container = egress_proxy_container(handle);
@@ -1965,13 +2070,20 @@ async fn setup_egress_proxy(
     let cfg_dir = scratch_dir.join("egress-proxy");
     std::fs::create_dir_all(&cfg_dir)
         .with_context(|| format!("failed to create proxy config dir {}", cfg_dir.display()))?;
-    std::fs::write(cfg_dir.join("tinyproxy.conf"), tinyproxy_conf(hosts))
+    std::fs::write(cfg_dir.join("tinyproxy.conf"), tinyproxy_conf(hosts, chain))
         .with_context(|| "failed to write tinyproxy.conf".to_string())?;
     std::fs::write(cfg_dir.join("filter"), tinyproxy_filter(hosts))
         .with_context(|| "failed to write proxy filter".to_string())?;
     // 2a. CREATE (not run) the proxy so the config can be copied in before it starts.
     let out = tokio::process::Command::new(engine)
-        .args(egress_proxy_create_args(&container, &network, image))
+        .args(egress_proxy_create_args(
+            &container,
+            &network,
+            image,
+            chain
+                .map(|_| format!("{DOCKER_HOST_ALIAS}:host-gateway"))
+                .as_deref(),
+        ))
         .output()
         .await
         .with_context(|| format!("failed to spawn proxy container `{container}`"))?;
@@ -2045,7 +2157,68 @@ async fn setup_egress_proxy(
             logs.trim()
         );
     }
+    if chain.is_some()
+        && let Err(error) = probe_credential_chain(engine, &container).await
+    {
+        // No session is returned, so teardown will not run: remove the sidecar
+        // and its network here rather than leave them behind.
+        for args in [
+            vec!["rm", "-f", container.as_str()],
+            vec!["network", "rm", network.as_str()],
+        ] {
+            let _ = tokio::process::Command::new(engine)
+                .args(args)
+                .output()
+                .await;
+        }
+        return Err(error);
+    }
     Ok(())
+}
+
+/// Fail the launch closed unless the sidecar's chain reaches THIS run's
+/// injector: from inside the sidecar, send a bearer-less request for the alias
+/// through tinyproxy itself. Only the injector answers `403 Forbidden`
+/// (tinyproxy's own denial is `403 Filtered`, an unreachable upstream a 5xx), and
+/// a bearer-less request is refused before any secret is resolved.
+async fn probe_credential_chain(engine: &str, container: &str) -> Result<()> {
+    let url = format!("http://{}/varda-readiness-probe", credential_proxy::CHAINED_ALIAS);
+    let proxy = format!("http_proxy=http://127.0.0.1:{EGRESS_PROXY_PORT}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut last = String::new();
+    while std::time::Instant::now() < deadline {
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::process::Command::new(engine)
+                .args(["exec", "-e", &proxy, container])
+                .args(["wget", "-q", "-O", "-", "-T", "3", &url])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        if let Ok(Ok(out)) = out {
+            last = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if credential_chain_ready(&last) {
+                return Ok(());
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    bail!(
+        "the egress proxy '{container}' cannot reach the task's credential injector \
+         (needs an engine whose `host-gateway` reaches the host loopback: Docker Desktop, \
+         Colima, OrbStack; and a tinyproxy sidecar honouring `upstream`). Last probe: {}",
+        last.trim()
+    )
+}
+
+/// The probe's answer came from the injector (see [`probe_credential_chain`]).
+fn credential_chain_ready(output: &str) -> bool {
+    output.contains("403 Forbidden")
 }
 
 /// Host directory under which per-session sandbox HOME dirs are created.
@@ -2310,6 +2483,9 @@ pub struct DockerSession {
     /// confined to the internal network and reaches these hosts only via the
     /// forward-proxy sidecar. Empty in DNS-pin mode and when offline.
     egress_hosts: Vec<String>,
+    /// Per-task credential injector (#1598); `None` when the task selects no
+    /// secrets. Its alias is then one of `egress_hosts` (chained by the sidecar).
+    credential_proxy: Option<CredentialProxy>,
     /// Host dir into which the agent's session store is `docker cp`-ed AFTER the
     /// run (never bind-mounted). Resume-capture reads this back from the host.
     session_store: PathBuf,
@@ -2702,6 +2878,11 @@ impl SandboxSession for DockerSession {
             env.insert("NO_PROXY".to_owned(), no_proxy.clone());
             env.insert("no_proxy".to_owned(), no_proxy);
         }
+        // `<NAME>_BASE_URL` only — never the secret (any env entry named after a
+        // selected secret is dropped here, last, so nothing can re-add it).
+        if let Some(proxy) = &self.credential_proxy {
+            proxy.guest_env(&mut env, Some(&self.home));
+        }
         for (key, value) in &env {
             args.push("-e".to_owned());
             args.push(format!("{key}={value}"));
@@ -2745,7 +2926,14 @@ impl SandboxSession for DockerSession {
     }
 
     fn identity_files(&self) -> BTreeMap<String, String> {
-        self.identity.auth_files.clone()
+        // MITM (#1571): the task CA certificate and bundle ride the same
+        // pre-start, read-only staging as file-target credentials. Certificates
+        // only; the CA key never leaves the host process.
+        let mut files = self.identity.auth_files.clone();
+        if let Some(proxy) = &self.credential_proxy {
+            files.extend(proxy.guest_ca_files(&self.home));
+        }
+        files
     }
 
     async fn begin_interactive(&self, wrapped: CommandSpec) -> Result<CommandSpec> {
@@ -2941,7 +3129,10 @@ impl SandboxSession for DockerSession {
         Ok(())
     }
 
-    async fn teardown(self: Box<Self>) -> Result<()> {
+    async fn teardown(mut self: Box<Self>) -> Result<()> {
+        // Stop the credential injector first: no new upstream request once the
+        // run is over, and its resolver cache is wiped.
+        drop(self.credential_proxy.take());
         // Remove any host temps still staged (e.g. a cancel before create/cp
         // consumed them) so no credential value is left behind on the host.
         for (host_temp, _) in std::mem::take(
@@ -3163,20 +3354,6 @@ impl SandboxProvider for MicrosandboxProvider {
         })?;
         let handle = sanitize_docker_name(ctx.session_id);
         let image = self.resolve_image().await?;
-        // Task credentials (#1570): start the per-task injector BEFORE the box
-        // exists, so `wrap` can hand the guest its `<NAME>_BASE_URL`s. Dropping
-        // the session (teardown, or an error before it is returned) stops it.
-        let credential_proxy = match ctx.credentials {
-            Some(config) => Some(
-                CredentialProxy::start(
-                    config,
-                    ctx.task_id,
-                    &credential_audit_path(ctx.session_id),
-                )
-                .await?,
-            ),
-            None => None,
-        };
         let egress = match ctx.credentials {
             Some(config) => {
                 let dropped = config.removed_egress(&self.egress);
@@ -3189,6 +3366,26 @@ impl SandboxProvider for MicrosandboxProvider {
                 config.restrict_egress(&self.egress)
             }
             None => self.egress.clone(),
+        };
+        // Task credentials (#1570): start the per-task injector BEFORE the box
+        // exists, so `wrap` can hand the guest its `<NAME>_BASE_URL`s. Dropping
+        // the session (teardown, or an error before it is returned) stops it.
+        // MITM (#1571): the injector is the box's HTTPS proxy, so it tunnels the
+        // rest of the box's (restricted) allow-list — and nothing else.
+        let credential_proxy = match ctx.credentials {
+            Some(config) => Some(
+                CredentialProxy::start(
+                    config,
+                    Launch {
+                        reach: Reach::Direct,
+                        task_id: ctx.task_id,
+                        audit_path: &credential_audit_path(ctx.session_id),
+                        passthrough: egress.clone(),
+                    },
+                )
+                .await?,
+            ),
+            None => None,
         };
         Ok(Box::new(MicrosandboxSession {
             cargo_vendor,
@@ -3498,7 +3695,7 @@ impl SandboxSession for MicrosandboxSession {
         // `<NAME>_BASE_URL` only — never the secret (any env entry named after
         // a selected secret is dropped here, last, so nothing can re-add it).
         if let Some(proxy) = &self.credential_proxy {
-            proxy.guest_env(&mut env);
+            proxy.guest_env(&mut env, Some(&self.home));
         }
         for (key, value) in &env {
             args.push("--env".to_owned());
@@ -3601,7 +3798,14 @@ impl SandboxSession for MicrosandboxSession {
     }
 
     fn identity_files(&self) -> BTreeMap<String, String> {
-        self.identity.auth_files.clone()
+        // MITM (#1571): the task CA certificate and bundle ride the same
+        // pre-start, read-only staging as file-target credentials. Certificates
+        // only; the CA key never leaves the host process.
+        let mut files = self.identity.auth_files.clone();
+        if let Some(proxy) = &self.credential_proxy {
+            files.extend(proxy.guest_ca_files(&self.home));
+        }
+        files
     }
 
     fn session_store_root(&self) -> Option<PathBuf> {
@@ -3909,6 +4113,7 @@ impl DockerSession {
             mounts,
             egress_pins,
             egress_hosts: Vec::new(),
+            credential_proxy: None,
             session_store: PathBuf::from(session_store),
             volume: "varda-sbx-s1".to_owned(),
             container: "varda-sbx-s1".to_owned(),
@@ -4254,6 +4459,7 @@ mod tests {
             mounts: vec![],
             egress_pins: vec![],
             egress_hosts: vec![],
+            credential_proxy: None,
             session_store: PathBuf::from("/var/varda/sessions/s1"),
             volume: "varda-sbx-s1".to_owned(),
             container: "varda-sbx-s1".to_owned(),
@@ -4350,6 +4556,7 @@ mod tests {
             mounts: vec![],
             egress_pins: vec![],
             egress_hosts: vec![],
+            credential_proxy: None,
             session_store: PathBuf::from("/var/varda/sessions/s1"),
             volume: "varda-sbx-s1".to_owned(),
             container: "varda-sbx-s1".to_owned(),
@@ -4405,6 +4612,7 @@ mod tests {
             mounts: vec![(MountOrigin::Sandbox, "/elsewhere:/opt/cargo-vendor".to_owned())],
             egress_pins: vec![],
             egress_hosts: vec![],
+            credential_proxy: None,
             session_store: PathBuf::from("/var/varda/sessions/s1"),
             volume: "varda-sbx-s1".to_owned(),
             container: "varda-sbx-s1".to_owned(),
@@ -4561,6 +4769,7 @@ mod tests {
             mounts: vec![(MountOrigin::Sandbox, "/opt/cache".to_owned())],
             egress_pins: vec![],
             egress_hosts: vec![],
+            credential_proxy: None,
             session_store: PathBuf::from("/var/varda/sessions/s1"),
             volume: "varda-sbx-s1".to_owned(),
             container: "varda-sbx-s1".to_owned(),
@@ -5175,6 +5384,7 @@ mod tests {
             mounts: vec![],
             egress_pins: vec![],
             egress_hosts: vec![],
+            credential_proxy: None,
             session_store: PathBuf::from("/var/varda/sessions/s1"),
             volume: "varda-sbx-s1".to_owned(),
             container: "varda-sbx-s1".to_owned(),
@@ -5217,6 +5427,7 @@ mod tests {
                 ("cdn.example.com".to_owned(), "203.0.113.7".to_owned()),
             ],
             egress_hosts: vec![],
+            credential_proxy: None,
             session_store: PathBuf::from("/var/varda/sessions/s1"),
             volume: "varda-sbx-s1".to_owned(),
             container: "varda-sbx-s1".to_owned(),
@@ -5272,6 +5483,7 @@ mod tests {
             mounts: vec![],
             egress_pins: vec![],
             egress_hosts: vec!["api.anthropic.com".to_owned()],
+            credential_proxy: None,
             session_store: PathBuf::from("/var/varda/sessions/s1"),
             volume: "varda-sbx-s1".to_owned(),
             container: "varda-sbx-s1".to_owned(),
@@ -5329,7 +5541,7 @@ mod tests {
             "api.github.com".to_owned(),
             "host.docker.internal:8765".to_owned(),
         ];
-        let conf = tinyproxy_conf(&hosts);
+        let conf = tinyproxy_conf(&hosts, None);
         assert!(conf.contains("ConnectPort 443\n"), "{conf}");
         assert!(conf.contains("ConnectPort 563\n"), "{conf}");
         assert!(conf.contains("ConnectPort 8765\n"), "{conf}");
@@ -5339,7 +5551,7 @@ mod tests {
         assert!(!filter.contains("8765"), "filter must match host only: {filter}");
 
         // A bare host list opens nothing beyond the defaults.
-        let bare = tinyproxy_conf(&["api.github.com".to_owned()]);
+        let bare = tinyproxy_conf(&["api.github.com".to_owned()], None);
         assert_eq!(bare.matches("ConnectPort").count(), 2, "{bare}");
     }
 
@@ -6151,7 +6363,7 @@ mod tests {
         let audit = std::env::temp_dir()
             .join(format!("varda-cred-wrap-{}", uuid::Uuid::new_v4()))
             .join("audit.log");
-        let proxy = CredentialProxy::start_with(&config, Some(7), &audit, tls)
+        let proxy = CredentialProxy::start_for_test(&config, Reach::Direct, Some(7), &audit, tls)
             .await
             .unwrap();
         let session = MicrosandboxSession {
@@ -7511,6 +7723,7 @@ mod tests {
             mounts: vec![(MountOrigin::Route, "/ctx/adb:ro".to_owned())],
             egress_pins: vec![],
             egress_hosts: vec![],
+            credential_proxy: None,
             session_store: PathBuf::from("/var/varda/sessions/s1"),
             volume: "varda-sbx-s1".to_owned(),
             container: "varda-sbx-s1".to_owned(),
@@ -7561,6 +7774,7 @@ mod tests {
             ],
             egress_pins: vec![],
             egress_hosts: vec![],
+            credential_proxy: None,
             session_store: PathBuf::from("/var/varda/sessions/s1"),
             volume: "varda-sbx-s1".to_owned(),
             container: "varda-sbx-s1".to_owned(),
@@ -7599,6 +7813,7 @@ mod tests {
             mounts: vec![(MountOrigin::Route, "/host/adb:/context/adb".to_owned())],
             egress_pins: vec![],
             egress_hosts: vec![],
+            credential_proxy: None,
             session_store: PathBuf::from("/var/varda/sessions/s1"),
             volume: "varda-sbx-s1".to_owned(),
             container: "varda-sbx-s1".to_owned(),
@@ -7643,6 +7858,7 @@ mod tests {
             ],
             egress_pins: vec![],
             egress_hosts: vec![],
+            credential_proxy: None,
             session_store: PathBuf::from("/var/varda/sessions/s1"),
             volume: "varda-sbx-s1".to_owned(),
             container: "varda-sbx-s1".to_owned(),
@@ -7698,6 +7914,7 @@ mod tests {
             ],
             egress_pins: vec![],
             egress_hosts: vec![],
+            credential_proxy: None,
             session_store: PathBuf::from("/var/varda/sessions/s1"),
             volume: "varda-sbx-s1".to_owned(),
             container: "varda-sbx-s1".to_owned(),
@@ -8168,9 +8385,131 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// #1598: a credential-enabled sidecar maps the host name and chains ONLY the
+    /// injector alias to the injector's host port; the box's filter admits the
+    /// alias and never the secret host.
+    #[test]
+    fn docker_credential_sidecar_chains_only_the_alias() {
+        let entry: crate::secrets::SecretConfig =
+            toml::from_str("command = 'printf x'\nhosts = ['pkg.example.com']").unwrap();
+        let config = CredentialConfig::new(
+            BTreeMap::from([("FEED".to_owned(), entry)]),
+            &["FEED".to_owned()],
+            crate::secrets::SecretScope::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let hosts = docker_credential_egress(
+            &config,
+            &[
+                "pkg.example.com".to_owned(),
+                "*.example.com".to_owned(),
+                "api.anthropic.com".to_owned(),
+            ],
+        );
+        assert_eq!(hosts, ["api.anthropic.com", credential_proxy::CHAINED_ALIAS]);
+        let filter = tinyproxy_filter(&hosts);
+        assert!(filter.contains("^credentials\\.varda\\.internal$"), "{filter}");
+        assert!(!filter.contains("pkg"), "{filter}");
+        let chain = CredentialChain {
+            port: 40123,
+            hosts: vec![credential_proxy::CHAINED_ALIAS.to_owned()],
+        };
+        let conf = tinyproxy_conf(&hosts, Some(&chain));
+        let upstreams: Vec<&str> = conf.lines().filter(|l| l.starts_with("upstream")).collect();
+        assert_eq!(
+            upstreams,
+            ["upstream http varda-host.internal:40123 \"credentials.varda.internal\""]
+        );
+        assert!(!tinyproxy_conf(&hosts, None).contains("upstream"));
+
+        let mapping = format!("{DOCKER_HOST_ALIAS}:host-gateway");
+        let args = egress_proxy_create_args("c", "n", "img", Some(&mapping));
+        let add_host = args.iter().position(|a| *a == "--add-host").unwrap();
+        assert_eq!(args[add_host + 1], "varda-host.internal:host-gateway");
+        assert!(add_host < args.iter().position(|a| *a == "img").unwrap());
+        assert!(!egress_proxy_create_args("c", "n", "img", None).contains(&"--add-host"));
+
+        assert!(credential_chain_ready(
+            "wget: server returned error: HTTP/1.1 403 Forbidden"
+        ));
+        for other in [
+            "wget: server returned error: HTTP/1.1 403 Filtered",
+            "wget: server returned error: HTTP/1.1 500 Unable to connect",
+            "wget: can't connect to remote host (127.0.0.1): Connection refused",
+        ] {
+            assert!(!credential_chain_ready(other), "{other}");
+        }
+    }
+
+    /// #1598: a credential-enabled docker box joins the internal network, sends
+    /// everything (the injector alias included) through the sidecar, and gets
+    /// `<NAME>_BASE_URL` only: the secret's own variable and value never reach
+    /// the `docker run` argv. Binds a loopback socket ⇒ host-only.
+    #[tokio::test]
+    #[ignore = "binds a host loopback socket; run on the host with --ignored"]
+    async fn docker_wrap_routes_task_secrets_through_the_sidecar() {
+        let entry: crate::secrets::SecretConfig =
+            toml::from_str("command = 'printf x'\nhosts = ['pkg.example.com']").unwrap();
+        let config = CredentialConfig::new(
+            BTreeMap::from([("FEED".to_owned(), entry)]),
+            &["FEED".to_owned()],
+            crate::secrets::SecretScope::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let tls = std::sync::Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let audit = std::env::temp_dir()
+            .join(format!("varda-cred-docker-{}", uuid::Uuid::new_v4()))
+            .join("audit.log");
+        let proxy = CredentialProxy::start_for_test(&config, Reach::Chained, Some(7), &audit, tls)
+            .await
+            .unwrap();
+        let mut session = DockerSession::for_test("img", "/srv/app", vec![], vec![], "/s");
+        session.egress_hosts = docker_credential_egress(&config, &["pkg.example.com".to_owned()]);
+        session.credential_proxy = Some(proxy);
+        let mut env = BTreeMap::new();
+        env.insert("FEED".to_owned(), "stale-raw-value".to_owned());
+        env.insert("NO_PROXY".to_owned(), "*".to_owned());
+        let wrapped = session
+            .wrap(
+                CommandSpec {
+                    program: "sh".to_owned(),
+                    args: vec![],
+                    env,
+                    cwd: None,
+                },
+                LaunchMode::Batch,
+            )
+            .unwrap();
+        let n = wrapped.args.iter().position(|a| a == "--network").unwrap();
+        assert_eq!(wrapped.args[n + 1], "varda-egnet-s1");
+        let envs: Vec<&str> = wrapped
+            .args
+            .windows(2)
+            .filter(|w| w[0] == "-e")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert!(
+            envs.iter().any(|e| e.starts_with(
+                "FEED_BASE_URL=http://credentials.varda.internal/"
+            ) && e.ends_with("/FEED")),
+            "{envs:?}"
+        );
+        assert!(envs.contains(&"HTTP_PROXY=http://egress-proxy:8888"), "{envs:?}");
+        assert!(envs.contains(&"NO_PROXY=localhost,127.0.0.1,egress-proxy"), "{envs:?}");
+        assert!(!envs.iter().any(|e| e.starts_with("FEED=")), "{envs:?}");
+        assert!(!wrapped.args.iter().any(|a| a.contains("stale-raw-value")));
+        let _ = std::fs::remove_dir_all(audit.parent().unwrap());
+    }
+
     #[test]
     fn egress_proxy_is_memory_capped_and_restarts() {
-        let args = egress_proxy_create_args("varda-eproxy-x", "varda-enet-x", "img");
+        let args = egress_proxy_create_args("varda-eproxy-x", "varda-enet-x", "img", None);
         let after = |flag: &str| args.iter().position(|a| *a == flag).map(|i| args[i + 1]);
         assert_eq!(after("--restart"), Some("on-failure"));
         assert_eq!(after("--memory"), Some(EGRESS_PROXY_MEMORY));
