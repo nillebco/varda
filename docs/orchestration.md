@@ -130,7 +130,7 @@ The resident pushes worker branches and opens PRs through [gcp-broker](https://g
 | Tool | Default | Notes |
 |---|---|---|
 | `git_fetch`, `git_pull` | on | `git_pull` is `--ff-only` |
-| `git_push(branch)` | on | never `main`/`master`/`develop`/`release/*`; `force_with_lease` only |
+| `git_push(branch)` | on | never a protected branch: `main`, `master`, `develop`, `production`, `prod`, `release/*`, `gh-pages` (gcp-broker's built-in list; a repo policy's `protected:` adds more, `serve --allow-push` — not used by this sidecar — exempts one fast-forward-only); `force_with_lease` only |
 | `gh_pr_list`, `gh_pr_view`, `gh_pr_create`, `gh_pr_comment` | on | `gh_pr_create` after `git_push` |
 | `gh_pr_review`, `gh_pr_merge` | off | enabled by the repo's approved policy only, and each call approved by the human on the host |
 
