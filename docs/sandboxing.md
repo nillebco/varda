@@ -87,37 +87,60 @@ immediately on a `ro` mount, before any build starts) and extracts crate sources
 `registry/src/` (also a write). Both are writes cargo performs *into* the registry directory
 itself, so a read-only mount of that directory breaks before compilation even begins.
 
-**Mechanism chosen: bake a warm `CARGO_HOME` into the worker image** (`Dockerfile.agents`).
-Image build already runs `cargo fetch --locked` against this project's committed `Cargo.lock`
-into an agent-owned `$CARGO_HOME` (`/home/agent/.cargo`), caching every locked dependency's
-`.crate` archive and index data — no registry index fetch, no archive download, needed later.
-(Cargo may extract a `.crate`'s sources into `registry/src/` lazily, the first time something
-actually builds against it, rather than at fetch time — that's fine here specifically because
-`$CARGO_HOME` is baked into the image and stays writable, unlike a read-only host bind-mount of
-`~/.cargo/registry`, where that same lazy extraction would fail.) `CARGO_NET_OFFLINE=true` is
-baked in as an image `ENV`, so a worker's `cargo build`/`cargo test` never dials out even if the
-sandbox's egress config still happens to allow it; the guarantee lives in the image, not just in
-the egress allow-list. Rejected alternatives: `cargo vendor` + source replacement is fully reproducible but
-adds a vendor-tree refresh step and repo/image size for no benefit here, since the image is
-already rebuilt on every dependency change; `cargo local-registry` is lighter than vendoring but
-still needs its own generation step this project doesn't otherwise need. Baking `CARGO_HOME`
-reuses machinery (`cargo fetch --locked` at image build) that already existed for the "worker
-can build at all" case; going offline is a one-line addition (`CARGO_NET_OFFLINE=true`) on top
-of it.
+**Mechanism: per-lockfile vendored crates, prepared on the host (`cargo_vendor = true`, #1587).**
+Opt in per sandbox in the central config:
 
-**Failure mode when a dependency is added is explicit, not a network hang.** Because
-`CARGO_NET_OFFLINE=true` is set, a `Cargo.lock` that gained a crate since the image was last
-built fails immediately with cargo's own offline-resolution error (`no matching package named
-`X` found ... you are using --offline`) instead of a confusing DNS/connect failure inside a box
-that has no route to `crates.io` at all. Remediation is a host action: rebuild and reload the
-image (`make agents-image`) so the new dependency is fetched into `$CARGO_HOME` with real
-network access on the host, then retry the worker task.
+```toml
+[sandboxes.worker]
+primitive = "microsandbox"   # or "docker"
+cargo_vendor = true
+```
 
-**Trade-off, accepted.** The warmed cache goes stale the moment `Cargo.lock` changes and the
-image is not rebuilt — the image must be refreshed on every dependency change (`make
-agents-image`). This is a known, explicit cost of mechanism 3 versus `cargo vendor`/
-`cargo local-registry`, accepted because the image already had to be rebuilt for other reasons
-(new CLI versions, base image bumps) and staleness now fails loudly instead of silently.
+Before such a sandbox launches for a project with a `Cargo.lock`, Varda runs on the **host**
+(which has network) `cargo vendor --locked --versioned-dirs` into
+`<varda_home>/cache/cargo-vendor/<sha256(Cargo.lock)>/`, unless that entry already exists — so
+the first launch after a lockfile change pays for the download and every later launch on the same
+lockfile reuses it. The step is bounded (10 minutes, lock wait included), vendors into a staging
+dir that is atomically renamed into place (a failed or interrupted run publishes nothing), runs
+`cargo` from inside the cache dir so the project's own `.cargo/config.toml`/`rust-toolchain.toml`
+cannot choose what executes on the host, and keeps the 8 most recently used entries (an entry a
+running box still uses is never pruned). Each entry holds two read-only bind mounts:
+
+- `crates/` → `/opt/cargo-vendor` — the fully extracted vendor tree. Unlike a read-only
+  `~/.cargo/registry`, nothing is extracted or locked inside it, so read-only works;
+- `cargo-config/` → `/.cargo` — a `config.toml` with the source replacement
+  (`[source.crates-io] replace-with = "vendored-sources"`,
+  `[source.vendored-sources] directory = "/opt/cargo-vendor"`) and `[net] offline = true`.
+  `/.cargo/config.toml` is an ancestor of every guest cwd, so every `cargo` invocation picks it up
+  without rewriting the agent command or touching the image's `$CARGO_HOME`; a project's own
+  `.cargo/config.toml` still merges on top.
+
+The box also gets `CARGO_NET_OFFLINE=true` and `VARDA_CARGO_VENDOR=<lockfile sha256>`.
+`cargo_vendor` is refused for `local` and for sandboxes declared by a less-trusted include
+fragment (it runs `cargo` on the host).
+
+**A failed vendor step is loud, never silent.** If `cargo vendor` fails (no network, a bad
+lockfile, `cargo` not on varda's `PATH`, timeout), Varda prints an `ERROR:` line, appends it to
+the run's session log, exports it into the box as `VARDA_CARGO_VENDOR_ERROR`, and launches without
+the vendor mounts — offline builds then see only whatever crate cache the image carries, and fail
+with cargo's offline-resolution error if it is stale.
+
+**Docker on a VM-backed daemon:** the vendor entry is a host bind mount, so the daemon must share
+`<varda_home>/cache/cargo-vendor` (Docker Desktop shares `/Users` by default; a Colima profile
+mounting only `~/dev` would bind an empty stub and cargo would fall back to the image cache).
+`microsandbox` binds host paths directly.
+
+**Why the image-baked cache was replaced.** Previously `Dockerfile.agents` ran `cargo fetch
+--locked` at image build into an agent-owned `$CARGO_HOME`, with `CARGO_NET_OFFLINE=true` baked in.
+That cache only matched the `Cargo.lock` of the day the image was built: every dependency change
+(e.g. `zeroize`) made workers unable to `cargo check`/`cargo test` until someone remembered to run
+`make agents-image`, and nothing flagged the staleness — on 2026-12-04 a two-month-old image held
+106 of 205 locked packages, and workers had been shipping unverified code for weeks. Keying the
+crates on the lockfile hash and preparing them per launch on the host removes the manual step.
+The `cargo fetch` layer stays in `Dockerfile.agents` as a warm fallback for sandboxes without
+`cargo_vendor` (or when the vendor step fails); with `cargo_vendor` on, the source replacement
+takes precedence and the image cache is not consulted. `cargo local-registry` was not chosen: it
+needs a separate tool for no gain over `cargo vendor`, which ships with cargo.
 
 **Operator action required (outside this repo):** remove `crates.io`, `static.crates.io`, and
 `index.crates.io` from `[sandboxes.worker].egress` in the central `config.toml` — that egress
