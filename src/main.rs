@@ -23,6 +23,7 @@ mod orchestration;
 mod routing;
 mod runner;
 mod sandbox;
+mod secrets;
 mod task;
 mod tracker;
 mod verify;
@@ -82,6 +83,7 @@ enum Command {
     Doctor,
     /// Manage Varda configuration.
     Config {
+        secrets: std::collections::BTreeMap::new(),
         #[command(subcommand)]
         command: ConfigCommand,
     },
@@ -182,6 +184,12 @@ enum TaskCommand {
         /// `task_mounts` roots.
         #[arg(long = "mount", value_name = "DIR:ro[:path]")]
         mounts: Vec<String>,
+        /// Select a configured credential-injector secret for this task's
+        /// launches (repeatable). NAME must exist in the `[secrets.*]` catalog
+        /// (central, the resolved sandbox's, or the assigned agent's). Only the
+        /// NAME is stored in the task frontmatter — never a value.
+        #[arg(long = "secret", value_name = "NAME")]
+        secrets: Vec<String>,
         /// Treat the task name as a complete one-line task and run it immediately.
         #[arg(long)]
         exec: bool,
@@ -630,7 +638,8 @@ async fn run_cli() -> Result<()> {
         Command::Doctor => {
             host_doctor::doctor_host_command().await?;
         }
-        Command::Config { command } => match command {
+        Command::Config {
+            secrets: std::collections::BTreeMap::new(), command } => match command {
             ConfigCommand::Edit => {
                 let config_path = config::config_file()?;
                 open_editor(&config_path)?;
@@ -663,6 +672,7 @@ async fn run_cli() -> Result<()> {
                 sandbox,
                 egress,
                 mounts,
+                secrets,
                 exec,
                 edit,
                 background,
@@ -755,7 +765,8 @@ async fn run_cli() -> Result<()> {
                     && exec
                     && let Some(existing) = task::find_task_file(&config, &project_path, &taskname)?
                 {
-                    let confirmed_resume = !egress.is_empty() || !mounts.is_empty();
+                    let confirmed_resume =
+                        !egress.is_empty() || !mounts.is_empty() || !secrets.is_empty();
                     let mut existing_task = task::load_task(&existing)?;
                     let mounts = resolve_task_mount_specs(
                         &config,
@@ -777,6 +788,11 @@ async fn run_cli() -> Result<()> {
                             .any(|saved| saved.eq_ignore_ascii_case(host))
                         {
                             existing_task.frontmatter.bounds.egress.push(host.clone());
+                        }
+                    }
+                    for name in &secrets {
+                        if !existing_task.frontmatter.bounds.secrets.contains(name) {
+                            existing_task.frontmatter.bounds.secrets.push(name.clone());
                         }
                     }
                     task::write_task(&existing_task)?;
@@ -826,6 +842,36 @@ async fn run_cli() -> Result<()> {
                     }
                     assignee
                 };
+                // Refuse an unknown `--secret` before anything is created: it
+                // must SELECT from the configured catalog (central + resolved
+                // sandbox + assigned agent), never add to it.
+                if !secrets.is_empty() {
+                    let routing_root = routing_root_for(&project_path);
+                    let resolved = config.resolve_sandbox_for(
+                        &project_path,
+                        &routing_root,
+                        sandbox.as_deref(),
+                    )?;
+                    let mut catalog = resolved.secrets;
+                    if let Some(agent_name) = assignee.as_deref()
+                        && let Some(agent) = config.agents.get(agent_name)
+                    {
+                        secrets::merge_trusted_secrets(
+                            &mut catalog,
+                            &agent.secrets,
+                            agent.untrusted,
+                            "fragment-sourced agent",
+                        )?;
+                    }
+                    for name in &secrets {
+                        if !catalog.contains_key(name) {
+                            anyhow::bail!(
+                                "secret '{name}' is not configured; add a `[secrets.{name}]` \
+                                 entry to the central config (or the resolved sandbox/agent)"
+                            );
+                        }
+                    }
+                }
                 let task_path = if let Some(tracker_name) = tracker.as_deref() {
                     tracker::sync::add_tracker_task(
                         &config,
@@ -837,6 +883,7 @@ async fn run_cli() -> Result<()> {
                             sandbox: sandbox.clone(),
                             egress: egress.clone(),
                             mounts: mounts.clone(),
+                            secrets: secrets.clone(),
                         },
                         tracker::push::PUSH_TIMEOUT,
                     )
@@ -852,6 +899,7 @@ async fn run_cli() -> Result<()> {
                         task::TaskBounds {
                             egress: egress.clone(),
                             mounts,
+                            secrets: secrets.clone(),
                             ..Default::default()
                         },
                     )?
@@ -3022,6 +3070,14 @@ fn resolve_agent_credentials(
     std::collections::BTreeMap<String, String>,
     std::collections::BTreeMap<String, String>,
 )> {
+    if agent_config.untrusted && !agent_config.secrets.is_empty() {
+        anyhow::bail!(
+            "agent is declared by an untrusted included config fragment and declares {} \
+             secret(s); fragment-sourced agents may not declare secrets — move them into \
+             the trusted central config",
+            agent_config.secrets.len()
+        );
+    }
     let credentials = agent_config.effective_credentials();
     if agent_config.untrusted && !credentials.is_empty() {
         anyhow::bail!(
@@ -8951,6 +9007,7 @@ deny_sandboxes = ["local"]
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
             config::ResolvedSandbox {
+                secrets: std::collections::BTreeMap::new(),
                 name: "dev".to_owned(),
                 config: config::SandboxConfig {
                     primitive: primitive.to_owned(),
@@ -8991,6 +9048,7 @@ deny_sandboxes = ["local"]
     #[test]
     fn varda_env_floor_rejects_agent_env_and_credential_target_collisions() {
         let mut agent = config::AgentConfig {
+                secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: config::AgentKind::Acp,
             command: "codex".to_owned(),
@@ -9009,6 +9067,7 @@ deny_sandboxes = ["local"]
             skip_recap: false,
         };
         let mut resolved = config::ResolvedSandbox {
+                secrets: std::collections::BTreeMap::new(),
             name: "inline".to_owned(),
             config: config::SandboxConfig::default(),
             route_mounts: Vec::new(),
@@ -9029,6 +9088,7 @@ deny_sandboxes = ["local"]
 
     fn agent_for_credentials(credentials: Vec<config::CredentialConfig>) -> config::AgentConfig {
         config::AgentConfig {
+                secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: config::AgentKind::Acp,
             command: "claude".to_owned(),

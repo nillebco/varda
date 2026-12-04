@@ -207,6 +207,8 @@ pub struct LocalTaskOptions {
     pub egress: Vec<String>,
     /// Already-validated `--mount` specs (see `sandbox::resolve_task_mounts`).
     pub mounts: Vec<String>,
+    /// Already-validated `--secret` names (see the `task add` catalog check).
+    pub secrets: Vec<String>,
 }
 
 /// Create the home task for a new remote item, with `external` set.
@@ -250,6 +252,7 @@ fn import_new_issue(
             task::TaskBounds {
                 egress: local.egress.clone(),
                 mounts: local.mounts.clone(),
+                secrets: local.secrets.clone(),
                 ..Default::default()
             },
         )?
@@ -1113,6 +1116,7 @@ mod tests {
             sandbox: Some("worker".to_owned()),
             egress: vec!["example.com".to_owned()],
             mounts: vec!["/opt/store/terraform:ro".to_owned()],
+            secrets: vec![],
         };
         let path = add_tracker_task_via(&config, &t, &fake, "x", None, &local, Duration::from_secs(5))
             .await

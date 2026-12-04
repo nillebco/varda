@@ -184,6 +184,12 @@ pub struct TaskBounds {
     /// launch. Stored here, like `egress`, so resumes keep the same mounts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<String>,
+    /// Operator-selected credential-injector secrets (`--secret NAME`,
+    /// repeatable). NAMES only — each must exist in the effective `[secrets.*]`
+    /// catalog (central + resolved sandbox + agent); the run resolves their
+    /// values host-side, lazily, and never stores a value here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
     /// Override `defaults.idle_timeout_seconds` for this task (seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout: Option<u64>,

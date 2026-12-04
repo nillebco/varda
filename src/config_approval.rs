@@ -613,6 +613,7 @@ mod tests {
         credentials: Vec<CredentialConfig>,
     ) -> AgentConfig {
         AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: AgentKind::Acp,
             command: "true".to_owned(),

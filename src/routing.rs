@@ -400,6 +400,7 @@ mod tests {
                 (
                     "codex".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "codex".to_owned(),
@@ -421,6 +422,7 @@ mod tests {
                 (
                     "fallback".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "other".to_owned(),
@@ -491,6 +493,7 @@ mod tests {
                 (
                     "codex".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "codex".to_owned(),
@@ -512,6 +515,7 @@ mod tests {
                 (
                     "claude".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "claude".to_owned(),
@@ -533,6 +537,7 @@ mod tests {
                 (
                     "copilot".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "gh".to_owned(),
@@ -597,6 +602,7 @@ mod tests {
             agents: BTreeMap::from([(
                 "codex".to_owned(),
                 AgentConfig {
+                    secrets: std::collections::BTreeMap::new(),
                     untrusted: false,
                     kind: AgentKind::Acp,
                     command: "codex".to_owned(),
@@ -654,6 +660,7 @@ mod tests {
                 (
                     "small".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "small".to_owned(),
@@ -675,6 +682,7 @@ mod tests {
                 (
                     "large".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "large".to_owned(),
@@ -758,6 +766,7 @@ mod tests {
                 (
                     "small".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "small".to_owned(),
@@ -779,6 +788,7 @@ mod tests {
                 (
                     "large".to_owned(),
                     AgentConfig {
+                        secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
                         command: "large".to_owned(),

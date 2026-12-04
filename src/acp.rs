@@ -2341,6 +2341,7 @@ mod tests {
     #[tokio::test]
     async fn subprocess_client_sends_prompt_and_captures_recap() {
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "cat".to_owned(),
@@ -2407,6 +2408,7 @@ mod tests {
     #[tokio::test]
     async fn headless_continuation_executes_resume_command_not_fresh_agent() {
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "false".to_owned(),
@@ -2443,6 +2445,7 @@ mod tests {
         // the actual subprocess spawned is always "sh" on the resume path, so no
         // real `claude` binary is required for this test to run.
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "claude".to_owned(),
@@ -2505,6 +2508,7 @@ mod tests {
         // string handed to `sh -c`, it gets word-split instead of reaching `claude`
         // as a single `--settings` argument.
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "claude".to_owned(),
@@ -2557,6 +2561,7 @@ mod tests {
     #[tokio::test]
     async fn resume_hop_session_log_redacts_the_raw_resume_command() {
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "false".to_owned(),
@@ -2657,6 +2662,7 @@ mod tests {
         egress: Vec<String>,
     ) -> AcpSubprocessClient {
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: command.to_owned(),
@@ -2698,6 +2704,7 @@ mod tests {
         egress: Vec<String>,
     ) -> AcpSubprocessClient {
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: command.to_owned(),
@@ -2857,6 +2864,7 @@ mod tests {
     async fn docker_build_sandbox_returns_parsed_recap() {
         let dockerfile = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/Dockerfile.rust");
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "cat".to_owned(),
@@ -3010,6 +3018,7 @@ mod tests {
     #[ignore = "requires a running docker daemon"]
     async fn docker_agent_static_env_visible_in_guest() {
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "sh".to_owned(),
@@ -3065,6 +3074,7 @@ mod tests {
         image: &str,
     ) -> AcpSubprocessClient {
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: command.to_owned(),
@@ -3157,6 +3167,7 @@ mod tests {
     #[tokio::test]
     async fn interpreter_subprocess_uses_separate_process_group() {
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "sh".to_owned(),
@@ -3236,6 +3247,7 @@ mod tests {
         std::fs::create_dir_all(&root).expect("temp directory should be created");
         let log_path = root.join("session.log");
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "sh".to_owned(),
@@ -3311,6 +3323,7 @@ mod tests {
         // exit non-zero with an empty stderr. The failure `bail!` must surface
         // that stdout text, or a sandboxed caller has no way to see it.
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "sh".to_owned(),
@@ -3386,6 +3399,7 @@ mod tests {
         std::fs::create_dir_all(&root).expect("temp directory should be created");
         let root = std::fs::canonicalize(root).expect("temp directory should canonicalize");
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "sh".to_owned(),
@@ -3615,6 +3629,7 @@ mod tests {
     #[test]
     fn build_resume_command_substitutes_session_id_and_project() {
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "claude".to_owned(),
@@ -3653,6 +3668,7 @@ mod tests {
         // word-split this into two `--add-dir` arguments, silently corrupting the
         // headless auto-resume invocation this command now feeds directly into `sh`.
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "claude".to_owned(),
@@ -3709,6 +3725,7 @@ mod tests {
         let hostile_session_id = format!("abc; touch {}", sentinel.display());
 
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "claude".to_owned(),
@@ -3756,6 +3773,7 @@ mod tests {
     #[test]
     fn build_resume_command_returns_none_without_template() {
         let config = AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "claude".to_owned(),
@@ -3990,6 +4008,7 @@ mod tests {
 
     fn interactive_shell_config() -> AgentConfig {
         AgentConfig {
+            secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: crate::config::AgentKind::Acp,
             command: "claude".to_owned(),
