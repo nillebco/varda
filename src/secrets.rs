@@ -8,8 +8,8 @@
 //! logged, serialized, or written to task/recap/run files; errors name the
 //! secret and resolver kind, never the value.
 //!
-//! No proxy lives here yet (step 2 wires the per-task injector); this module is
-//! the config + resolution half it will consume.
+//! The per-task injector in `sandbox::credential_proxy` uses this catalog and
+//! resolver to authorize and fill upstream request headers.
 
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -209,6 +209,17 @@ impl SecretConfig {
     }
 }
 
+/// Whether the canonical `path` lies inside the `paths` entry `prefix`, by
+/// whole SEGMENTS: `/api` admits `/api` and `/api/x` but not `/api-evil`; `/api/`
+/// admits `/api/x` but not `/api`. Both sides must already be canonical (no
+/// `.`/`..`, no empty segments, decoded) — the injector canonicalises first.
+pub fn path_within(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| prefix.ends_with('/') || rest.starts_with('/'))
+}
+
 /// Accept canonical literal prefixes. Enforcement must compare canonical
 /// request paths against these prefixes before forwarding.
 fn validate_paths(name: &str, paths: Option<&[String]>) -> Result<()> {
@@ -352,7 +363,7 @@ pub fn narrow_secrets(
                 if let Some(allowed) = &base.paths
                     && paths
                         .iter()
-                        .any(|path| !allowed.iter().any(|prefix| path.starts_with(prefix)))
+                        .any(|path| !allowed.iter().any(|prefix| path_within(path, prefix)))
                 {
                     bail!("{origin} widens the `paths` of secret '{name}'");
                 }
@@ -473,6 +484,7 @@ impl SecretResolver {
     }
 
     /// Override the fnox program (tests point this at a fake `fnox` script).
+    #[cfg(test)]
     pub fn with_program(mut self, program: impl Into<String>) -> Self {
         self.program = program.into();
         self
@@ -1149,6 +1161,29 @@ mod tests {
             config.paths = Some(vec![path.to_owned()]);
             assert!(config.validate("EXAMPLE").is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn paths_narrowing_is_segment_wise() {
+        assert!(path_within("/api", "/api"));
+        assert!(path_within("/api/x", "/api"));
+        assert!(path_within("/api/x", "/api/"));
+        assert!(!path_within("/api-evil", "/api"));
+        assert!(!path_within("/api-evil/", "/api"));
+        assert!(!path_within("/api", "/api/"));
+        let base: SecretConfig =
+            toml::from_str("command = 'mint'\nhosts = ['pkg.example.com']\npaths = ['/api']")
+                .unwrap();
+        let trusted = BTreeMap::from([("FEED".to_owned(), base)]);
+        let narrow = |paths: &str| {
+            let repo = BTreeMap::from([(
+                "FEED".to_owned(),
+                toml::from_str::<SecretConfig>(&format!("paths = [{paths}]")).unwrap(),
+            )]);
+            narrow_secrets(&trusted, &repo, "repo")
+        };
+        assert!(narrow("'/api-evil/'").is_err(), "a string prefix is not a narrowing");
+        assert!(narrow("'/api/v1/'").is_ok());
     }
 
     #[test]

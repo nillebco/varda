@@ -2734,6 +2734,9 @@ struct LaunchPlan {
     policy_path: Option<PathBuf>,
     /// Task-selected credential-injector secrets (validated against the catalog).
     selected_secrets: Vec<String>,
+    /// The injector configuration for `selected_secrets` (catalog entries only,
+    /// never a resolved value); `None` when the task selects no secret.
+    credentials: Option<sandbox::credential_proxy::CredentialConfig>,
     /// `.varda` file that selected the sandbox, for the launch log line.
     varda_file: Option<PathBuf>,
 }
@@ -2788,7 +2791,11 @@ fn plan_launch(
                 pinned_sandbox,
                 Some(agent_config),
             )?;
-            secrets::validate_selection(&resolved.secrets, selected_secrets)?;
+            let credentials = sandbox::credential_proxy::CredentialConfig::new(
+                std::mem::take(&mut resolved.secrets),
+                selected_secrets,
+                resolved.config.secrets_scope.clone(),
+            )?;
             apply_egress_override(&mut resolved.config, egress_override)?;
             // Re-validated at every launch (not only at `task add`): the sandbox's
             // roots may have changed, or a link under a root been re-pointed.
@@ -2821,17 +2828,23 @@ fn plan_launch(
                 project_path: Some(project_path.to_path_buf()),
                 policy_path: Some(policy_path.to_path_buf()),
                 selected_secrets: selected_secrets.to_vec(),
+                credentials,
                 varda_file: resolved.varda_file,
             })
         }
         None => {
+            let mut credentials = None;
             if !selected_secrets.is_empty() {
                 let mut sandbox = config.sandbox_config_by_name(sandbox_name);
                 if route_untrusted {
                     sandbox.restrict_sandbox_secrets()?;
                 }
                 let catalog = config.trusted_secrets_for(&sandbox, Some(agent_config))?;
-                secrets::validate_selection(&catalog, selected_secrets)?;
+                credentials = sandbox::credential_proxy::CredentialConfig::new(
+                    catalog,
+                    selected_secrets,
+                    sandbox.secrets_scope,
+                )?;
             }
             if !task_mounts.is_empty() {
                 anyhow::bail!(
@@ -2895,6 +2908,7 @@ fn plan_launch(
                 project_path: None,
                 policy_path: None,
                 selected_secrets: selected_secrets.to_vec(),
+                credentials,
                 varda_file: None,
             })
         }
@@ -2948,17 +2962,31 @@ fn client_from_plan(
     // resolved value. Static env carries the (possibly untrusted `.varda`) sandbox/route
     // origins; agent env is trusted central config UNLESS the agent itself was merged
     // in from an untrusted (fragment-`include`d) origin — see `AgentConfig::untrusted`.
+    let credentials = plan.credentials;
+    if credentials.is_some() && provider.name() == "local" {
+        anyhow::bail!("task credentials require an isolating sandbox");
+    }
     let mut static_env = plan.static_env;
+    if let Some(credentials) = &credentials {
+        static_env.retain(|key, _| !credentials.reserves_env(key));
+    }
     resolve_env_secrets(&mut static_env, &plan.untrusted_env_keys)?;
     let mut agent_config = agent_config.clone();
     let untrusted_agent_env_keys = agent_untrusted_env_keys(&agent_config);
+    if let Some(credentials) = &credentials {
+        if let Some(key) = identity.auth_env.keys().find(|key| credentials.reserves_env(key)) {
+            anyhow::bail!("sandbox identity env target '{key}' conflicts with a task credential");
+        }
+        agent_config.env.retain(|key, _| !credentials.reserves_env(key));
+    }
     resolve_env_secrets(&mut agent_config.env, &untrusted_agent_env_keys)?;
     Ok(acp::AcpSubprocessClient::with_sandbox_env(
         display_name,
         &agent_config,
         provider,
         static_env,
-    ))
+    )
+    .with_credentials(credentials))
 }
 
 /// Prepend the `--mount DIR:ro:path` directories to the sandbox PATH, in mount

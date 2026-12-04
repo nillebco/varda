@@ -45,7 +45,7 @@ const GUEST_PROMPT_FILE: &str = "/opt/varda/prompt.txt";
 /// name (paired with `VARDA_MCP_PORT`), distinct from the host bind address.
 /// (msb DENIES host access by default, so the `host` net-rule group must also be
 /// allowed — see `MicrosandboxSession::wrap`.)
-const GUEST_BROKER_HOST: &str = "host.microsandbox.internal";
+const GUEST_BROKER_HOST: &str = crate::sandbox::credential_proxy::MSB_ALIAS;
 
 /// M11-ext — stage every file-target credential the identity resolved
 /// ([`SandboxSession::identity_files`]) into the guest via `stage_credential_file`,
@@ -170,6 +170,7 @@ pub struct AcpSubprocessClient {
     interactive_args: Option<Vec<String>>,
     resume_command_template: Option<String>,
     sandbox: Arc<dyn SandboxProvider>,
+    credentials: Option<crate::sandbox::credential_proxy::CredentialConfig>,
 }
 
 impl AcpSubprocessClient {
@@ -205,7 +206,16 @@ impl AcpSubprocessClient {
             interactive_args: config.interactive_args.clone(),
             resume_command_template: config.resume_command_template.clone(),
             sandbox,
+            credentials: None,
         }
+    }
+
+    pub(crate) fn with_credentials(
+        mut self,
+        config: Option<crate::sandbox::credential_proxy::CredentialConfig>,
+    ) -> Self {
+        self.credentials = config;
+        self
     }
 }
 
@@ -369,6 +379,7 @@ impl AcpSubprocessClient {
                 .unwrap_or_else(|| working_dir.as_deref().unwrap_or(".")),
             task_path: &request.task_path,
             task_id: request.frontmatter.id,
+            credentials: self.credentials.as_ref(),
             session_log_path: request.session_log_path.as_deref(),
         };
         let session = self
@@ -943,6 +954,7 @@ impl AcpSubprocessClient {
                 .unwrap_or_else(|| working_dir.as_deref().unwrap_or(".")),
             task_path: &request.task_path,
             task_id: request.frontmatter.id,
+            credentials: self.credentials.as_ref(),
             session_log_path: request.session_log_path.as_deref(),
         };
         let session = self
@@ -1162,6 +1174,7 @@ impl AcpSubprocessClient {
                 .unwrap_or_else(|| working_dir.as_deref().unwrap_or(".")),
             task_path: &request.task_path,
             task_id: request.frontmatter.id,
+            credentials: self.credentials.as_ref(),
             session_log_path: request.session_log_path.as_deref(),
         };
         let session = self

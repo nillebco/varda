@@ -166,10 +166,10 @@ pub struct EgressProxy {
 }
 
 #[derive(Clone)]
-struct ProxyLog(Arc<Mutex<Option<std::fs::File>>>);
+pub(super) struct ProxyLog(Arc<Mutex<Option<std::fs::File>>>);
 
 impl ProxyLog {
-    fn open(path: Option<PathBuf>) -> Self {
+    pub(super) fn open(path: Option<PathBuf>) -> Self {
         let file = path.and_then(|path| {
             std::fs::OpenOptions::new()
                 .create(true)
@@ -180,7 +180,17 @@ impl ProxyLog {
         Self(Arc::new(Mutex::new(file)))
     }
 
-    fn line(&self, text: &str) {
+    /// Like [`open`](Self::open), but an audit log that cannot be opened is an
+    /// error (the credential injector refuses to run unaudited).
+    pub(super) fn required(path: &std::path::Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        Ok(Self(Arc::new(Mutex::new(Some(file)))))
+    }
+
+    pub(super) fn line(&self, text: &str) {
         if let Ok(mut guard) = self.0.lock()
             && let Some(file) = guard.as_mut()
         {

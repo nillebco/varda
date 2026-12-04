@@ -19,10 +19,12 @@ use crate::config::{
     AgentKind, EgressMode, SandboxConfig, docker_uses_egress_proxy, egress_is_enforced,
 };
 
+pub(crate) mod credential_proxy;
 mod cargo_vendor;
 use cargo_vendor::CargoVendor;
 
 pub mod egress_proxy;
+use credential_proxy::{CredentialConfig, CredentialProxy};
 pub mod processcontainer;
 pub mod pty_host;
 
@@ -946,7 +948,16 @@ pub struct SandboxContext<'a> {
     pub task_path: &'a str,
     pub task_id: Option<u64>,
     pub policy_project: &'a str,
+    /// Secrets the task selected (`bounds.secrets`), already validated against
+    /// the trusted catalog. `Some` starts a per-task credential injector.
+    pub credentials: Option<&'a CredentialConfig>,
     pub session_log_path: Option<&'a str>,
+}
+
+/// Host-side audit log of the task's credential injector (one line per request,
+/// never a value), next to the egress-proxy scratch files.
+fn credential_audit_path(session_id: &str) -> PathBuf {
+    egress_proxy_scratch_dir(&sanitize_docker_name(session_id)).join("credential-injector.log")
 }
 
 /// Derive a stable, task-scoped key for the on-host session store directory.
@@ -1141,7 +1152,10 @@ impl SandboxProvider for LocalProvider {
         "local"
     }
 
-    async fn prepare(&self, _ctx: &SandboxContext<'_>) -> Result<Box<dyn SandboxSession>> {
+    async fn prepare(&self, ctx: &SandboxContext<'_>) -> Result<Box<dyn SandboxSession>> {
+        if ctx.credentials.is_some() {
+            bail!("task secrets require an isolating sandbox (the injector is wired for msb only)");
+        }
         Ok(Box::new(LocalSession))
     }
 }
@@ -1648,6 +1662,11 @@ impl SandboxProvider for DockerProvider {
     }
 
     async fn prepare(&self, ctx: &SandboxContext<'_>) -> Result<Box<dyn SandboxSession>> {
+        // Fail closed until the injector is reachable from a docker box (#1570
+        // wires msb first; docker needs a sidecar relay to the host listener).
+        if ctx.credentials.is_some() {
+            bail!("task secrets are not supported on the docker primitive yet (use an msb sandbox)");
+        }
         let cargo_vendor = CargoVendor::prepare(self.cargo_vendor, ctx).await;
         // Non-empty egress is enforced one of two ways. `strict`/`proxy` route the
         // box through an allow-listing forward-proxy sidecar (real enforcement,
@@ -3066,6 +3085,33 @@ impl SandboxProvider for MicrosandboxProvider {
         })?;
         let handle = sanitize_docker_name(ctx.session_id);
         let image = self.resolve_image().await?;
+        // Task credentials (#1570): start the per-task injector BEFORE the box
+        // exists, so `wrap` can hand the guest its `<NAME>_BASE_URL`s. Dropping
+        // the session (teardown, or an error before it is returned) stops it.
+        let credential_proxy = match ctx.credentials {
+            Some(config) => Some(
+                CredentialProxy::start(
+                    config,
+                    ctx.task_id,
+                    &credential_audit_path(ctx.session_id),
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let egress = match ctx.credentials {
+            Some(config) => {
+                let dropped = config.removed_egress(&self.egress);
+                if !dropped.is_empty() {
+                    eprintln!(
+                        "sandbox: task secrets remove direct egress (secret hosts, overlapping wildcards, IP/CIDR rules): {}",
+                        dropped.join(", ")
+                    );
+                }
+                config.restrict_egress(&self.egress)
+            }
+            None => self.egress.clone(),
+        };
         Ok(Box::new(MicrosandboxSession {
             cargo_vendor,
             image,
@@ -3075,7 +3121,9 @@ impl SandboxProvider for MicrosandboxProvider {
                 Path::new(ctx.policy_project),
                 ctx.project_root,
             ),
-            egress: self.egress.clone(),
+            // A credential's hosts leave the direct allow-list: the box reaches
+            // them only through the injector, so a bypassing client fails.
+            egress,
             session_store,
             sandbox: format!("varda-sbx-{handle}"),
             home: "/home/agent".to_owned(),
@@ -3084,6 +3132,7 @@ impl SandboxProvider for MicrosandboxProvider {
             tmpfs: self.tmpfs.clone(),
             identity: self.identity.clone(),
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy,
         }))
     }
 }
@@ -3117,6 +3166,9 @@ pub struct MicrosandboxSession {
     /// Emitted as pre-boot `--copy-file host:guest` flags by [`wrap`] in
     /// Interactive mode (M13a §2/§3). Empty for batch.
     staged_files: std::sync::Mutex<Vec<(PathBuf, String)>>,
+    /// Per-task credential injector (#1570); `None` when the task selects no
+    /// secrets. Owned here so teardown (or drop) stops the host listener.
+    credential_proxy: Option<CredentialProxy>,
 }
 
 impl MicrosandboxSession {
@@ -3237,12 +3289,15 @@ impl SandboxSession for MicrosandboxSession {
         let broker_active = spec.env.contains_key("VARDA_MCP_HOST")
             || spec.env.contains_key("VARDA_MCP_ADDR")
             || spec.env.contains_key(crate::sidecar::SIDECAR_HOST_ENV);
+        // The credential injector listens on the host too; msb's `host` rule has
+        // no port, so the injector's per-task bearer is what gates it.
+        let host_access = broker_active || self.credential_proxy.is_some();
 
         // Egress: empty (and no broker) ⇒ fully offline; otherwise default-deny
         // egress plus an allow rule per host (and `allow@host` for the broker).
         // `msb` enforces net policy in-guest (own-kernel), so unlike docker we hand
         // it hostnames/CIDRs rather than pre-resolved IPs.
-        if self.egress.is_empty() && !broker_active {
+        if self.egress.is_empty() && !host_access {
             args.push("--net-default".to_owned());
             args.push("deny".to_owned());
         } else {
@@ -3254,7 +3309,7 @@ impl SandboxSession for MicrosandboxSession {
                 // (confirmed against msb 0.6.8; e.g. `allow@example.com`).
                 args.push(format!("allow@{host}"));
             }
-            if broker_active {
+            if host_access {
                 // `host` is msb's reserved group for the host machine (the local
                 // trusted orchestrator running the broker), NOT an exfil path.
                 args.push("--net-rule".to_owned());
@@ -3362,6 +3417,11 @@ impl SandboxSession for MicrosandboxSession {
             env.remove(key);
         }
         env.insert("HOME".to_owned(), self.home.clone());
+        // `<NAME>_BASE_URL` only — never the secret (any env entry named after
+        // a selected secret is dropped here, last, so nothing can re-add it).
+        if let Some(proxy) = &self.credential_proxy {
+            proxy.guest_env(&mut env);
+        }
         for (key, value) in &env {
             args.push("--env".to_owned());
             args.push(format!("{key}={value}"));
@@ -3595,7 +3655,10 @@ impl SandboxSession for MicrosandboxSession {
             .map(|_| false)
     }
 
-    async fn teardown(self: Box<Self>) -> Result<()> {
+    async fn teardown(mut self: Box<Self>) -> Result<()> {
+        // Stop the credential injector first: no new upstream request once the
+        // run is over, and its resolver cache is wiped.
+        drop(self.credential_proxy.take());
         // Remove the host temps staged for `--copy-file` (msb copies them into the
         // guest but leaves the host originals) so no credential value is left
         // behind; the guest copies vanish with the sandbox `rm` below.
@@ -3643,6 +3706,7 @@ pub(crate) fn test_microsandbox_session(egress: Vec<String>) -> MicrosandboxSess
         identity: SandboxIdentity::default(),
         staged_files: std::sync::Mutex::new(Vec::new()),
         cargo_vendor: None,
+        credential_proxy: None,
     }
 }
 
@@ -3924,6 +3988,7 @@ mod tests {
             task_path: session_id,
             task_id: None,
             policy_project: project_root.to_str().unwrap_or("."),
+            credentials: None,
             session_log_path: None,
         }
     }
@@ -4314,6 +4379,7 @@ mod tests {
         let (entry, vendor) = vendor_for_test("msb");
         let session = MicrosandboxSession {
             cargo_vendor: Some(vendor),
+            credential_proxy: None,
             image: "busybox".to_owned(),
             project_root: PathBuf::from("/proj"),
             mounts: Vec::new(),
@@ -4361,6 +4427,7 @@ mod tests {
     fn microsandbox_wrap_failed_cargo_vendor_exports_error_without_mounts() {
         let session = MicrosandboxSession {
             cargo_vendor: Some(CargoVendor::Failed("cargo vendor exited 101".to_owned())),
+            credential_proxy: None,
             image: "busybox".to_owned(),
             project_root: PathBuf::from("/proj"),
             mounts: Vec::new(),
@@ -4810,6 +4877,7 @@ mod tests {
                 ..Default::default()
             },
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         });
         for (guest_path, value) in session.identity_files() {
             session.stage_credential_file(&value, &guest_path).unwrap();
@@ -5491,6 +5559,7 @@ mod tests {
             tmpfs: Vec::new(),
             identity: SandboxIdentity::default(),
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         };
         let spec = CommandSpec {
             program: "claude".to_owned(),
@@ -5607,6 +5676,7 @@ mod tests {
             tmpfs: vec!["/tmp:4G".to_owned(), "/scratch:1G:mode=1777".to_owned()],
             identity: SandboxIdentity::default(),
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         };
         let spec = CommandSpec {
             program: "claude".to_owned(),
@@ -5644,6 +5714,7 @@ mod tests {
                 tmpfs,
                 identity: SandboxIdentity::default(),
                 staged_files: std::sync::Mutex::new(Vec::new()),
+                credential_proxy: None,
             };
             let spec = CommandSpec {
                 program: "claude".to_owned(),
@@ -5676,6 +5747,7 @@ mod tests {
             tmpfs: Vec::new(),
             identity: SandboxIdentity::default(),
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         };
         let spec = CommandSpec {
             program: "claude".to_owned(),
@@ -5727,6 +5799,7 @@ mod tests {
                 ..Default::default()
             },
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         };
         let mut env = BTreeMap::new();
         env.insert("PLAIN_SETTING".to_owned(), "visible".to_owned());
@@ -5799,6 +5872,7 @@ mod tests {
                 ..Default::default()
             },
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         };
         let error = session
             .wrap(
@@ -5844,6 +5918,7 @@ mod tests {
             tmpfs: Vec::new(),
             identity: SandboxIdentity::default(),
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         };
         let spec = CommandSpec {
             program: "claude".to_owned(),
@@ -5939,6 +6014,7 @@ mod tests {
             tmpfs: Vec::new(),
             identity: SandboxIdentity::default(),
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         };
         // A broker-enabled run: the TCP transport exported VARDA_MCP_HOST/PORT.
         let mut env = BTreeMap::new();
@@ -5973,6 +6049,85 @@ mod tests {
         );
     }
 
+    /// #1570: a credential-enabled msb run gets `allow@host` (the injector is a
+    /// host listener), `<NAME>_BASE_URL` pointing at it, never the secret's own
+    /// env entry, and the secret's host is gone from the direct allow-list.
+    /// Binds a loopback socket ⇒ host-only (in-box `cargo test` cannot bind).
+    #[tokio::test]
+    #[ignore = "binds a host loopback socket; run on the host with --ignored"]
+    async fn microsandbox_wrap_routes_task_secrets_through_injector() {
+        let entry: crate::secrets::SecretConfig =
+            toml::from_str("command = 'printf x'\nhosts = ['pkg.example.com']").unwrap();
+        let config = CredentialConfig::new(
+            BTreeMap::from([("FEED".to_owned(), entry)]),
+            &["FEED".to_owned()],
+            crate::secrets::SecretScope::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let tls = std::sync::Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let audit = std::env::temp_dir()
+            .join(format!("varda-cred-wrap-{}", uuid::Uuid::new_v4()))
+            .join("audit.log");
+        let proxy = CredentialProxy::start_with(&config, Some(7), &audit, tls)
+            .await
+            .unwrap();
+        let session = MicrosandboxSession {
+            image: "varda-agents:latest".to_owned(),
+            project_root: PathBuf::from("/ws"),
+            mounts: Vec::new(),
+            egress: config.restrict_egress(&[
+                "pkg.example.com".to_owned(),
+                "api.anthropic.com".to_owned(),
+            ]),
+            session_store: PathBuf::from("/host/store"),
+            sandbox: "varda-sbx-cred".to_owned(),
+            home: "/home/agent".to_owned(),
+            memory: None,
+            cpus: None,
+            tmpfs: Vec::new(),
+            identity: SandboxIdentity::default(),
+            staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: Some(proxy),
+            cargo_vendor: None,
+        };
+        let mut env = BTreeMap::new();
+        env.insert("FEED".to_owned(), "stale-raw-value".to_owned());
+        let spec = CommandSpec {
+            program: "claude".to_owned(),
+            args: vec!["-p".to_owned(), "go".to_owned()],
+            env,
+            cwd: None,
+        };
+        let wrapped = session.wrap(spec, LaunchMode::Batch).unwrap();
+        let rules: Vec<&str> = wrapped
+            .args
+            .windows(2)
+            .filter(|w| w[0] == "--net-rule")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(rules, ["allow@api.anthropic.com", "allow@host"]);
+        let envs: Vec<&str> = wrapped
+            .args
+            .windows(2)
+            .filter(|w| w[0] == "--env")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert!(
+            envs.iter().any(|e| e.starts_with(
+                "FEED_BASE_URL=http://host.microsandbox.internal:"
+            ) && e.ends_with("/FEED")),
+            "{envs:?}"
+        );
+        assert!(!envs.iter().any(|e| e.starts_with("FEED=")), "{envs:?}");
+        assert!(!wrapped.args.iter().any(|a| a.contains("stale-raw-value")));
+        let _ = std::fs::remove_dir_all(audit.parent().unwrap());
+    }
+
     /// #546 last-mile (negative): a run with NO broker env must NOT allow the host
     /// group — the `host` rule is scoped strictly to broker-enabled runs.
     #[test]
@@ -5991,6 +6146,7 @@ mod tests {
             tmpfs: Vec::new(),
             identity: SandboxIdentity::default(),
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         };
         let spec = CommandSpec {
             program: "claude".to_owned(),
@@ -6030,6 +6186,7 @@ mod tests {
             tmpfs: Vec::new(),
             identity: SandboxIdentity::default(),
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         };
         assert!(make().prompt_via_file(), "msb must deliver batch prompt by file");
 
@@ -6127,6 +6284,7 @@ mod tests {
             tmpfs: Vec::new(),
             identity: SandboxIdentity::default(),
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         };
         let spec = CommandSpec {
             program: "claude".to_owned(),
@@ -6357,6 +6515,7 @@ mod tests {
             tmpfs: Vec::new(),
             identity: SandboxIdentity::default(),
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         };
         let guest = session
             .stage_file("task text", "/home/agent/.varda-prompt.txt")
@@ -6404,6 +6563,7 @@ mod tests {
             tmpfs: Vec::new(),
             identity: SandboxIdentity::default(),
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         };
         let spec = CommandSpec {
             program: "sh".to_owned(),
@@ -6897,6 +7057,7 @@ mod tests {
             tmpfs: Vec::new(),
             identity: SandboxIdentity::default(),
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         });
         session
             .stage_credential_file("scoped-secret", "/home/agent/.token")
@@ -7997,6 +8158,7 @@ mod tests {
             task_path,
             task_id,
             policy_project,
+            credentials: None,
             session_log_path: None,
         }
     }
@@ -8403,6 +8565,7 @@ mod tests {
             tmpfs: Vec::new(),
             identity: SandboxIdentity::default(),
             staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: None,
         };
         let spec = CommandSpec {
             program: "claude".to_owned(),
