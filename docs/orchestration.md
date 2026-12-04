@@ -118,7 +118,47 @@ The command resolves (or scaffolds) a `resident-orchestrator` task under the wor
 | **G2** no push cred | the resident identity carries **no `git push` credential**, across *every* channel one can reach the box through | `forward_ssh_agent = true`; a credential targets a push channel (env `GITHUB_TOKEN`/`SSH_AUTH_SOCK`/… or a file `.ssh/` key, `*credential*` store, `.config/gh/hosts.yml`, `.netrc`, askpass script); a push-enabling key in the resident's **effective env** (agent + sandbox + route `env` maps — `GITHUB_TOKEN`, `GIT_ASKPASS`, `SSH_AUTH_SOCK`, `GIT_SSH_COMMAND`, `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`, `GIT_CONFIG_GLOBAL`/`SYSTEM`, `GIT_TERMINAL_PROMPT`, …); or the workspace's `.git/config` (incl. submodules) carries a token-embedded remote URL or a `credential.helper` |
 | **G7** broker caps | orchestration **enabled** and `local` in `deny_sandboxes` | spawning is disabled, or workers could land un-sandboxed |
 
-**Human-gated push.** Because the resident's egress is restricted to LLM endpoints (no `github.com`, no general hosts) and it holds no push credential, it *cannot* push its merged result to a remote. Pushing back out is a deliberate, separate step performed **on the host by a human** after reviewing the workspace — the sandbox produces local commits/branches, never a remote mutation. This is the same split the interactive sandbox uses for identity, taken to its strict end: the box has *no* path to a remote at all.
+**Host-side push.** Because the resident's egress is restricted to LLM endpoints (no `github.com`, no general hosts) and it holds no push credential, it *cannot* push from inside the box. By default, pushing back out is a deliberate, separate step performed **on the host by a human** after reviewing the workspace. With the optional `git` sidecar (next section), the resident asks a host process to push a feature branch and open a PR; the credential still never enters the box, protected branches stay out of reach, and merging into `main` stays a human decision.
+
+### Resident GitHub access (gcp-broker sidecar)
+
+The resident pushes worker branches and opens PRs through [gcp-broker](https://github.com/nillebco/gcp-broker) started as a per-session [sidecar](sandboxing.md#session-sidecars-host-processes-per-session) of the orchestration sandbox. `gcp-broker serve --git-only` runs on the host with the host's `git`/`gh` credentials, binds loopback only, requires a bearer token, and serves these MCP tools (Streamable HTTP at `/mcp`):
+
+| Tool | Default | Notes |
+|---|---|---|
+| `git_fetch`, `git_pull` | on | `git_pull` is `--ff-only` |
+| `git_push(branch)` | on | never `main`/`master`/`develop`/`release/*`; `force_with_lease` only |
+| `gh_pr_list`, `gh_pr_view`, `gh_pr_create`, `gh_pr_comment` | on | `gh_pr_create` after `git_push` |
+| `gh_pr_review`, `gh_pr_merge` | off | enabled by the repo's approved policy only, and each call approved by the human on the host |
+
+```toml
+[sandboxes.orchestration]
+image = "your-dev-image:latest"
+primitive = "microsandbox"
+egress = ["api.anthropic.com", "platform.claude.com"]
+
+[[sandboxes.orchestration.sidecars]]
+name = "git"
+command = ["gcp-broker", "serve", "--git-only", "--repo", "{mother_project}", "--port", "{port}"]
+token_env = "GCP_BROKER_BEARER_TOKEN"   # gcp-broker reads its bearer token from this env var
+url_path = "/mcp"
+mcp = true
+ready_timeout_secs = 30                 # python + MCP import + remote pinning take a few seconds
+```
+
+- **Placement.** `{mother_project}` is the resident's workspace (the resident has no separate mother), so gcp-broker pins *that* repo's remotes. Use an absolute path to `gcp-broker` if it is not on varda's `PATH`. Only the central config can declare the sidecar, and only an operator- or route-selected sandbox starts it, so a worker that pins `sandbox = "orchestration"` from a task gets no sidecar.
+- **Reachability.** The box reaches `http://host.microsandbox.internal:<port>/mcp` (`GIT_URL`) with `GIT_TOKEN`; `--net-rule allow@host` is added for the run, as for the varda broker. gcp-broker's DNS-rebinding guard already allows `host.microsandbox.internal`. The resident's egress allow-list is unchanged: `github.com` stays denied in the box.
+- **MCP registration.** With `mcp = true`, varda stages an MCP config that includes the token at `/opt/varda/sidecar-mcp.json` and exports `VARDA_SIDECAR_MCP_CONFIG`. A headless Claude resident (`command = "claude"`) gets the path appended to its existing `--mcp-config {project}/.mcp.json` list automatically. An interactive resident launched through `sh -c` and a resume command have to name it themselves. This form is a no-op without the sidecar:
+
+  ```toml
+  interactive_args = ["-c", "claude \"$(cat $VARDA_PROMPT_FILE)\" --add-dir {project} --mcp-config {project}/.mcp.json ${VARDA_SIDECAR_MCP_CONFIG:+\"$VARDA_SIDECAR_MCP_CONFIG\"} --permission-mode bypassPermissions"]
+  resume_command_template = "claude -p --resume {external_session_id} --add-dir {project} --mcp-config {project}/.mcp.json ${VARDA_SIDECAR_MCP_CONFIG:+\"$VARDA_SIDECAR_MCP_CONFIG\"} --permission-mode bypassPermissions \"{prompt}\""
+  ```
+
+  Without `--mcp-config` the resident's `.mcp.json` can also use the env vars directly: `{"type": "http", "url": "${GIT_URL}", "headers": {"Authorization": "Bearer ${GIT_TOKEN}"}}`.
+- **Logs.** gcp-broker's output goes to `operations/runs/<session>.git.log`, and its audit trail goes to its own audit file on the host.
+- **Not yet in gcp-broker:** `gh_run_view` (the CI log of a PR's failed check). Until it lands, a failing check is diagnosed on the host.
+- The orchestrate banner names the wired sidecars (`push creds: none in the box; host sidecars: git`).
 
 Configure the sandboxed resident route in `config.toml` (see the commented `[sandboxes.orchestration]` / `[[routes]]` / `[routes.orchestration]` example the default config ships):
 
