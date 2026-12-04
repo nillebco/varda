@@ -2047,6 +2047,33 @@ impl orchestration::SubtaskLauncher for VardaSubtaskLauncher {
             .with_context(|| format!("cannot run subtask: no task resolves to id '{task_id}'"))?;
         let mut task_doc = task::load_task(&task_path)?;
 
+        let subtask_id = task_doc
+            .frontmatter
+            .id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| task_path.display().to_string());
+
+        // Self-spawn / resident guard (#1623), BEFORE anything is written: the
+        // root of this spawn tree (the orchestrator that owns the broker) is not
+        // a detached child, so the live-handle guard below never sees it. Without
+        // this, `run_subtask(<own id>)` normalized the RUNNING root to `Ready`,
+        // re-pointed its `project` at a fresh worker checkout and wrote it back
+        // — before the resident gate refused the widened launch. A resident task
+        // is never a subtask either: it launches only through `varda orchestrate`
+        // (or the resident-gated `task run`/`resume` on the host).
+        if self.spawn_state.is_tree_root(&subtask_id) {
+            anyhow::bail!(
+                "task '{subtask_id}' is the orchestrator running this session; it cannot run \
+                 itself as a subtask"
+            );
+        }
+        if is_resident_task_path(&task_path) {
+            anyhow::bail!(
+                "task '{subtask_id}' is a resident orchestrator task; it cannot be run as a \
+                 subtask (launch it with `varda orchestrate`)"
+            );
+        }
+
         // Sync DEFINITION-owned fields (assignee, sandbox, allow_commands,
         // bounds) from the repo-local `.varda/tasks/<id>-*.md` DEFINITION onto
         // the operations copy BEFORE route/sandbox/agent resolution reads them
@@ -2085,12 +2112,6 @@ impl orchestration::SubtaskLauncher for VardaSubtaskLauncher {
             assignee,
             "run",
         )?;
-
-        let subtask_id = task_doc
-            .frontmatter
-            .id
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| task_path.display().to_string());
 
         // Runtime collision guard: refuse to re-run a task that is CURRENTLY
         // executing in this process — a second run would clobber its `JoinHandle`
@@ -10084,6 +10105,127 @@ hosts = ["pkg.example.com"]
         let _ = git::remove_worker_worktree(&mother, &first, true);
         let _ = git::remove_worker_worktree(&mother, &second, true);
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// A config whose route accepts any project with a `claude` agent on the
+    /// default (local) sandbox, so `run_existing`'s route preflight passes and
+    /// only the self-spawn/resident guard can stop it before it writes.
+    fn runnable_launcher_config(root: &Path) -> config::Config {
+        let toml = format!(
+            r#"[defaults]
+timeout_seconds = 60
+operations_dir = "{ops}"
+
+[[routes]]
+glob = "**"
+agents = ["claude"]
+
+[agents.claude]
+kind = "acp"
+command = "true"
+args = []
+"#,
+            ops = root.join("operations").display(),
+        );
+        toml::from_str(&toml).expect("launcher test config should parse")
+    }
+
+    /// Create a task named `name` under `project`, mark it RUNNING (the state a
+    /// live resident is in), and return its path + id.
+    fn running_task(config: &config::Config, project: &Path, name: &str) -> (PathBuf, String) {
+        let task_path = task::create_task(config, name, project, Some("claude"), None, None)
+            .expect("task should be created");
+        let mut doc = task::load_task(&task_path).expect("task should load");
+        doc.set_status(task::TaskStatus::Running);
+        task::write_task(&doc).expect("task should write");
+        let id = doc.frontmatter.id.expect("created task has an id").to_string();
+        (task_path, id)
+    }
+
+    fn assert_task_untouched(task_path: &Path, project: &Path) {
+        let doc = task::load_task(task_path).expect("task should reload");
+        assert_eq!(
+            doc.frontmatter.status,
+            task::TaskStatus::Running,
+            "a refused run_subtask must not rewrite the task's status"
+        );
+        assert_eq!(
+            doc.frontmatter.project.as_deref(),
+            Some(project.to_str().unwrap()),
+            "a refused run_subtask must not re-point the task's project"
+        );
+        assert!(doc.frontmatter.mother_project.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_existing_refuses_self_spawn_without_touching_the_root_task() {
+        // #1623: the root (the orchestrator owning the broker) is not a detached
+        // child, so the live-handle guard never saw it: `run_subtask(<own id>)`
+        // flipped the RUNNING root to `ready` and wrote it back before any gate.
+        use orchestration::SubtaskLauncher;
+        let root = std::env::temp_dir().join(format!("varda-self-spawn-{}", uuid::Uuid::new_v4()));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let config = runnable_launcher_config(&root);
+        let (task_path, id) = running_task(&config, &project, "Orchestrator");
+        let spawn_state = orchestration::SharedSpawnState::new();
+        spawn_state.register_root(id.clone(), 0);
+        let mut launcher = VardaSubtaskLauncher {
+            config,
+            project_path: project.clone(),
+            fallback_agent: "claude".to_owned(),
+            spawn_state: spawn_state.clone(),
+            worker_registry: orchestration::WorkerRegistry::new(),
+        };
+
+        let err = launcher
+            .run_existing(
+                task_path.to_str().unwrap(),
+                &orchestration::SpawnGrant { child_depth: 1 },
+            )
+            .expect_err("the root must not run itself as a subtask");
+        assert!(err.to_string().contains("cannot run"), "{err:#}");
+        assert_task_untouched(&task_path, &project);
+        assert_eq!(spawn_state.handle_count(), 0, "nothing may be launched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_existing_refuses_a_resident_task_without_touching_it() {
+        use orchestration::SubtaskLauncher;
+        let root = std::env::temp_dir().join(format!("varda-resident-spawn-{}", uuid::Uuid::new_v4()));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let config = runnable_launcher_config(&root);
+        let (task_path, _id) = running_task(&config, &project, RESIDENT_TASK_NAME);
+        assert!(is_resident_task_path(&task_path));
+        let spawn_state = orchestration::SharedSpawnState::new();
+        let mut launcher = VardaSubtaskLauncher {
+            config,
+            project_path: project.clone(),
+            fallback_agent: "claude".to_owned(),
+            spawn_state: spawn_state.clone(),
+            worker_registry: orchestration::WorkerRegistry::new(),
+        };
+
+        let err = launcher
+            .run_existing(
+                task_path.to_str().unwrap(),
+                &orchestration::SpawnGrant { child_depth: 1 },
+            )
+            .expect_err("a resident task is never a subtask");
+        assert!(err.to_string().contains("resident"), "{err:#}");
+        assert_task_untouched(&task_path, &project);
+        assert_eq!(spawn_state.handle_count(), 0, "nothing may be launched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spawn_state_root_is_not_a_child() {
+        let state = orchestration::SharedSpawnState::new();
+        state.register_root("1", 0);
+        assert!(state.is_tree_root("1"));
+        assert!(!state.is_tree_root("2"), "an unknown id is not the root");
     }
 
     #[test]
