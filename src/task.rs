@@ -3213,6 +3213,7 @@ Body.
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -3275,6 +3276,7 @@ requires_user: false
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -3315,6 +3317,7 @@ requires_user: false
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -3356,6 +3359,7 @@ requires_user: false
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         }
     }
@@ -4025,6 +4029,7 @@ requires_user: false
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -4076,6 +4081,7 @@ requires_user: false
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 

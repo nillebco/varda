@@ -1758,6 +1758,7 @@ async fn transform_plan_to_json(config: &config::Config, plan_path: &Path) -> Re
         resume_command: None,
         orchestration_socket_path: None,
         orchestration_addr: None,
+        notification_outbox: None,
     };
     let result = client.run_task(request).await?;
     let json = extract_json_object(&result.recap)?;
@@ -6943,6 +6944,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         }
     }
@@ -7762,6 +7764,7 @@ planner_agent: codex
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         }
     }
@@ -8996,6 +8999,7 @@ deny_sandboxes = ["local"]
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         }
     }
@@ -9031,6 +9035,7 @@ deny_sandboxes = ["local"]
             resume_command: None,
             orchestration_socket_path: None,
             orchestration_addr: None,
+            notification_outbox: None,
         }
     }
 
@@ -9723,6 +9728,7 @@ deny_sandboxes = ["local"]
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -9777,6 +9783,7 @@ Do it.
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 

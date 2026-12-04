@@ -461,6 +461,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         }
     }
@@ -600,6 +601,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -716,6 +718,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -781,6 +784,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -863,6 +867,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
         let task = TaskDocument {
@@ -971,6 +976,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
         let task = TaskDocument {

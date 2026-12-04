@@ -1,5 +1,6 @@
 /target
 .varda-mcp/
+.varda-notify/
 fnox.toml
 # Rules travel with the code; runtime state and task definitions stay local.
 .varda/*

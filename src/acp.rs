@@ -447,6 +447,7 @@ impl AcpSubprocessClient {
         let mut command_builder = Command::new(&spec.program);
         command_builder
             .args(&spec.args)
+            .env_remove(crate::notify::OUTBOX_ENV)
             .envs(&spec.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -673,6 +674,7 @@ impl AcpSubprocessClient {
             let mut command_builder = Command::new(&interactive_cmd);
             command_builder
                 .args(&interactive_args)
+                .env_remove(crate::notify::OUTBOX_ENV)
                 .envs(env)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
@@ -753,6 +755,7 @@ impl AcpSubprocessClient {
             let mut command_builder = Command::new(&interactive_cmd);
             command_builder
                 .args(&interactive_args)
+                .env_remove(crate::notify::OUTBOX_ENV)
                 .envs(env)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
@@ -812,6 +815,7 @@ impl AcpSubprocessClient {
         let mut command_builder = Command::new(&command);
         command_builder
             .args(&args)
+            .env_remove(crate::notify::OUTBOX_ENV)
             .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1023,6 +1027,7 @@ impl AcpSubprocessClient {
         let mut command_builder = Command::new(&launch.program);
         command_builder
             .args(&launch.args)
+            .env_remove(crate::notify::OUTBOX_ENV)
             .envs(&launch.env)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -1206,6 +1211,7 @@ impl AcpSubprocessClient {
         let mut command_builder = Command::new(&launch.program);
         command_builder
             .args(&launch.args)
+            .env_remove(crate::notify::OUTBOX_ENV)
             .envs(&launch.env)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -2001,6 +2007,10 @@ fn env_for_request(
             .iter()
             .map(|(key, value)| (key.clone(), expand_env_value(value, request))),
     );
+    out.remove(crate::notify::OUTBOX_ENV);
+    if request.interactive && let Some(path) = request.notification_outbox.as_deref() {
+        out.insert(crate::notify::OUTBOX_ENV.to_owned(), path.display().to_string());
+    }
     // M8-transport: expose the per-session MCP broker to the sandboxed agent. A
     // `local`/`docker` guest reaches it through the bind-mounted Unix socket
     // (`VARDA_MCP_SOCKET`); an own-kernel microVM guest (microsandbox) cannot
@@ -2397,6 +2407,7 @@ mod tests {
                 resume_command: None,
                 orchestration_socket_path: None,
                 orchestration_addr: None,
+                notification_outbox: None,
             })
             .await
             .expect("subprocess should echo prompt");
@@ -2650,6 +2661,7 @@ mod tests {
             resume_command: None,
             orchestration_socket_path: None,
             orchestration_addr: None,
+            notification_outbox: None,
         }
     }
 
@@ -3228,6 +3240,7 @@ mod tests {
                 resume_command: None,
                 orchestration_socket_path: None,
                 orchestration_addr: None,
+                notification_outbox: None,
             })
             .await
             .expect("interpreter subprocess should run");
@@ -3309,6 +3322,7 @@ mod tests {
                 resume_command: None,
                 orchestration_socket_path: None,
                 orchestration_addr: None,
+                notification_outbox: None,
             })
             .await
             .expect("subprocess should run");
@@ -3386,6 +3400,7 @@ mod tests {
                 resume_command: None,
                 orchestration_socket_path: None,
                 orchestration_addr: None,
+                notification_outbox: None,
             })
             .await
             .expect_err("non-zero exit with empty stderr should still fail");
@@ -3463,6 +3478,7 @@ mod tests {
                 resume_command: None,
                 orchestration_socket_path: None,
                 orchestration_addr: None,
+                notification_outbox: None,
             })
             .await
             .expect("subprocess should run");
@@ -3512,6 +3528,7 @@ mod tests {
             resume_command: None,
             orchestration_socket_path: None,
             orchestration_addr: None,
+            notification_outbox: None,
         };
 
         let args = args_for_request(
@@ -3576,6 +3593,7 @@ mod tests {
             resume_command: None,
             orchestration_socket_path: None,
             orchestration_addr: None,
+            notification_outbox: None,
         };
 
         let args = args_for_request(
@@ -3999,6 +4017,7 @@ mod tests {
             resume_command: None,
             orchestration_socket_path: None,
             orchestration_addr: None,
+            notification_outbox: None,
         }
     }
 

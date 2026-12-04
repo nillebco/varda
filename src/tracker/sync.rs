@@ -766,6 +766,7 @@ mod tests {
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: vec![tracker.clone()],
         };
         (root, config, tracker)

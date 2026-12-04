@@ -61,6 +61,9 @@ was a step only the human could do on the host:
    cancel tears down the box and marks the task failed with a reason.
 7. **`request_user(question)`.** Sets the task `needs_user`, sends a notification
    (`notify.rs`), and returns when the human answers (`varda task resume`) or a timeout passes.
+   Reuse task 1592's host delivery backend in `src/notify.rs` for the
+   notification record, desktop alert, and configured command. The broker
+   supplies the question and session context directly to the host.
 
 ## Verify
 

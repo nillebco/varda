@@ -277,6 +277,8 @@ pub struct Config {
     pub roles: BTreeMap<String, RoleConfig>,
     #[serde(default)]
     pub git: GitConfig,
+    #[serde(default, skip_serializing_if = "NotifyConfig::is_empty")]
+    pub notify: NotifyConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sandboxes: BTreeMap<String, SandboxConfig>,
     /// Credential-injector secret catalog (`[secrets.NAME]`): host resolvers,
@@ -313,6 +315,19 @@ pub struct Config {
     /// Validated at load by [`validate_trackers`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trackers: Vec<TrackerConfig>,
+}
+
+/// Host-only delivery settings for interactive notifications.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotifyConfig {
+    #[serde(default)]
+    pub command: Vec<String>,
+}
+
+impl NotifyConfig {
+    fn is_empty(&self) -> bool {
+        self.command.is_empty()
+    }
 }
 
 /// One entry in `Config::include`: either a bare path string, or a
