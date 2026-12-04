@@ -116,8 +116,18 @@ running box still uses is never pruned). Each entry holds two read-only bind mou
   `.cargo/config.toml` still merges on top.
 
 The box also gets `CARGO_NET_OFFLINE=true` and `VARDA_CARGO_VENDOR=<lockfile sha256>`.
-`cargo_vendor` is refused for `local` and for sandboxes declared by a less-trusted include
-fragment (it runs `cargo` on the host).
+`cargo_vendor` is central-config only: it is refused for `local`, for sandboxes declared by a
+less-trusted include fragment, and for a repo-committed inline `.varda` `[sandbox]` (it runs
+`cargo` on the host, so a repo must not be able to opt into it).
+
+**Trust boundary.** Enabling `cargo_vendor` is an operator decision to run `cargo vendor` on the
+host against the manifests of every project routed to that sandbox. `cargo vendor` never runs
+build scripts or proc macros, and it is invoked from inside the host-owned cache dir so a
+project's `.cargo/config.toml`/`rust-toolchain.toml` cannot choose what executes on the host. It
+does, however, resolve the project's manifest: path dependencies are copied into the vendor tree
+(and so mounted into the box), and git dependencies are fetched with the host user's git
+credentials. Only enable it for sandboxes whose projects you trust to that degree; a symlinked
+`Cargo.lock`/`Cargo.toml` or a path/git dep pointing outside the project can read host paths.
 
 **A failed vendor step is loud, never silent.** If `cargo vendor` fails (no network, a bad
 lockfile, `cargo` not on varda's `PATH`, timeout), Varda prints an `ERROR:` line, appends it to
