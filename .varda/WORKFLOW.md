@@ -127,6 +127,9 @@ is read-only in the box, and the resident must not build):
   appends to its brief, written through to the repo definition. Use it instead
   of asking the human to re-pin; a sandbox outside the orchestration policy (or
   `local`) is refused.
+- `verify_subtask(subtask_id)` runs the route's `verify` (build + tests) on the
+  host in the worker's checkout and returns the exit code and an output tail.
+  Use it to check a worker's change; never build in your own box.
 
 1. Prioritize the backlog into the next wave, selecting tasks whose expected
    file footprints are disjoint enough to parallelize. Discover work via the

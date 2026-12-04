@@ -6,8 +6,10 @@
 //! make it self-report failures that do not reproduce on the host either. The
 //! host is the authority; the box is not.
 
+use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -75,6 +77,115 @@ pub fn run_verification(project_path: &Path, commands: &[String]) -> Result<Veri
     Ok(VerificationOutcome::Passed {
         commands: commands.to_vec(),
     })
+}
+
+/// Result of [`run_verification_bounded`]: how the sequence ended, with the
+/// tail of the combined output of the command that ended it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedVerification {
+    /// Commands started, in order (the last one is the one that ended the run).
+    pub commands_run: Vec<String>,
+    /// Exit code of the last command run. `None` when it timed out or was
+    /// killed by a signal.
+    pub exit_code: Option<i32>,
+    /// The shared deadline passed and the last command was killed.
+    pub timed_out: bool,
+    /// Last `tail_lines` lines of the last command's combined stdout+stderr.
+    pub output_tail: String,
+}
+
+impl BoundedVerification {
+    pub fn passed(&self) -> bool {
+        !self.timed_out && self.exit_code == Some(0)
+    }
+}
+
+/// [`run_verification`] under one shared `timeout` (task #1580): a hung build
+/// or test is killed (its whole process group on Unix) instead of wedging the
+/// caller. Output goes to a temp file rather than pipes, so a grandchild that
+/// keeps a pipe open cannot outlive the deadline either. Stops at the first
+/// failing command; `commands` must be non-empty.
+pub fn run_verification_bounded(
+    project_path: &Path,
+    commands: &[String],
+    timeout: Duration,
+    tail_lines: usize,
+) -> Result<BoundedVerification> {
+    anyhow::ensure!(!commands.is_empty(), "no verification commands to run");
+    let deadline = Instant::now() + timeout;
+    let mut commands_run = Vec::new();
+    let mut last = None;
+    for command_line in commands {
+        commands_run.push(command_line.clone());
+        let log_path = std::env::temp_dir().join(format!(
+            "varda-verify-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let log = fs::File::create(&log_path)
+            .with_context(|| format!("failed to create {}", log_path.display()))?;
+        let mut command = shell_command(command_line);
+        command
+            .current_dir(project_path)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let spawned = command.spawn().with_context(|| {
+            format!(
+                "failed to run verification command `{command_line}` in {}",
+                project_path.display()
+            )
+        });
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = fs::remove_file(&log_path);
+                return Err(error);
+            }
+        };
+        let (exit_code, timed_out) = loop {
+            if let Some(status) = child.try_wait()? {
+                break (status.code(), false);
+            }
+            if Instant::now() >= deadline {
+                #[cfg(unix)]
+                // SAFETY: the child leads its own process group (`process_group(0)`)
+                // and is not yet reaped, so the id cannot name another group.
+                unsafe {
+                    libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                break (None, true);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let output = fs::read(&log_path).unwrap_or_default();
+        let _ = fs::remove_file(&log_path);
+        let result = BoundedVerification {
+            commands_run: commands_run.clone(),
+            exit_code,
+            timed_out,
+            output_tail: tail_lines_of(&String::from_utf8_lossy(&output), tail_lines),
+        };
+        let passed = result.passed();
+        last = Some(result);
+        if !passed {
+            break;
+        }
+    }
+    Ok(last.expect("commands is non-empty"))
+}
+
+/// The last `lines` lines of `text`.
+pub fn tail_lines_of(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
 }
 
 #[cfg(test)]
@@ -171,6 +282,71 @@ mod tests {
             matches!(outcome, VerificationOutcome::Failed { .. }),
             "expected the gate to refuse a manifest with no targets, got {outcome:?}"
         );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bounded_run_reports_exit_code_and_tail_and_stops_at_first_failure() {
+        let dir = tempdir().join("bounded-fail");
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("should-not-exist");
+        let result = run_verification_bounded(
+            &dir,
+            &[
+                "echo one; echo two 1>&2; echo three; exit 3".to_owned(),
+                format!("touch {}", marker.display()),
+            ],
+            Duration::from_secs(30),
+            2,
+        )
+        .unwrap();
+        assert_eq!(result.exit_code, Some(3));
+        assert!(!result.timed_out);
+        assert!(!result.passed());
+        assert_eq!(result.commands_run.len(), 1);
+        assert_eq!(result.output_tail.lines().count(), 2, "{}", result.output_tail);
+        assert!(result.output_tail.ends_with("three"), "{}", result.output_tail);
+        assert!(!marker.exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bounded_run_passes_when_every_command_succeeds() {
+        let dir = tempdir().join("bounded-pass");
+        fs::create_dir_all(&dir).unwrap();
+        let result = run_verification_bounded(
+            &dir,
+            &["true".to_owned(), "echo ok".to_owned()],
+            Duration::from_secs(30),
+            10,
+        )
+        .unwrap();
+        assert!(result.passed());
+        assert_eq!(result.commands_run, ["true", "echo ok"]);
+        assert_eq!(result.output_tail, "ok");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_run_kills_a_hung_command_and_its_children_at_the_deadline() {
+        let dir = tempdir().join("bounded-hang");
+        fs::create_dir_all(&dir).unwrap();
+        let started = Instant::now();
+        // The background `sleep` would keep a pipe open past the leader's death;
+        // the file-backed output and the process-group kill must not wait for it.
+        let result = run_verification_bounded(
+            &dir,
+            &["echo started; sleep 30 & sleep 30".to_owned()],
+            Duration::from_millis(500),
+            10,
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(result.timed_out);
+        assert_eq!(result.exit_code, None);
+        assert!(!result.passed());
+        assert_eq!(result.output_tail, "started");
         fs::remove_dir_all(&dir).ok();
     }
 }

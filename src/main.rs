@@ -2569,6 +2569,85 @@ impl orchestration::TaskControlPlane for VardaTaskControlPlane {
     }
 }
 
+/// Host half of the resident's per-subtask tools (`verify_subtask`, ...). Every
+/// method resolves the id ONLY within the caller's own project (the same
+/// `task::list_tasks` scoping as [`VardaTaskControlPlane`]), so a real id from
+/// another project reads as not found.
+#[derive(Clone)]
+pub struct VardaSubtaskHost {
+    config: config::Config,
+}
+
+impl VardaSubtaskHost {
+    pub fn new(config: config::Config) -> Self {
+        Self { config }
+    }
+
+    /// The task `id` in `project`, loaded with its definition overlaid.
+    fn task_in_project(&self, project: &Path, id: &str) -> Result<task::TaskDocument, String> {
+        let num = id
+            .parse::<u64>()
+            .map_err(|_| format!("subtask id '{id}' is not a numeric task id"))?;
+        let summary = VardaTaskControlPlane::new(self.config.clone())
+            .find(project, num)
+            .ok_or_else(|| format!("task '{id}' not found in this project"))?;
+        task::load_task(&summary.path).map_err(|error| format!("failed to load task '{id}': {error:#}"))
+    }
+}
+
+impl orchestration::SubtaskHost for VardaSubtaskHost {
+    /// Run the matched route's `verify` commands in the subtask's checkout
+    /// (`project`, its worktree for an isolated worker; the route is matched on
+    /// the mother via `policy_project`). Refuses when the route has no `verify`,
+    /// and when the route comes from an included fragment: a broker call must not
+    /// run commands on the host that the central config never declared.
+    fn verify(
+        &self,
+        project: &Path,
+        id: &str,
+        timeout: Duration,
+        tail_lines: usize,
+    ) -> Result<orchestration::VerifyReport, String> {
+        let doc = self.task_in_project(project, id)?;
+        let policy_project = doc
+            .frontmatter
+            .policy_project()
+            .ok_or_else(|| format!("task '{id}' has no project"))?;
+        let route = routing::find_route_public(&self.config, Path::new(policy_project))
+            .map_err(|error| format!("verify_subtask: {error:#}"))?;
+        if route.verify.is_empty() {
+            return Err(format!(
+                "verify_subtask: no `verify` command is configured for the route ({}) of task \
+                 '{id}'; ask the operator to add one",
+                route.glob
+            ));
+        }
+        if route.untrusted {
+            return Err(format!(
+                "verify_subtask: the route ({}) of task '{id}' comes from an included fragment; \
+                 only centrally configured `verify` commands run on the host",
+                route.glob
+            ));
+        }
+        let checkout = doc
+            .frontmatter
+            .project
+            .as_deref()
+            .map(Path::new)
+            .filter(|path| path.is_dir())
+            .ok_or_else(|| format!("verify_subtask: task '{id}' has no checkout on this host"))?;
+        let result = verify::run_verification_bounded(checkout, &route.verify, timeout, tail_lines)
+            .map_err(|error| format!("verify_subtask: {error:#}"))?;
+        Ok(orchestration::VerifyReport {
+            passed: result.passed(),
+            exit_code: result.exit_code,
+            timed_out: result.timed_out,
+            commands_run: result.commands_run,
+            output_tail: result.output_tail,
+        })
+    }
+}
+
 /// `body` with `addendum` appended under an `## Addendum` heading, so a reader
 /// of the definition can tell what the orchestrator added after the fact.
 fn append_body_addendum(body: &str, addendum: &str) -> String {
@@ -2710,7 +2789,9 @@ impl<C: AgentClient> AgentClient for OrchestratedAgentClient<C> {
             .with_task_control_plane(
                 VardaTaskControlPlane::new(self.config.clone()),
                 self.project_path.clone(),
-            ),
+            )
+            // Host tools on one subtask (verify, ...), scoped to the same project.
+            .with_subtask_host(VardaSubtaskHost::new(self.config.clone())),
         );
         // Transport selection by primitive. Own-kernel microVMs (microsandbox)
         // share the project tree over virtio-fs, which exposes the socket FILE but
@@ -7255,6 +7336,71 @@ mod tests {
         assert!(err.contains("running"), "{err}");
         let state = task::load_task(&written[0]).unwrap();
         assert_eq!(state.frontmatter.sandbox.as_deref(), Some("worker"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Fixture for `VardaSubtaskHost`: a project with task 7 whose checkout is
+    /// the project itself, matched by a route with `verify`.
+    fn subtask_host_fixture(
+        label: &str,
+        verify: Vec<String>,
+        untrusted: bool,
+    ) -> (PathBuf, PathBuf, config::Config) {
+        let (root, project, _definition, mut config) = update_task_fixture(label);
+        // Give the repo-only definition a state file with a checkout `project`.
+        let definition = project.join(".varda/tasks/7-update.md");
+        task::update_task_fields(&config, &definition, None, |_| Ok(())).unwrap();
+        config.routes.push(config::Route {
+            glob: format!("{}/**", root.canonicalize().unwrap().display()),
+            agents: vec!["claude-worker".to_owned()],
+            sandbox: None,
+            mounts: Vec::new(),
+            env: Default::default(),
+            orchestration: None,
+            verify,
+            untrusted,
+        });
+        (root, project, config)
+    }
+
+    #[test]
+    fn verify_subtask_runs_the_route_verify_in_the_checkout_on_the_host() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = subtask_host_fixture(
+            "verify",
+            vec!["test -d .varda".to_owned(), "echo built; exit 4".to_owned()],
+            false,
+        );
+        let host = VardaSubtaskHost::new(config);
+        let report = host.verify(&project, "7", Duration::from_secs(30), 5).unwrap();
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, Some(4));
+        assert_eq!(report.commands_run.len(), 2, "ran in the checkout: {report:?}");
+        assert_eq!(report.output_tail, "built");
+        // Another project's id never resolves.
+        let err = host
+            .verify(&root.join("elsewhere"), "7", Duration::from_secs(30), 5)
+            .unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn verify_subtask_refuses_missing_or_fragment_verify() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = subtask_host_fixture("verify-none", vec![], false);
+        let err = VardaSubtaskHost::new(config)
+            .verify(&project, "7", Duration::from_secs(30), 5)
+            .unwrap_err();
+        assert!(err.contains("no `verify`"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+
+        let (root, project, config) =
+            subtask_host_fixture("verify-frag", vec!["true".to_owned()], true);
+        let err = VardaSubtaskHost::new(config)
+            .verify(&project, "7", Duration::from_secs(30), 5)
+            .unwrap_err();
+        assert!(err.contains("fragment"), "{err}");
         std::fs::remove_dir_all(&root).ok();
     }
 
