@@ -274,6 +274,14 @@ Behavior:
   untouched. If publishing operations state fails after the definition was
   saved, the error identifies the saved definition and the command can be
   retried.
+- `varda task update <TASK> --set-secrets A,B` / `--add-secret` /
+  `--remove-secret` and `--set-egress h1,h2` / `--add-egress` /
+  `--remove-egress` edit `secrets:` and `egress:` the same way (definition
+  first, then state, under the task lock). `--set-X ''` clears the list. The
+  edit is refused unless the task's next launch would accept it: every secret
+  must be in the effective catalog of the task's sandbox, egress entries
+  follow the `task add --egress` rules, and a resident task must pass the
+  resident gate (no secrets). These flags apply to one named task.
 - `--set-agent` and `task add --agent` without `--interactive` reject bare
   shells and supported interactive CLIs without headless `args`. An ACP
   subprocess that accepts the brief on stdin can run with zero arguments.

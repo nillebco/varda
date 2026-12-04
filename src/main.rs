@@ -374,6 +374,32 @@ enum TaskCommand {
         /// `.varda/tasks/` definition when one exists (the definition wins at dispatch).
         #[arg(long, value_name = "AGENT")]
         set_agent: Option<String>,
+        /// Replace the task's credential-injector secret selection
+        /// (`bounds.secrets`) with these comma-separated NAMES; `''` clears it.
+        /// Every resulting name must be in the effective catalog of the task's
+        /// sandbox (as a launch checks). Written through to the repo-local
+        /// definition when one exists. Needs a single task.
+        #[arg(long, value_name = "NAMES")]
+        set_secrets: Option<String>,
+        /// Add secret NAMES (comma-separated or repeated) to the selection.
+        #[arg(long, value_name = "NAMES")]
+        add_secret: Vec<String>,
+        /// Drop secret NAMES (comma-separated or repeated) from the selection;
+        /// a name that is not selected is ignored.
+        #[arg(long, value_name = "NAMES")]
+        remove_secret: Vec<String>,
+        /// Replace the task's extra egress hosts (`bounds.egress`) with these
+        /// comma-separated exact hosts (`host` or `host:port`); `''` clears them.
+        /// Same rules as `task add --egress`; a resident task is held to the
+        /// resident gate. Written through to the definition. Needs a single task.
+        #[arg(long, value_name = "HOSTS")]
+        set_egress: Option<String>,
+        /// Add egress hosts (comma-separated or repeated).
+        #[arg(long, value_name = "HOSTS")]
+        add_egress: Vec<String>,
+        /// Drop egress hosts (comma-separated or repeated); case-insensitive.
+        #[arg(long, value_name = "HOSTS")]
+        remove_egress: Vec<String>,
         /// Only update tasks with this status (repeatable for OR logic).
         #[arg(long, value_name = "STATUS")]
         filter_status: Vec<String>,
@@ -962,6 +988,7 @@ async fn run_cli() -> Result<()> {
                     Some(&task),
                     Some(&status),
                     None,
+                    &LaunchListEdits::default(),
                     &[],
                     None,
                     None,
@@ -989,16 +1016,27 @@ async fn run_cli() -> Result<()> {
                 task,
                 set_status,
                 set_agent,
+                set_secrets,
+                add_secret,
+                remove_secret,
+                set_egress,
+                add_egress,
+                remove_egress,
                 filter_status,
                 filter_agent,
                 project,
                 all,
                 yes,
             } => {
+                let lists = LaunchListEdits {
+                    secrets: ListEdit::from_args(set_secrets.as_deref(), &add_secret, &remove_secret),
+                    egress: ListEdit::from_args(set_egress.as_deref(), &add_egress, &remove_egress),
+                };
                 update_tasks_command(
                     task.as_deref(),
                     set_status.as_deref(),
                     set_agent.as_deref(),
+                    &lists,
                     &filter_status,
                     filter_agent.as_deref(),
                     project.as_deref(),
@@ -7364,18 +7402,177 @@ fn repin_task_sandbox(
     Ok(fm.sandbox.replace(name.to_owned()))
 }
 
+/// One list edit of `varda task update` (task #1628): `--set-X` replaces the
+/// list (an empty value clears it), then `--add-X` appends, then `--remove-X`
+/// drops. Values are comma-separated; repeated flags accumulate.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ListEdit {
+    set: Option<Vec<String>>,
+    add: Vec<String>,
+    remove: Vec<String>,
+}
+
+impl ListEdit {
+    fn from_args(set: Option<&str>, add: &[String], remove: &[String]) -> Self {
+        fn split<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+            values
+                .into_iter()
+                .flat_map(|value| value.split(','))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        }
+        Self {
+            set: set.map(|set| split([set])),
+            add: split(add.iter().map(String::as_str)),
+            remove: split(remove.iter().map(String::as_str)),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.set.is_none() && self.add.is_empty() && self.remove.is_empty()
+    }
+
+    /// The edited list; `same` decides when two entries are one (order kept,
+    /// duplicates dropped). A value both added and removed is refused.
+    fn apply(&self, current: &[String], same: impl Fn(&str, &str) -> bool) -> Result<Vec<String>> {
+        if let Some(both) = self
+            .add
+            .iter()
+            .find(|add| self.remove.iter().any(|remove| same(add, remove)))
+        {
+            anyhow::bail!("'{both}' is both added and removed");
+        }
+        let mut out: Vec<String> = Vec::new();
+        for value in self.set.as_deref().unwrap_or(current).iter().chain(&self.add) {
+            if !out.iter().any(|kept| same(kept, value)) {
+                out.push(value.clone());
+            }
+        }
+        out.retain(|value| !self.remove.iter().any(|remove| same(value, remove)));
+        Ok(out)
+    }
+
+    fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(set) = &self.set {
+            parts.push(format!("= [{}]", set.join(",")));
+        }
+        if !self.add.is_empty() {
+            parts.push(format!("+ {}", self.add.join(",")));
+        }
+        if !self.remove.is_empty() {
+            parts.push(format!("- {}", self.remove.join(",")));
+        }
+        parts.join(" ")
+    }
+}
+
+/// The `bounds.secrets` / `bounds.egress` edits of one `varda task update`.
+#[derive(Debug, Default, Clone)]
+struct LaunchListEdits {
+    secrets: ListEdit,
+    egress: ListEdit,
+}
+
+impl LaunchListEdits {
+    fn is_empty(&self) -> bool {
+        self.secrets.is_empty() && self.egress.is_empty()
+    }
+
+    /// The definition-owned fields these edits write through.
+    fn fields(&self) -> Vec<task::RoutingField> {
+        let mut fields = Vec::new();
+        if !self.secrets.is_empty() {
+            fields.push(task::RoutingField::Secrets);
+        }
+        if !self.egress.is_empty() {
+            fields.push(task::RoutingField::Egress);
+        }
+        fields
+    }
+
+    /// Apply the edits to the EFFECTIVE document `doc` (definition fields
+    /// synced) and refuse a result the task's next launch would refuse: the
+    /// egress hosts follow `--egress`'s rules ([`validate_egress_override`]),
+    /// every secret must be in the effective catalog of the task's sandbox
+    /// (operator grant included, as at dispatch), and a RESIDENT task is held
+    /// to the resident gate, which refuses any secret or a policy-widening
+    /// launch (#1607). The check is the dispatch's own planning
+    /// ([`plan_resume_launch`]), so the CLI cannot write what dispatch refuses.
+    fn apply(&self, config: &config::Config, doc: &mut task::TaskDocument) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let bounds = &mut doc.frontmatter.bounds;
+        if !self.egress.is_empty() {
+            let edited = self
+                .egress
+                .apply(&bounds.egress, |a, b| a.eq_ignore_ascii_case(b))?;
+            validate_egress_override(&edited)?;
+            bounds.egress = edited;
+        }
+        if !self.secrets.is_empty() {
+            bounds.secrets = self.secrets.apply(&bounds.secrets, |a, b| a == b)?;
+        }
+        let path = doc.path.clone();
+        plan_resume_launch(config, &path, doc).map(drop).context(
+            "refused: the task's next launch would not accept this secrets/egress selection",
+        )
+    }
+}
+
+/// One task of `varda task update`, under the task lock: status, assignee and
+/// the secrets/egress lists, with every DEFINITION-owned field written through
+/// to the repo-local definition when one exists. Returns the paths written
+/// (state first) and the resulting `(secrets, egress)`.
+fn update_one_task(
+    config: &config::Config,
+    path: &Path,
+    new_status: Option<task::TaskStatus>,
+    set_agent: Option<&str>,
+    lists: &LaunchListEdits,
+) -> Result<(Vec<PathBuf>, (Vec<String>, Vec<String>))> {
+    let mut fields: Vec<task::RoutingField> =
+        set_agent.map(|_| task::RoutingField::Assignee).into_iter().collect();
+    fields.extend(lists.fields());
+    let mut selection = Default::default();
+    let written = task::update_task_definition_fields(config, path, &fields, false, |doc| {
+        if let Some(status) = new_status {
+            doc.set_status(status);
+        }
+        if let Some(agent) = set_agent {
+            doc.set_assignee(agent);
+        }
+        lists.apply(config, doc)?;
+        selection = (
+            doc.frontmatter.bounds.secrets.clone(),
+            doc.frontmatter.bounds.egress.clone(),
+        );
+        Ok(())
+    })?;
+    Ok((written, selection))
+}
+
 fn update_tasks_command(
     task_ref: Option<&Path>,
     set_status: Option<&str>,
     set_agent: Option<&str>,
+    lists: &LaunchListEdits,
     filter_status: &[String],
     filter_agent: Option<&str>,
     project: Option<&Path>,
     all: bool,
     yes: bool,
 ) -> Result<()> {
-    if set_status.is_none() && set_agent.is_none() {
-        anyhow::bail!("nothing to update: specify --set-status and/or --set-agent");
+    if set_status.is_none() && set_agent.is_none() && lists.is_empty() {
+        anyhow::bail!(
+            "nothing to update: specify --set-status, --set-agent, or a secrets/egress edit"
+        );
+    }
+    if !lists.is_empty() && task_ref.is_none() {
+        anyhow::bail!("secrets/egress edits apply to one task: name it (`varda task update <id> ...`)");
     }
 
     let new_status: Option<task::TaskStatus> = set_status.map(|s| s.parse()).transpose()?;
@@ -7388,7 +7585,7 @@ fn update_tasks_command(
     // Validating an agent pin needs the MERGED agent set (include fragments
     // may define agents), so the --set-agent path resolves includes; the
     // status-only path keeps the plain central load it always had.
-    let config = if set_agent.is_some() {
+    let config = if set_agent.is_some() || !lists.is_empty() {
         config::resolve_config_for_task_update(&config_path)?
     } else {
         config::load_config(&config_path)?
@@ -7444,6 +7641,12 @@ fn update_tasks_command(
         if let Some(a) = set_agent {
             println!("  set agent  → {a}");
         }
+        if !lists.secrets.is_empty() {
+            println!("  secrets    {}", lists.secrets.describe());
+        }
+        if !lists.egress.is_empty() {
+            println!("  egress     {}", lists.egress.describe());
+        }
         if !prompt_yes_no("Proceed?", true)? {
             println!("aborted");
             return Ok(());
@@ -7452,16 +7655,23 @@ fn update_tasks_command(
 
     let mut state_paths = Vec::new();
     for path in &task_paths {
-        let field = set_agent.map(|_| task::RoutingField::Assignee);
-        let (written, _) = task::update_task_fields(&config, path, field, |doc| {
-            if let Some(status) = new_status {
-                doc.set_status(status);
+        let (written, (secrets, egress)) =
+            update_one_task(&config, path, new_status, set_agent, lists)?;
+        {
+            let show = |list: &[String]| {
+                if list.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    list.join(",")
+                }
+            };
+            if !lists.secrets.is_empty() {
+                println!("secrets: {}", show(&secrets));
             }
-            if let Some(agent) = set_agent {
-                doc.set_assignee(agent);
+            if !lists.egress.is_empty() {
+                println!("egress: {}", show(&egress));
             }
-            Ok(())
-        })?;
+        }
         println!("updated {}", written[0].display());
         if let Some(definition) = written.get(1) {
             println!("updated definition {}", definition.display());
@@ -8152,6 +8362,172 @@ mod tests {
         let state = task::load_task(&written[0]).unwrap();
         assert_eq!(state.frontmatter.operator_secret_sandbox, None);
         assert_eq!(state.sandbox_selection(&config), Some(("worker", false)));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Fixture for `varda task update --set-secrets/--set-egress` (task #1628):
+    /// [`update_task_fixture`] plus a route over the project and a central
+    /// `GH` secret, with the definition carrying a block-list `egress`.
+    fn lists_fixture(label: &str) -> (PathBuf, PathBuf, PathBuf, config::Config) {
+        let (root, project, definition, mut config) = update_task_fixture(label);
+        std::fs::write(
+            &definition,
+            "---\nid: 7\nassignee: claude-worker\nsandbox: worker\negress:\n- old.example.com\n---\n\n# Update\n\nDo X.\n",
+        )
+        .unwrap();
+        config.routes.push(config::Route {
+            glob: format!("{}/**", root.canonicalize().unwrap().display()),
+            agents: vec!["claude-worker".to_owned()],
+            sandbox: None,
+            mounts: Vec::new(),
+            env: Default::default(),
+            orchestration: None,
+            verify: Vec::new(),
+            untrusted: false,
+        });
+        config.secrets.insert(
+            "GH".to_owned(),
+            toml::from_str("fnox = \"GH_TOKEN\"\nhosts = [\"api.github.com\"]\n").unwrap(),
+        );
+        (root, project, definition, config)
+    }
+
+    fn lists(secrets: ListEdit, egress: ListEdit) -> LaunchListEdits {
+        LaunchListEdits { secrets, egress }
+    }
+
+    #[test]
+    fn list_edit_sets_adds_and_removes() {
+        let edit = ListEdit::from_args(Some("a, b,,c"), &["d,a".to_owned()], &["b".to_owned()]);
+        let same = |x: &str, y: &str| x == y;
+        assert_eq!(edit.apply(&["z".to_owned()], same).unwrap(), ["a", "c", "d"]);
+        let clear = ListEdit::from_args(Some(""), &[], &[]);
+        assert!(!clear.is_empty());
+        assert!(clear.apply(&["z".to_owned()], same).unwrap().is_empty());
+        let add_only = ListEdit::from_args(None, &["Z".to_owned()], &[]);
+        let ci = |x: &str, y: &str| x.eq_ignore_ascii_case(y);
+        assert_eq!(add_only.apply(&["z".to_owned()], ci).unwrap(), ["z"]);
+        let both = ListEdit::from_args(None, &["a".to_owned()], &["a".to_owned()]);
+        assert!(both.apply(&[], same).is_err());
+    }
+
+    #[test]
+    fn task_update_lists_write_through_to_definition_and_state() {
+        let (root, _project, definition, config) = lists_fixture("lists");
+        let edits = lists(
+            ListEdit::from_args(None, &["GH".to_owned()], &[]),
+            ListEdit::from_args(None, &["api.example.com".to_owned()], &["old.example.com".to_owned()]),
+        );
+        let (written, (secrets, egress)) =
+            update_one_task(&config, &definition, None, None, &edits).expect("update should land");
+        assert_eq!(secrets, ["GH"]);
+        assert_eq!(egress, ["api.example.com"]);
+        assert_eq!(written.len(), 2, "{written:?}");
+        assert_eq!(written[1], definition);
+
+        let text = std::fs::read_to_string(&definition).unwrap();
+        assert!(text.contains("egress:\n- api.example.com\n"), "{text}");
+        assert!(text.contains("secrets:\n- GH\n"), "{text}");
+        assert!(!text.contains("old.example.com"), "{text}");
+        assert!(text.contains("assignee: claude-worker\n"), "{text}");
+        assert!(text.ends_with("# Update\n\nDo X.\n"), "{text}");
+
+        // The operations copy carries the same lists, and the dispatch sync
+        // (definition wins) keeps them: nothing reverts on the next run.
+        let mut state = task::load_task(&written[0]).unwrap();
+        assert_eq!(state.frontmatter.bounds.secrets, ["GH"]);
+        assert_eq!(state.frontmatter.bounds.egress, ["api.example.com"]);
+        task::sync_definition_fields_from_repo(&mut state).unwrap();
+        assert_eq!(state.frontmatter.bounds.secrets, ["GH"]);
+        assert_eq!(state.frontmatter.bounds.egress, ["api.example.com"]);
+
+        // Clearing drops the keys from both files.
+        let clear = lists(
+            ListEdit::from_args(Some(""), &[], &[]),
+            ListEdit::from_args(Some(""), &[], &[]),
+        );
+        update_one_task(&config, &definition, None, None, &clear).unwrap();
+        let text = std::fs::read_to_string(&definition).unwrap();
+        assert!(!text.contains("egress") && !text.contains("secrets"), "{text}");
+        let state = task::load_task(&written[0]).unwrap();
+        assert!(state.frontmatter.bounds.secrets.is_empty());
+        assert!(state.frontmatter.bounds.egress.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn task_update_refuses_a_secret_outside_the_effective_catalog() {
+        let (root, _project, definition, config) = lists_fixture("unknown");
+        let before = std::fs::read_to_string(&definition).unwrap();
+        let edits = lists(ListEdit::from_args(Some("NOPE"), &[], &[]), ListEdit::default());
+        let error = update_one_task(&config, &definition, None, None, &edits).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not configured in its effective catalog"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&definition).unwrap(), before);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn task_update_refuses_an_invalid_egress_host() {
+        let (root, _project, definition, config) = lists_fixture("badhost");
+        let before = std::fs::read_to_string(&definition).unwrap();
+        for bad in ["https://evil.example.com", "*.example.com", "a.example.com/path"] {
+            let edits = lists(ListEdit::default(), ListEdit::from_args(None, &[bad.to_owned()], &[]));
+            let error = update_one_task(&config, &definition, None, None, &edits).unwrap_err();
+            assert!(format!("{error:#}").contains("invalid --egress host"), "{error:#}");
+        }
+        assert_eq!(std::fs::read_to_string(&definition).unwrap(), before);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn task_update_without_a_definition_updates_state_only() {
+        let (root, project, _definition, config) = lists_fixture("nodef");
+        // A task file outside any `.varda/tasks` store, for a project without a
+        // definition for id 8.
+        let state = root.join("8-plain.md");
+        std::fs::write(
+            &state,
+            format!(
+                "---\nid: 8\nstatus: ready\nproject: {}\nassignee: claude-worker\n---\n\n# Plain\n",
+                project.display()
+            ),
+        )
+        .unwrap();
+        let edits = lists(
+            ListEdit::from_args(Some("GH"), &[], &[]),
+            ListEdit::from_args(Some("api.example.com"), &[], &[]),
+        );
+        let (written, _) = update_one_task(&config, &state, None, None, &edits).unwrap();
+        assert_eq!(written, [state.clone()]);
+        let doc = task::load_task(&state).unwrap();
+        assert_eq!(doc.frontmatter.bounds.secrets, ["GH"]);
+        assert_eq!(doc.frontmatter.bounds.egress, ["api.example.com"]);
+        let store = project.join(".varda/tasks");
+        let names: Vec<_> = std::fs::read_dir(&store).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, [std::ffi::OsString::from("7-update.md")]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn task_update_holds_a_resident_task_to_the_resident_gate() {
+        let (root, project, _definition, config) = lists_fixture("resident");
+        let state = root.join(format!("9-{RESIDENT_TASK_NAME}.md"));
+        std::fs::write(
+            &state,
+            format!(
+                "---\nid: 9\nstatus: ready\nproject: {}\nassignee: claude-worker\n---\n\n# Resident\n",
+                project.display()
+            ),
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(&state).unwrap();
+        let edits = lists(ListEdit::from_args(None, &["GH".to_owned()], &[]), ListEdit::default());
+        let error = update_one_task(&config, &state, None, None, &edits).unwrap_err();
+        assert!(format!("{error:#}").contains("resident launch selects credential-injector secrets (GH)"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), before);
         std::fs::remove_dir_all(&root).ok();
     }
 
