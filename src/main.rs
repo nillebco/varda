@@ -6481,6 +6481,18 @@ credential in the box. If the host wired the `git` sidecar (you have `git_push` 
 WORKFLOW.md step 5b says; otherwise pushing back out is a separate, human-gated step \
 performed on the host. Merging into `main` is always a human decision. \
 Stop and signal `needs_user` when the workflow calls for a human decision.
+
+Everything above is the standing brief. The two sections below are REPLACED, never \
+appended to (WORKFLOW.md, \"The resident brief\"): keep `## Current state` current \
+with `update_task` `section`; one-shot operator decisions arrive via `.varda/INBOX.md`.
+
+## Current state
+
+No state recorded yet.
+
+## Current instructions
+
+None.
 ";
 
 /// Ensure the resident task at `task_path` is runnable before `run_task_command`
