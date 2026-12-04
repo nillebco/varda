@@ -21,7 +21,7 @@ use crate::config::{
 
 pub(crate) mod credential_proxy;
 pub mod egress_proxy;
-use credential_proxy::{CredentialConfig, CredentialProxy, Reach};
+use credential_proxy::{CredentialConfig, CredentialProxy, Launch, Reach};
 pub mod processcontainer;
 pub mod pty_host;
 
@@ -1748,18 +1748,24 @@ impl SandboxProvider for DockerProvider {
             Some(config) => Some(
                 CredentialProxy::start(
                     config,
-                    Reach::Chained,
-                    ctx.task_id,
-                    &credential_audit_path(ctx.session_id),
+                    Launch {
+                        reach: Reach::Chained,
+                        task_id: ctx.task_id,
+                        audit_path: &credential_audit_path(ctx.session_id),
+                        passthrough: Vec::new(),
+                    },
                 )
                 .await?,
             ),
             None => None,
         };
-        let chain = credential_proxy.as_ref().map(|proxy| CredentialChain {
-            port: proxy.addr().port(),
-            hosts: vec![credential_proxy::CHAINED_ALIAS.to_owned()],
-        });
+        let chain = ctx
+            .credentials
+            .zip(credential_proxy.as_ref())
+            .map(|(config, proxy)| CredentialChain {
+                port: proxy.addr().port(),
+                hosts: credential_chain_hosts(config),
+            });
         // Proxy egress: stand up the internal network + allow-listing forward proxy
         // BEFORE the sandbox is wrapped/started so its only route out already
         // exists. Teardown removes both (best-effort, idempotent by name).
@@ -1804,8 +1810,18 @@ impl SandboxProvider for DockerProvider {
 /// injector's alias, which the sidecar chains to the host (never dials).
 fn docker_credential_egress(config: &CredentialConfig, egress: &[String]) -> Vec<String> {
     let mut egress = config.restrict_egress(egress);
-    egress.push(credential_proxy::CHAINED_ALIAS.to_owned());
+    // The filter must admit every chained name (tinyproxy filters before it
+    // routes upstream); MITM hosts keep their `:port` for `ConnectPort`.
+    egress.extend(credential_chain_hosts(config));
     egress
+}
+
+/// The names a box's forward proxy chains to the injector instead of dialing:
+/// the reverse-mode alias, and each MITM secret's declared `host[:port]`.
+pub(super) fn credential_chain_hosts(config: &CredentialConfig) -> Vec<String> {
+    let mut hosts = vec![credential_proxy::CHAINED_ALIAS.to_owned()];
+    hosts.extend(config.mitm_hosts());
+    hosts
 }
 
 /// Deterministic per-session names for the forward-proxy sidecar resources, derived
@@ -2769,7 +2785,7 @@ impl SandboxSession for DockerSession {
         // `<NAME>_BASE_URL` only — never the secret (any env entry named after a
         // selected secret is dropped here, last, so nothing can re-add it).
         if let Some(proxy) = &self.credential_proxy {
-            proxy.guest_env(&mut env);
+            proxy.guest_env(&mut env, Some(&self.home));
         }
         for (key, value) in &env {
             args.push("-e".to_owned());
@@ -2814,7 +2830,14 @@ impl SandboxSession for DockerSession {
     }
 
     fn identity_files(&self) -> BTreeMap<String, String> {
-        self.identity.auth_files.clone()
+        // MITM (#1571): the task CA certificate and bundle ride the same
+        // pre-start, read-only staging as file-target credentials. Certificates
+        // only; the CA key never leaves the host process.
+        let mut files = self.identity.auth_files.clone();
+        if let Some(proxy) = &self.credential_proxy {
+            files.extend(proxy.guest_ca_files(&self.home));
+        }
+        files
     }
 
     async fn begin_interactive(&self, wrapped: CommandSpec) -> Result<CommandSpec> {
@@ -3230,21 +3253,6 @@ impl SandboxProvider for MicrosandboxProvider {
         })?;
         let handle = sanitize_docker_name(ctx.session_id);
         let image = self.resolve_image().await?;
-        // Task credentials (#1570): start the per-task injector BEFORE the box
-        // exists, so `wrap` can hand the guest its `<NAME>_BASE_URL`s. Dropping
-        // the session (teardown, or an error before it is returned) stops it.
-        let credential_proxy = match ctx.credentials {
-            Some(config) => Some(
-                CredentialProxy::start(
-                    config,
-                    Reach::Direct,
-                    ctx.task_id,
-                    &credential_audit_path(ctx.session_id),
-                )
-                .await?,
-            ),
-            None => None,
-        };
         let egress = match ctx.credentials {
             Some(config) => {
                 let dropped = config.removed_egress(&self.egress);
@@ -3257,6 +3265,26 @@ impl SandboxProvider for MicrosandboxProvider {
                 config.restrict_egress(&self.egress)
             }
             None => self.egress.clone(),
+        };
+        // Task credentials (#1570): start the per-task injector BEFORE the box
+        // exists, so `wrap` can hand the guest its `<NAME>_BASE_URL`s. Dropping
+        // the session (teardown, or an error before it is returned) stops it.
+        // MITM (#1571): the injector is the box's HTTPS proxy, so it tunnels the
+        // rest of the box's (restricted) allow-list — and nothing else.
+        let credential_proxy = match ctx.credentials {
+            Some(config) => Some(
+                CredentialProxy::start(
+                    config,
+                    Launch {
+                        reach: Reach::Direct,
+                        task_id: ctx.task_id,
+                        audit_path: &credential_audit_path(ctx.session_id),
+                        passthrough: egress.clone(),
+                    },
+                )
+                .await?,
+            ),
+            None => None,
         };
         Ok(Box::new(MicrosandboxSession {
             image,
@@ -3552,7 +3580,7 @@ impl SandboxSession for MicrosandboxSession {
         // `<NAME>_BASE_URL` only — never the secret (any env entry named after
         // a selected secret is dropped here, last, so nothing can re-add it).
         if let Some(proxy) = &self.credential_proxy {
-            proxy.guest_env(&mut env);
+            proxy.guest_env(&mut env, Some(&self.home));
         }
         for (key, value) in &env {
             args.push("--env".to_owned());
@@ -3655,7 +3683,14 @@ impl SandboxSession for MicrosandboxSession {
     }
 
     fn identity_files(&self) -> BTreeMap<String, String> {
-        self.identity.auth_files.clone()
+        // MITM (#1571): the task CA certificate and bundle ride the same
+        // pre-start, read-only staging as file-target credentials. Certificates
+        // only; the CA key never leaves the host process.
+        let mut files = self.identity.auth_files.clone();
+        if let Some(proxy) = &self.credential_proxy {
+            files.extend(proxy.guest_ca_files(&self.home));
+        }
+        files
     }
 
     fn session_store_root(&self) -> Option<PathBuf> {
@@ -6001,7 +6036,7 @@ mod tests {
         let audit = std::env::temp_dir()
             .join(format!("varda-cred-wrap-{}", uuid::Uuid::new_v4()))
             .join("audit.log");
-        let proxy = CredentialProxy::start_with(&config, Reach::Direct, Some(7), &audit, tls)
+        let proxy = CredentialProxy::start_for_test(&config, Reach::Direct, Some(7), &audit, tls)
             .await
             .unwrap();
         let session = MicrosandboxSession {
@@ -8092,7 +8127,7 @@ mod tests {
         let audit = std::env::temp_dir()
             .join(format!("varda-cred-docker-{}", uuid::Uuid::new_v4()))
             .join("audit.log");
-        let proxy = CredentialProxy::start_with(&config, Reach::Chained, Some(7), &audit, tls)
+        let proxy = CredentialProxy::start_for_test(&config, Reach::Chained, Some(7), &audit, tls)
             .await
             .unwrap();
         let mut session = DockerSession::for_test("img", "/srv/app", vec![], vec![], "/s");

@@ -29,7 +29,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use super::credential_proxy::{self, CredentialProxy, Reach};
+use super::credential_proxy::{CredentialProxy, Launch, Reach};
 use super::{
     CommandSpec, LaunchMode, MountOrigin, SandboxContext, SandboxIdentity, SandboxProvider,
     SandboxSession, sanitize_docker_name, session_store_key, staged_temp_suffix,
@@ -56,6 +56,9 @@ pub struct RelayRequest {
     /// relay's proxy chains `credentials.varda.internal` to. Loopback only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_injector: Option<std::net::SocketAddr>,
+    /// The names chained to `credential_injector` (allow-list syntax).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_hosts: Vec<String>,
 }
 
 /// One `mounts` entry for this primitive: a host path, read-only unless it
@@ -407,20 +410,35 @@ impl SandboxProvider for ProcessContainerProvider {
                 }
                 let proxy = CredentialProxy::start(
                     config,
-                    Reach::Chained,
-                    ctx.task_id,
-                    &super::credential_audit_path(ctx.session_id),
+                    Launch {
+                        reach: Reach::Chained,
+                        task_id: ctx.task_id,
+                        audit_path: &super::credential_audit_path(ctx.session_id),
+                        passthrough: Vec::new(),
+                    },
                 )
                 .await?;
-                (config.restrict_egress(&self.egress), Some(proxy))
+                // MITM (#1571): the CA certificate and bundle go into the
+                // read-only staged dir; the container env points at them.
+                for (path, pem) in proxy.guest_ca_files(&staged.display().to_string()) {
+                    std::fs::write(&path, pem)
+                        .with_context(|| format!("failed to stage {path}"))?;
+                }
+                let hosts = super::credential_chain_hosts(config);
+                (config.restrict_egress(&self.egress), Some((proxy, hosts)))
             }
             None => (self.egress.clone(), None),
+        };
+        let (credential_proxy, credential_hosts) = match credential_proxy {
+            Some((proxy, hosts)) => (Some(proxy), hosts),
+            None => (None, Vec::new()),
         };
         Ok(Box::new(ProcessContainerSession {
             project_root: plain_path(ctx.project_root),
             mounts: self.mounts.clone(),
             egress,
             credential_proxy,
+            credential_hosts,
             env: self.env.clone(),
             identity: self.identity.clone(),
             container_id: format!("varda-{handle}"),
@@ -438,6 +456,8 @@ pub struct ProcessContainerSession {
     egress: Vec<String>,
     /// Per-task credential injector (#1598); `None` without task secrets.
     credential_proxy: Option<CredentialProxy>,
+    /// Names the relay's proxy chains to the injector (alias + MITM hosts).
+    credential_hosts: Vec<String>,
     env: BTreeMap<String, String>,
     identity: SandboxIdentity,
     container_id: String,
@@ -584,7 +604,7 @@ impl SandboxSession for ProcessContainerSession {
         // `<NAME>_BASE_URL` only — never the secret (any env entry named after a
         // selected secret is dropped here, last, so nothing can re-add it).
         if let Some(proxy) = &self.credential_proxy {
-            proxy.guest_env(&mut env);
+            proxy.guest_env(&mut env, Some(&self.staged.display().to_string()));
         }
         let inputs = RequestInputs {
             container_id: self.container_id.clone(),
@@ -603,6 +623,7 @@ impl SandboxSession for ProcessContainerSession {
             egress: self.egress.clone(),
             proxy_log: Some(self.relay.join("egress-proxy.log")),
             credential_injector: self.credential_proxy.as_ref().map(CredentialProxy::addr),
+            credential_hosts: self.credential_hosts.clone(),
         };
         let path = self.write_relay(&request)?;
         let exe = std::env::current_exe().context("failed to locate the varda executable")?;
@@ -713,9 +734,7 @@ pub async fn run_relay(request_path: &Path) -> Result<i32> {
             .credential_injector
             .map(|addr| super::egress_proxy::Chain {
                 addr,
-                hosts: super::egress_proxy::AllowList::parse(&[
-                    credential_proxy::CHAINED_ALIAS.to_owned()
-                ]),
+                hosts: super::egress_proxy::AllowList::parse(&request.credential_hosts),
             });
         let proxy = super::egress_proxy::start_chained(
             super::egress_proxy::AllowList::parse(&request.egress),
@@ -1017,7 +1036,7 @@ mod tests {
                 .with_no_client_auth(),
         );
         let proxy =
-            CredentialProxy::start_with(&config, Reach::Chained, Some(3), &root.join("a.log"), tls)
+            CredentialProxy::start_for_test(&config, Reach::Chained, Some(3), &root.join("a.log"), tls)
                 .await
                 .unwrap();
         let injector = proxy.addr();
@@ -1026,6 +1045,7 @@ mod tests {
             mounts: Vec::new(),
             egress: config.restrict_egress(&["pkg.example.com".to_owned()]),
             credential_proxy: Some(proxy),
+            credential_hosts: super::super::credential_chain_hosts(&config),
             env: BTreeMap::from([("FEED".to_owned(), "stale-raw-value".to_owned())]),
             identity: SandboxIdentity::default(),
             container_id: "varda-test".to_owned(),
@@ -1222,6 +1242,7 @@ mod tests {
             egress: vec!["api.githubcopilot.com".to_owned()],
             proxy_log: Some(PathBuf::from(r"C:\log")),
             credential_injector: None,
+            credential_hosts: Vec::new(),
         };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(serde_json::from_str::<RelayRequest>(&json).unwrap(), request);

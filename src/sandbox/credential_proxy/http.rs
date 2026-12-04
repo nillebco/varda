@@ -5,8 +5,13 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, Read, Write};
 
 use anyhow::{Context, Result, bail, ensure};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use zeroize::Zeroizing;
+
+/// A guest-facing byte stream: the plain TCP connection, or the TLS session a
+/// MITM CONNECT terminates.
+pub(super) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
 
 const MAX_HEAD: usize = 32 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -38,7 +43,7 @@ impl Failure {
         self.parts().0
     }
 
-    pub(super) async fn send(self, stream: &mut TcpStream) -> Result<()> {
+    pub(super) async fn send(self, stream: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
         let (status, reason, body) = self.parts();
         let reply = format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}\n",
@@ -86,27 +91,55 @@ impl<'a> RequestLine<'a> {
         Some((authority, path))
     }
 
+    /// A CONNECT's authority-form target as `(lowercase host, port)`.
+    pub(super) fn connect_target(&self) -> Option<(String, u16)> {
+        let (host, port) = self.target.rsplit_once(':')?;
+        let port: u16 = port.parse().ok().filter(|port| *port != 0)?;
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        (!host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+        .then_some((host, port))
+    }
+
     pub(super) fn origin_target(&self, authority: &str) -> Option<&'a str> {
         if self.target.starts_with('/') {
             return Some(self.target);
         }
         let (host, path) = self.absolute_http()?;
-        authority_matches(host, authority).then_some(path)
+        authority_matches(host, authority, 80).then_some(path)
     }
 }
 
-/// `candidate` names the injector's `authority`. A port-less authority (the
-/// chained alias) also matches its explicit default port: tinyproxy rewrites
-/// `http://alias/...` to `http://alias:80/...` when it chains the request.
-pub(super) fn authority_matches(candidate: &str, authority: &str) -> bool {
+/// `candidate` names `authority`. A port-less authority also matches its
+/// explicit `default_port`: tinyproxy rewrites `http://alias/...` to
+/// `http://alias:80/...` when it chains the request, and an HTTPS client may
+/// send `Host: api.example.com:443`.
+pub(super) fn authority_matches(candidate: &str, authority: &str, default_port: u16) -> bool {
     candidate.eq_ignore_ascii_case(authority)
         || (!authority.contains(':')
             && candidate
-                .strip_suffix(":80")
+                .strip_suffix(&format!(":{default_port}"))
                 .is_some_and(|host| host.eq_ignore_ascii_case(authority)))
 }
 
-async fn async_line(reader: &mut BufReader<TcpStream>, max: usize) -> Result<Option<Vec<u8>>> {
+/// Read and discard a request's header block (a CONNECT's), within the head
+/// budget. Errors on EOF, an overlong head or a malformed line.
+pub(super) async fn skip_head(reader: &mut BufReader<impl Stream>) -> Result<()> {
+    let mut budget = MAX_HEAD;
+    loop {
+        let line = async_line(reader, budget)
+            .await?
+            .context("truncated head")?;
+        if line.is_empty() {
+            return Ok(());
+        }
+        budget -= line.len() + 2;
+    }
+}
+
+async fn async_line(reader: &mut BufReader<impl Stream>, max: usize) -> Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     let n = reader
         .take((max + 1) as u64)
@@ -120,7 +153,7 @@ async fn async_line(reader: &mut BufReader<TcpStream>, max: usize) -> Result<Opt
     Ok(Some(line))
 }
 
-pub(super) async fn request_line(reader: &mut BufReader<TcpStream>) -> Result<Option<String>> {
+pub(super) async fn request_line(reader: &mut BufReader<impl Stream>) -> Result<Option<String>> {
     async_line(reader, MAX_HEAD)
         .await?
         .map(|line| Ok(String::from_utf8(line)?))
@@ -268,9 +301,156 @@ impl Request {
     }
 }
 
+/// `input` with every `placeholder` of `pairs` replaced by its value, built in a
+/// buffer reserved to its exact final size (no reallocation can leave a freed,
+/// un-zeroized copy of a value behind).
+pub(super) fn substitute(input: &str, pairs: &[(&str, &str)]) -> Zeroizing<String> {
+    let mut output = Zeroizing::new(String::with_capacity(substituted_len(input, pairs)));
+    let mut at = 0;
+    while let Some((found, placeholder, value)) = next_placeholder(input, at, pairs) {
+        output.push_str(&input[at..found]);
+        output.push_str(value);
+        at = found + placeholder.len();
+    }
+    output.push_str(&input[at..]);
+    output
+}
+
+fn next_placeholder<'a>(
+    input: &str,
+    from: usize,
+    pairs: &[(&'a str, &'a str)],
+) -> Option<(usize, &'a str, &'a str)> {
+    pairs
+        .iter()
+        .filter_map(|(placeholder, value)| {
+            input[from..]
+                .find(placeholder)
+                .map(|at| (from + at, *placeholder, *value))
+        })
+        .min_by_key(|(at, _, _)| *at)
+}
+
+/// The length of [`substitute`]`(input, pairs)`, without building it.
+fn substituted_len(input: &str, pairs: &[(&str, &str)]) -> usize {
+    let mut size = input.len();
+    let mut at = 0;
+    while let Some((found, placeholder, value)) = next_placeholder(input, at, pairs) {
+        size = size - placeholder.len() + value.len();
+        at = found + placeholder.len();
+    }
+    size
+}
+
+/// The decoded credential of an `Authorization: Basic <base64>` value.
+pub(super) fn basic_credential(value: &str) -> Option<String> {
+    use base64::Engine as _;
+    let (scheme, encoded) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    String::from_utf8(decoded).ok()
+}
+
+/// Re-encode `credential` as an `Authorization: Basic` value in a buffer
+/// reserved to its exact size.
+fn basic_value(credential: &str) -> Zeroizing<String> {
+    use base64::Engine as _;
+    let length = base64::encoded_len(credential.len(), true).unwrap_or(0);
+    let mut output = Zeroizing::new(String::with_capacity(6 + length));
+    output.push_str("Basic ");
+    base64::engine::general_purpose::STANDARD.encode_string(credential, &mut output);
+    output
+}
+
+impl Request {
+    /// Every forwarded header value as the upstream would read it, a Basic
+    /// credential decoded too, for placeholder scanning. Placeholders are not
+    /// secrets; no value has been substituted yet.
+    pub(super) fn scan_values(&self) -> Vec<String> {
+        let mut values = Vec::new();
+        for (name, value) in &self.headers {
+            values.push(value.clone());
+            if name == "authorization"
+                && let Some(credential) = basic_credential(value)
+            {
+                values.push(credential);
+            }
+        }
+        values
+    }
+
+    /// An upper bound of [`write_head_substituted`]'s output, so the caller can
+    /// reserve it before any value is written.
+    pub(super) fn substituted_capacity(
+        &self,
+        target: &str,
+        host: &str,
+        pairs: &[(&str, &str)],
+    ) -> usize {
+        let headers: usize = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let plain = substituted_len(value, pairs);
+                let basic = basic_credential(value).map_or(0, |credential| {
+                    6 + base64::encoded_len(substituted_len(&credential, pairs), true)
+                        .unwrap_or(usize::MAX / 4)
+                });
+                name.len() + 4 + plain.max(basic)
+            })
+            .sum();
+        headers + target.len() + host.len() + 128
+    }
+
+    /// The request head (like [`write_head`]) with each placeholder in `pairs`
+    /// replaced by its value in every forwarded header, inside a Basic
+    /// credential too (decoded, substituted, re-encoded).
+    pub(super) fn write_head_substituted(
+        &self,
+        output: &mut Vec<u8>,
+        method: &str,
+        target: &str,
+        host: &str,
+        pairs: &[(&str, &str)],
+    ) -> std::io::Result<()> {
+        write!(
+            output,
+            "{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n"
+        )?;
+        let connection_fields = connection_fields(&self.headers);
+        for (name, value) in &self.headers {
+            if name == "host" || !forward_header(name) || connection_fields.contains(name) {
+                continue;
+            }
+            let basic = (name == "authorization")
+                .then(|| basic_credential(value))
+                .flatten()
+                .filter(|credential| pairs.iter().any(|(p, _)| credential.contains(p)));
+            let value = match basic {
+                Some(credential) => basic_value(&substitute(&credential, pairs)),
+                None => substitute(value, pairs),
+            };
+            output.extend_from_slice(name.as_bytes());
+            output.extend_from_slice(b": ");
+            output.extend_from_slice(value.as_bytes());
+            output.extend_from_slice(b"\r\n");
+        }
+        if self.has_body {
+            write!(output, "Content-Length: {}\r\n", self.body.len())?;
+        }
+        output.extend_from_slice(b"\r\n");
+        Ok(())
+    }
+}
+
 pub(super) async fn read_request(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<impl Stream>,
     authority: &str,
+    default_port: u16,
 ) -> Result<Request, Failure> {
     let mut headers = Vec::new();
     let mut budget = MAX_HEAD;
@@ -289,7 +469,7 @@ pub(super) async fn read_request(
         let mut host = field(&headers, "host");
         if !host
             .next()
-            .is_some_and(|host| authority_matches(host, authority))
+            .is_some_and(|host| authority_matches(host, authority, default_port))
             || host.next().is_some()
         {
             return Err(Failure::Mismatch);
@@ -358,7 +538,7 @@ pub(super) async fn read_request(
 }
 
 async fn read_bytes(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<impl Stream>,
     body: &mut Vec<u8>,
     size: u64,
 ) -> Result<(), Failure> {

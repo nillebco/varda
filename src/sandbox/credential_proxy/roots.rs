@@ -12,18 +12,40 @@ use rustls::{
     pki_types::{CertificateDer, pem::PemObject},
 };
 
-pub(super) fn system_tls() -> Result<Arc<ClientConfig>> {
+/// The upstream TLS config, and the same roots as PEM (the public part of the
+/// guest's MITM CA bundle).
+pub(super) fn system_tls() -> Result<(Arc<ClientConfig>, String)> {
+    let certificates = system_certificates()?;
+    let pem = to_pem(&certificates);
     let mut roots = RootCertStore::empty();
-    roots.add_parsable_certificates(system_certificates()?);
+    roots.add_parsable_certificates(certificates);
     ensure!(
         !roots.is_empty(),
         "no usable system TLS roots for the credential proxy"
     );
-    Ok(Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
+    Ok((
+        Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ),
+        pem,
     ))
+}
+
+fn to_pem(certificates: &[CertificateDer<'_>]) -> String {
+    use base64::Engine as _;
+    let mut pem = String::new();
+    for certificate in certificates {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(certificate.as_ref());
+        pem.push_str("-----BEGIN CERTIFICATE-----\n");
+        for line in encoded.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(line).unwrap_or_default());
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+    }
+    pem
 }
 
 fn from_pem(pem: &[u8]) -> Vec<CertificateDer<'static>> {
