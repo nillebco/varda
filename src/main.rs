@@ -20,6 +20,7 @@ mod git;
 mod mcp_transport;
 mod notify;
 mod orchestration;
+mod redact;
 mod routing;
 mod runner;
 mod sandbox;
@@ -2609,7 +2610,71 @@ impl VardaSubtaskHost {
     }
 }
 
+/// Most bytes `subtask_log` reads from the end of a session log: a tail of at
+/// most `MAX_TAIL_LINES` lines never needs more, and a runaway log is never
+/// read whole.
+const SUBTASK_LOG_READ_BYTES: u64 = 1024 * 1024;
+
+impl VardaSubtaskHost {
+    /// The task's latest session log, only if it lives under
+    /// `<operations_dir>/runs` (a log path is never followed elsewhere).
+    fn latest_session_log(&self, doc: &task::TaskDocument) -> Result<Option<PathBuf>, String> {
+        let Some(latest) = doc.frontmatter.agent_session_logs.last() else {
+            return Ok(None);
+        };
+        let runs = Path::new(&self.config.defaults.operations_dir).join("runs");
+        let runs = runs.canonicalize().unwrap_or(runs);
+        match Path::new(latest).canonicalize() {
+            Ok(path) if path.starts_with(&runs) => Ok(Some(path)),
+            Ok(_) => Err("the task's session log is outside the varda runs directory".to_owned()),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// The last `lines` lines of the file at `path`, reading at most `max_bytes`
+/// from its end. The flag is true when the file holds more than was returned.
+fn read_file_tail(path: &Path, lines: usize, max_bytes: u64) -> io::Result<(String, bool)> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    // A read that starts mid-file begins mid-line: drop that partial line.
+    let text = if start > 0 {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        &text
+    };
+    let all: Vec<&str> = text.lines().collect();
+    let keep = all.len().min(lines);
+    Ok((all[all.len() - keep..].join("\n"), start > 0 || keep < all.len()))
+}
+
 impl orchestration::SubtaskHost for VardaSubtaskHost {
+    fn log_tail(
+        &self,
+        project: &Path,
+        id: &str,
+        tail_lines: usize,
+    ) -> Result<orchestration::SubtaskLog, String> {
+        let doc = self.task_in_project(project, id)?;
+        let sessions = doc.frontmatter.agent_session_logs.len();
+        let Some(path) = self.latest_session_log(&doc)? else {
+            return Err(format!("task '{id}' has no session log on this host yet"));
+        };
+        let (tail, truncated) = read_file_tail(&path, tail_lines, SUBTASK_LOG_READ_BYTES)
+            .map_err(|error| format!("failed to read the session log of task '{id}': {error}"))?;
+        Ok(orchestration::SubtaskLog {
+            session_id: path.file_stem().map(|stem| stem.to_string_lossy().into_owned()),
+            sessions,
+            truncated,
+            tail,
+        })
+    }
+
     /// Run the matched route's `verify` commands in the subtask's checkout
     /// (`project`, its worktree for an isolated worker; the route is matched on
     /// the mother via `policy_project`). Refuses when the route has no `verify`,
@@ -7449,6 +7514,63 @@ mod tests {
             "the forged checkout must never be used as cwd on the host"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn subtask_log_tails_the_latest_session_log_under_runs_only() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = subtask_host_fixture("log", vec![], false);
+        let runs = Path::new(&config.defaults.operations_dir).join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let old_log = runs.join("s-old.log");
+        let new_log = runs.join("s-new.log");
+        std::fs::write(&old_log, "old\n").unwrap();
+        let body: String = (1..=50).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&new_log, body).unwrap();
+        let host = VardaSubtaskHost::new(config.clone());
+        let definition = project.join(".varda/tasks/7-update.md");
+        let set_logs = |logs: Vec<String>| {
+            task::update_task_fields(&config, &definition, None, |doc| {
+                doc.frontmatter.agent_session_logs = logs;
+                Ok(())
+            })
+            .unwrap();
+        };
+
+        let err = host.log_tail(&project, "7", 5).unwrap_err();
+        assert!(err.contains("no session log"), "{err}");
+
+        set_logs(vec![old_log.display().to_string(), new_log.display().to_string()]);
+        let log = host.log_tail(&project, "7", 3).unwrap();
+        assert_eq!(log.tail, "line 48\nline 49\nline 50");
+        assert!(log.truncated);
+        assert_eq!(log.sessions, 2);
+        assert_eq!(log.session_id.as_deref(), Some("s-new"));
+
+        // A log path outside `<operations_dir>/runs` is never read.
+        let outside = root.join("elsewhere.log");
+        std::fs::write(&outside, "secret\n").unwrap();
+        set_logs(vec![outside.display().to_string()]);
+        let err = host.log_tail(&project, "7", 3).unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+        let err = host.log_tail(&root.join("other"), "7", 3).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_file_tail_reads_a_bounded_suffix_and_drops_the_partial_line() {
+        let dir = std::env::temp_dir().join(format!("varda-tail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.log");
+        std::fs::write(&path, "aaaaaaaaaa\nbbbb\ncccc\n").unwrap();
+        let (tail, truncated) = read_file_tail(&path, 10, 12).unwrap();
+        assert_eq!(tail, "bbbb\ncccc");
+        assert!(truncated);
+        let (tail, truncated) = read_file_tail(&path, 10, 1024).unwrap();
+        assert_eq!(tail, "aaaaaaaaaa\nbbbb\ncccc");
+        assert!(!truncated);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -49,6 +49,7 @@ use tokio::task::JoinHandle;
 use crate::agent::{parse_blocked_commands, parse_files_touched};
 use crate::config::MaxSeconds;
 use crate::git::{self, WorkerCheckout, WorkerHarvest};
+use crate::redact::redact_secrets;
 use crate::task::TaskStatus;
 
 /// Merge-back tool: harvest a wave of finished workers' isolated worktrees and
@@ -697,6 +698,10 @@ pub const VERIFY_SUBTASK_TOOL: &str = "verify_subtask";
 /// [`DEFAULT_MAX_WAIT`]: no broker call blocks longer than an `await_subtask`.
 const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const MAX_VERIFY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Tail of a subtask's latest session log (`operations/runs/<session>.log`),
+/// secrets redacted like recaps (task #1581): the real log, which a budget
+/// verdict at the ceiling (#662) replaces in the recap.
+pub const SUBTASK_LOG_TOOL: &str = "subtask_log";
 /// Default and ceiling for how many trailing output lines a tool returns.
 const DEFAULT_TAIL_LINES: usize = 80;
 const MAX_TAIL_LINES: usize = 500;
@@ -901,6 +906,19 @@ pub struct VerifyReport {
     pub output_tail: String,
 }
 
+/// Raw (unredacted) log tail from [`SubtaskHost::log_tail`]; the broker redacts
+/// it before it crosses the boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SubtaskLog {
+    /// Session id of the log read (its file stem), when known.
+    pub session_id: Option<String>,
+    /// How many sessions the task has logged; the tail is from the latest.
+    pub sessions: usize,
+    /// True when the log holds more lines than were returned.
+    pub truncated: bool,
+    pub tail: String,
+}
+
 /// Host-side seam for the resident's host tools that act on one subtask
 /// (`verify_subtask`, ...). The broker has already applied the lineage gate;
 /// implementations resolve `id` ONLY within `project` (the caller's own project,
@@ -915,6 +933,12 @@ pub trait SubtaskHost: Send + Sync {
         _timeout: Duration,
         _tail_lines: usize,
     ) -> Result<VerifyReport, String> {
+        Err(RESULTS_UNAVAILABLE.to_owned())
+    }
+
+    /// Last `tail_lines` lines of the task's latest session log, UNREDACTED (the
+    /// broker redacts). Must read a bounded amount of the file.
+    fn log_tail(&self, _project: &Path, _id: &str, _tail_lines: usize) -> Result<SubtaskLog, String> {
         Err(RESULTS_UNAVAILABLE.to_owned())
     }
 }
@@ -1500,7 +1524,7 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
     /// the raw recap text. `None` if the child is unknown or has produced no recap
     /// yet. This never blocks — the master is expected to `await_subtask` first.
     fn subtask_result(&self, id: &str) -> Option<Value> {
-        let recap = self.results.recap(id)?;
+        let recap = redact_secrets(&self.results.recap(id)?);
         let files_touched: Vec<String> = parse_files_touched(&recap)
             .into_iter()
             .map(|p| p.display().to_string())
@@ -1804,7 +1828,24 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
             .unwrap_or(DEFAULT_VERIFY_TIMEOUT)
             .clamp(Duration::from_secs(1), MAX_VERIFY_TIMEOUT);
         let tail_lines = tail_lines.unwrap_or(DEFAULT_TAIL_LINES).clamp(1, MAX_TAIL_LINES);
-        self.subtask_host.verify(project, id, timeout, tail_lines)
+        let mut report = self.subtask_host.verify(project, id, timeout, tail_lines)?;
+        report.output_tail = redact_secrets(&report.output_tail);
+        Ok(report)
+    }
+
+    /// `subtask_log` (task #1581): lineage-gated tail of the subtask's latest
+    /// session log, redacted with the same [`redact_secrets`] as recaps.
+    fn subtask_log(
+        &self,
+        parent_id: &str,
+        id: &str,
+        tail_lines: Option<usize>,
+    ) -> Result<SubtaskLog, String> {
+        let project = self.host_tool_scope(SUBTASK_LOG_TOOL, parent_id, id)?;
+        let tail_lines = tail_lines.unwrap_or(DEFAULT_TAIL_LINES).clamp(1, MAX_TAIL_LINES);
+        let mut log = self.subtask_host.log_tail(project, id, tail_lines)?;
+        log.tail = redact_secrets(&log.tail);
+        Ok(log)
     }
 
     /// Whether `caller_id` is the ROOT of this broker's spawn tree (registered at
@@ -1883,7 +1924,8 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
                 {"name": SET_TASK_STATUS_TOOL, "description": "Close out a task once it is finished: set its status to done, needs_user, or failed. Allowed for the caller's own task id; if the caller is the root/orchestrator of this run, also allowed for any task in its project — an ordinary spawned worker stays self-only. Only from 'running' — a task in 'review' is a human-only gate and cannot be self-marked done, even by the root.", "inputSchema": {"type": "object", "required": ["id", "status"], "properties": {"id": {"type": "integer", "description": "The caller's own task id, or (if the caller is the root/orchestrator) any task id in its project."}, "status": {"type": "string", "enum": ["done", "needs_user", "failed"]}}}},
                 {"name": CREATE_TASK_TOOL, "description": "File a NEW task on YOUR OWN project's board WITHOUT launching it. Use this to record a finding, defect, or follow-up discovered mid-run (instead of burying it in a recap or handing it to a human in prose), or as step one of launching new work: create_task, then run_subtask on the returned id. Consumes no fan-out and no child budget. Always lands in your own project (there is no project argument); status is always backlog (default) or ready, never running or a terminal status. Returns {id, slug}.", "inputSchema": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string", "description": "Short task title/name."}, "body": {"type": "string", "description": "Full task body/description — the finding, in full."}, "assignee": {"type": "string", "description": "Optional suggested assignee."}, "sandbox": {"type": "string", "description": "Optional suggested sandbox name."}, "status": {"type": "string", "enum": ["backlog", "ready"], "description": "Initial status; defaults to backlog."}}}},
                 {"name": UPDATE_TASK_TOOL, "description": "Update a task in your lineage (or, as the root/orchestrator, any task in your project) so the next dispatch picks it up: re-pin its assignee (must be a headless-capable agent) or sandbox (a centrally configured sandbox the orchestration policy allows; never 'local'), set its cooperative bounds, and/or append text to its brief. Written through to the repo definition and the operations copy, so it is not reverted at dispatch. Refused while the task is running for a sandbox change. Returns {id, updated, definition_updated}.", "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer", "description": "Numeric task id."}, "assignee": {"type": "string"}, "sandbox": {"type": "string"}, "idle_timeout": {"type": "integer", "minimum": 1, "description": "Seconds without output before the run is idle-stopped."}, "max_seconds": {"description": "Soft total ceiling in seconds, or \"none\".", "anyOf": [{"type": "integer", "minimum": 1}, {"type": "string", "enum": ["none"]}]}, "max_continuations": {"type": "integer", "minimum": 0}, "max_tool_calls": {"type": "integer", "minimum": 1}, "body_addendum": {"type": "string", "description": "Text appended to the task's brief."}}}},
-                {"name": VERIFY_SUBTASK_TOOL, "description": "Run the route's configured `verify` commands (e.g. cargo check/test) ON THE HOST in a subtask's checkout and return {passed, exit_code, timed_out, output_capped, commands_run, output_tail}. Use this instead of building in your own box. Bounded by `timeout_seconds` (default 1200, max 1800); a command flooding output (log over 16 MiB) is killed and reported as output_capped. Refused when the route has no `verify` configured, when the route comes from an included fragment, and for repo-only task definitions (no host state). Only for tasks in your lineage (the root: any task in its project).", "inputSchema": {"type": "object", "required": ["subtask_id"], "properties": {"subtask_id": {"type": "string"}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800}, "tail_lines": {"type": "integer", "minimum": 1, "maximum": 500}}}}
+                {"name": VERIFY_SUBTASK_TOOL, "description": "Run the route's configured `verify` commands (e.g. cargo check/test) ON THE HOST in a subtask's checkout and return {passed, exit_code, timed_out, output_capped, commands_run, output_tail}. Use this instead of building in your own box. Bounded by `timeout_seconds` (default 1200, max 1800); a command flooding output (log over 16 MiB) is killed and reported as output_capped. Refused when the route has no `verify` configured, when the route comes from an included fragment, and for repo-only task definitions (no host state). Only for tasks in your lineage (the root: any task in its project).", "inputSchema": {"type": "object", "required": ["subtask_id"], "properties": {"subtask_id": {"type": "string"}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800}, "tail_lines": {"type": "integer", "minimum": 1, "maximum": 500}}}},
+                {"name": SUBTASK_LOG_TOOL, "description": "Tail of a subtask's latest session log (the real agent output, which the recap may replace with a budget verdict), secrets redacted like recaps. Returns {subtask_id, session_id, sessions, truncated, tail}. Only for tasks in your lineage (the root: any task in its project).", "inputSchema": {"type": "object", "required": ["subtask_id"], "properties": {"subtask_id": {"type": "string"}, "tail_lines": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Lines from the end (default 80)."}}}}
             ]
         })
     }
@@ -2157,6 +2199,19 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
                 match self.verify_subtask(parent_id, &sid, timeout, tail) {
                     Ok(report) => {
                         let mut payload = json!(report);
+                        payload["subtask_id"] = json!(sid);
+                        rpc_result(id, tool_text(&payload.to_string(), false))
+                    }
+                    Err(error) => rpc_result(id, tool_text(&error, true)),
+                }
+            }
+            SUBTASK_LOG_TOOL => {
+                let Some(sid) = str_arg(&args, "subtask_id") else {
+                    return rpc_error(id, -32602, "subtask_log requires a `subtask_id`");
+                };
+                match self.subtask_log(parent_id, &sid, usize_arg(&args, "tail_lines")) {
+                    Ok(log) => {
+                        let mut payload = json!(log);
                         payload["subtask_id"] = json!(sid);
                         rpc_result(id, tool_text(&payload.to_string(), false))
                     }
@@ -2917,7 +2972,8 @@ deny_sandboxes = ["local"]
                 SET_TASK_STATUS_TOOL,
                 CREATE_TASK_TOOL,
                 UPDATE_TASK_TOOL,
-                VERIFY_SUBTASK_TOOL
+                VERIFY_SUBTASK_TOOL,
+                SUBTASK_LOG_TOOL
             ]
         );
         // #645: the combined create+run tool is gone; creation and launch are
@@ -4175,6 +4231,7 @@ deny_sandboxes = ["local"]
     #[derive(Clone, Default)]
     struct StubSubtaskHost {
         verified: Arc<Mutex<Vec<(String, String, Duration, usize)>>>,
+        logged: Arc<Mutex<Vec<(String, String, usize)>>>,
     }
 
     impl SubtaskHost for StubSubtaskHost {
@@ -4197,7 +4254,17 @@ deny_sandboxes = ["local"]
                 timed_out: false,
                 output_capped: false,
                 commands_run: vec!["cargo test".to_owned()],
-                output_tail: "test result: FAILED".to_owned(),
+                output_tail: "test result: FAILED\nGITHUB_TOKEN=leaked-value".to_owned(),
+            })
+        }
+
+        fn log_tail(&self, project: &Path, id: &str, tail_lines: usize) -> Result<SubtaskLog, String> {
+            self.logged.lock().unwrap().push((project.display().to_string(), id.to_owned(), tail_lines));
+            Ok(SubtaskLog {
+                session_id: Some("s-1".to_owned()),
+                sessions: 2,
+                truncated: true,
+                tail: "working\nauth via ghp_0123456789abcdefghijABCDEFGHIJ\ndone".to_owned(),
             })
         }
     }
@@ -4264,5 +4331,59 @@ deny_sandboxes = ["local"]
         assert_eq!(report["exit_code"], json!(101));
         assert_eq!(report["passed"], json!(false));
         assert_eq!(call(json!({}))["error"]["code"], json!(-32602));
+    }
+    #[test]
+    fn verify_subtask_output_is_redacted() {
+        let broker = host_broker("1", StubSubtaskHost::default());
+        let report = broker.verify_subtask("1", "10", None, None).unwrap();
+        assert!(!report.output_tail.contains("leaked-value"), "{}", report.output_tail);
+    }
+
+    // --- subtask_log (task #1581) ----------------------------------------
+
+    #[test]
+    fn subtask_log_refuses_outside_lineage_and_redacts_the_tail() {
+        let host = StubSubtaskHost::default();
+        let broker = host_broker("1", host.clone());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        let sibling = broker.run_subtask("1", "11").unwrap();
+        let err = broker.subtask_log(&worker, &sibling, None).unwrap_err();
+        assert!(err.contains("lineage"), "{err}");
+        assert!(host.logged.lock().unwrap().is_empty());
+
+        let log = broker.subtask_log("1", &worker, Some(10_000)).unwrap();
+        assert!(!log.tail.contains("ghp_0123"), "{}", log.tail);
+        assert!(log.tail.contains("<redacted>"), "{}", log.tail);
+        assert_eq!(log.tail.lines().count(), 3);
+        assert_eq!(host.logged.lock().unwrap()[0].2, MAX_TAIL_LINES);
+
+        let unwired = SpawnBroker::new(base_policy(), "1", MockLauncher::new());
+        assert_eq!(unwired.subtask_log("1", "10", None).unwrap_err(), RESULTS_UNAVAILABLE);
+    }
+
+    #[test]
+    fn rpc_subtask_log_returns_the_redacted_tail() {
+        let broker = host_broker("1", StubSubtaskHost::default());
+        let resp = broker.handle_rpc(
+            "1",
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": SUBTASK_LOG_TOOL, "arguments": {"subtask_id": "10"}}}),
+        );
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("ghp_0123"), "{text}");
+        let log: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(log["subtask_id"], json!("10"));
+        assert_eq!(log["sessions"], json!(2));
+    }
+
+    #[test]
+    fn subtask_result_recap_is_redacted_like_the_log() {
+        let results = MockResults::new(|_, _| Some(TaskStatus::Done))
+            .with_recap("child", "## Recap\nused GITHUB_TOKEN=abc123 to push\n");
+        let broker = SpawnBroker::new(base_policy(), "root", MockLauncher::new()).with_results(results);
+        let result = broker.subtask_result("child").unwrap();
+        let recap = result["recap"].as_str().unwrap();
+        assert!(!recap.contains("abc123"), "{recap}");
     }
 }

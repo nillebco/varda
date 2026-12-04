@@ -130,6 +130,8 @@ is read-only in the box, and the resident must not build):
 - `verify_subtask(subtask_id)` runs the route's `verify` (build + tests) on the
   host in the worker's checkout and returns the exit code and an output tail.
   Use it to check a worker's change; never build in your own box.
+- `subtask_log(subtask_id, tail_lines)` returns the tail of the worker's real
+  session log (redacted), for when the recap is a budget verdict or missing.
 
 1. Prioritize the backlog into the next wave, selecting tasks whose expected
    file footprints are disjoint enough to parallelize. Discover work via the
