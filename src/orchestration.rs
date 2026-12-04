@@ -1270,6 +1270,26 @@ impl SharedSpawnState {
             .is_some_and(|handle| !handle.is_finished())
     }
 
+    /// Whether `id` is the ROOT of this spawn tree: registered by a broker
+    /// (`depths`) but never launched as anyone's child (`child_parent`). That is
+    /// the orchestrator session that owns the broker (the resident). It is never
+    /// in `handles` — it is not a detached child — so `has_live_handle` alone
+    /// would let `run_subtask` "re-run" it and rewrite its own task state (#1623).
+    pub fn is_tree_root(&self, id: &str) -> bool {
+        let state = self.0.lock().expect("spawn state mutex poisoned");
+        state.depths.contains_key(id) && !state.child_parent.contains_key(id)
+    }
+
+    /// Register `id` as a broker root at `depth` (what
+    /// [`SpawnBroker::with_shared_state`] does for the run that owns the broker).
+    pub fn register_root(&self, id: impl Into<SubtaskId>, depth: u32) {
+        self.0
+            .lock()
+            .expect("spawn state mutex poisoned")
+            .depths
+            .insert(id.into(), depth);
+    }
+
     /// Whether this root run owns a detached run for `id` at all (live or not).
     pub fn has_handle(&self, id: &str) -> bool {
         self.0
@@ -1356,12 +1376,7 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
         state: SharedSpawnState,
         launcher: L,
     ) -> Self {
-        state
-            .0
-            .lock()
-            .expect("spawn state mutex poisoned")
-            .depths
-            .insert(root_id.into(), root_depth);
+        state.register_root(root_id, root_depth);
         Self {
             policy,
             state,

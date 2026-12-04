@@ -170,7 +170,7 @@ fn home_dir() -> Option<PathBuf> {
 /// existing `~/.azure` behind a symlink canonicalises elsewhere, and the two no
 /// longer share a prefix. Falls back to the path as written when no ancestor
 /// resolves (or the missing tail contains `..`).
-fn resolve_symlinks(path: &Path) -> PathBuf {
+pub(crate) fn resolve_symlinks(path: &Path) -> PathBuf {
     if let Ok(resolved) = std::fs::canonicalize(path) {
         return resolved;
     }
@@ -241,19 +241,30 @@ pub fn check_control_plane_denylist(source: &Path) -> Result<()> {
         }
     }
 
-    // Invariant 2 — never mount the varda control plane (`~/.varda`).
-    if let Some(home) = home_dir() {
-        for entry in CONTROL_PLANE_DENYLIST {
-            let denied = resolve_symlinks(&home.join(entry));
-            if resolved == denied || resolved.starts_with(&denied) {
-                bail!(
-                    "refusing mount source '{}': it resolves into the varda control plane '{}' \
-                     — mounting it hands the agent every task, session and the ability to drive \
-                     spawns outside the gated broker (Orchestration M8 invariant 2: never mount `~/.varda`)",
-                    source.display(),
-                    home.join(entry).display()
-                );
-            }
+    // Invariant 2 — never mount the varda control plane: `~/.varda` AND the
+    // active Varda home (`$VARDA_HOME`), which differ when VARDA_HOME is set
+    // (#1623: `/srv/varda/operations` used to be mountable).
+    check_control_plane_denylist_with(source, &resolved, &crate::config::control_plane_dirs())?;
+    Ok(())
+}
+
+/// Invariant 2 of [`check_control_plane_denylist`] over explicit control-plane
+/// directories (pure for tests).
+fn check_control_plane_denylist_with(
+    source: &Path,
+    resolved: &Path,
+    control_planes: &[PathBuf],
+) -> Result<()> {
+    for plane in control_planes {
+        let denied = resolve_symlinks(plane);
+        if resolved == denied || resolved.starts_with(&denied) {
+            bail!(
+                "refusing mount source '{}': it resolves into the varda control plane '{}' \
+                 — mounting it hands the agent every task, session and the ability to drive \
+                 spawns outside the gated broker (Orchestration M8 invariant 2: never mount `~/.varda`)",
+                source.display(),
+                plane.display()
+            );
         }
     }
     Ok(())
@@ -8216,6 +8227,25 @@ mod tests {
         assert!(check_credential_denylist(&PathBuf::from(format!("{home}/.varda"))).is_err());
         // A neutral path is still allowed.
         assert!(check_control_plane_denylist(Path::new("/tmp/somewhere")).is_ok());
+    }
+
+    #[test]
+    fn control_plane_denylist_covers_a_relocated_varda_home() {
+        // #1623: with VARDA_HOME=/srv/varda the denylist keyed only on
+        // `$HOME/.varda`, so `/srv/varda/operations` was mountable rw.
+        let srv = std::env::temp_dir().join(format!("varda-srv-{}", uuid::Uuid::new_v4()));
+        let planes = [srv.clone()];
+        for source in [srv.clone(), srv.join("operations"), srv.join("operations/x.json")] {
+            assert!(
+                check_control_plane_denylist_with(&source, &resolve_symlinks(&source), &planes)
+                    .is_err(),
+                "{} is inside the relocated control plane",
+                source.display()
+            );
+        }
+        let sibling = PathBuf::from(format!("{}-orchestrate", srv.display())).join("workspace");
+        check_control_plane_denylist_with(&sibling, &resolve_symlinks(&sibling), &planes)
+            .expect("a sibling of the Varda home is not the control plane");
     }
 
     #[test]

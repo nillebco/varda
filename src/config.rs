@@ -87,7 +87,8 @@ agents = ["codex"]
 # radius = the local, un-pushed workspace + the capped worker budget. This supersedes
 # the old un-sandboxed `local` resident example — the four load-bearing gates are
 # asserted in code before launch and a violation FAILS LOUDLY:
-#   G1  dedicated rw workspace mount (never $HOME / a home-ancestor / ~/dev)
+#   G1  dedicated rw workspace mount (never $HOME / a home-ancestor / ~/dev /
+#       anything overlapping ~/.varda or $VARDA_HOME)
 #   G2  isolating sandbox (never `local`), net-restricted to the selected resident
 #       agent's exact LLM-endpoint allowlist ONLY (github.com etc. stay denied — no
 #       push, no exfil), and NO push credential
@@ -2728,20 +2729,80 @@ fn url_embeds_credential(url: &str) -> bool {
     }
 }
 
-/// Refuse a workspace mount of `$HOME` itself or any ancestor of `$HOME` (e.g.
-/// `/`, `/Users`, `/home`). The orchestration workspace must be a DEDICATED
-/// directory so the blast radius stays bounded to un-pushed work — mounting a
-/// home-ancestor rw would expose credential stores and the whole dev tree.
+/// Refuse an orchestration workspace that is not a DEDICATED directory, so the
+/// blast radius of the rw mount stays bounded to un-pushed work. Refused:
+/// `$HOME` itself or any ancestor of `$HOME` (e.g. `/`, `/Users`, `/home`), the
+/// dev tree `$HOME/dev`, and anything that OVERLAPS the Varda control plane —
+/// the Varda home (`$VARDA_HOME`, else `$HOME/.varda`) or `$HOME/.varda`, as an
+/// ancestor, the directory itself, or anything inside it (#1623). The default
+/// workspace ([`default_orchestrate_workspace_dir`]) lives outside it.
 pub fn enforce_dedicated_workspace(workspace: &Path) -> Result<()> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    enforce_dedicated_workspace_with(workspace, home.as_deref(), &control_plane_dirs())
+}
+
+/// The Varda control-plane directories no workspace or mount may overlap:
+/// [`varda_home`] and `$HOME/.varda` (they differ when `$VARDA_HOME` is set).
+pub fn control_plane_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(varda_home) = varda_home() {
+        dirs.push(varda_home);
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.extend(
+            crate::sandbox::CONTROL_PLANE_DENYLIST
+                .iter()
+                .map(|entry| home.join(entry)),
+        );
+    }
+    dirs
+}
+
+/// The workspace `varda orchestrate` falls back to outside an orchestrated
+/// repo: `<varda_home>-orchestrate/workspace` (by default
+/// `~/.varda-orchestrate/workspace`). A SIBLING of the Varda home, never inside
+/// it: the workspace is mounted rw, and the mount denylist refuses any source
+/// under the control plane.
+pub fn default_orchestrate_workspace_dir() -> Result<PathBuf> {
+    default_orchestrate_workspace_dir_for(&varda_home()?)
+}
+
+/// [`default_orchestrate_workspace_dir`] for an explicit Varda home.
+pub fn default_orchestrate_workspace_dir_for(varda_home: &Path) -> Result<PathBuf> {
+    let parent = varda_home.parent().with_context(|| {
+        format!(
+            "cannot derive a default orchestration workspace beside Varda home {}; pass --workspace",
+            varda_home.display()
+        )
+    })?;
+    let name = varda_home
+        .file_name()
+        .with_context(|| {
+            format!(
+                "cannot derive a default orchestration workspace beside Varda home {}; pass --workspace",
+                varda_home.display()
+            )
+        })?
+        .to_string_lossy();
+    Ok(parent.join(format!("{name}-orchestrate")).join("workspace"))
+}
+
+/// [`enforce_dedicated_workspace`] over an explicit `home` and control-plane
+/// directories (pure for tests; the public wrapper reads the environment).
+pub fn enforce_dedicated_workspace_with(
+    workspace: &Path,
+    home: Option<&Path>,
+    control_planes: &[PathBuf],
+) -> Result<()> {
     if !workspace.is_absolute() {
         bail!(
             "orchestration workspace {} must be an absolute path",
             workspace.display()
         );
     }
-    let ws = canonical_or_self(workspace);
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let home = canonical_or_self(&home);
+    let ws = crate::sandbox::resolve_symlinks(workspace);
+    if let Some(home) = home {
+        let home = crate::sandbox::resolve_symlinks(home);
         if ws == home {
             bail!(
                 "orchestration workspace {} is $HOME; use a dedicated directory (never your home or dev tree)",
@@ -2753,6 +2814,35 @@ pub fn enforce_dedicated_workspace(workspace: &Path) -> Result<()> {
                 "orchestration workspace {} is an ancestor of $HOME ({}); use a dedicated directory",
                 workspace.display(),
                 home.display()
+            );
+        }
+        let dev = crate::sandbox::resolve_symlinks(&home.join("dev"));
+        if ws == dev {
+            bail!(
+                "orchestration workspace {} is your dev tree ({}); use a dedicated directory",
+                workspace.display(),
+                dev.display()
+            );
+        }
+    }
+    enforce_workspace_outside(workspace, control_planes)
+}
+
+/// Refuse a `workspace` that overlaps any of `protected` — an ancestor of it,
+/// the path itself, or anything inside it. A rw workspace mount overlapping the
+/// control plane (Varda home, operations store, the resident workspace record)
+/// would let the resident rewrite host-owned state, e.g. forge its own
+/// workspace of record (#1623).
+pub fn enforce_workspace_outside(workspace: &Path, protected: &[PathBuf]) -> Result<()> {
+    let ws = crate::sandbox::resolve_symlinks(workspace);
+    for path in protected {
+        let resolved = crate::sandbox::resolve_symlinks(path);
+        if resolved.starts_with(&ws) || ws.starts_with(&resolved) {
+            bail!(
+                "orchestration workspace {} overlaps the Varda control plane {}; \
+                 use a dedicated directory outside it",
+                workspace.display(),
+                path.display()
             );
         }
     }
@@ -5726,6 +5816,67 @@ mod resident_tests {
         );
         let dedicated = tmp("dedicated-ok");
         enforce_dedicated_workspace(&dedicated).expect("a dedicated dir must be accepted");
+    }
+
+    #[test]
+    fn dedicated_workspace_rejects_dev_tree_and_control_plane_overlap() {
+        // #1623: the docs/config template promise `~/dev` and the control plane
+        // are refused, not only `$HOME` and its ancestors — and a workspace INSIDE
+        // the control plane (e.g. the operations store) is refused too.
+        let root = tmp("dedicated-dev-varda");
+        let home = root.join("home");
+        let varda = home.join(".varda");
+        let srv = root.join("srv-varda");
+        fs::create_dir_all(home.join("dev").join("repo")).unwrap();
+        fs::create_dir_all(varda.join("operations")).unwrap();
+        fs::create_dir_all(srv.join("operations")).unwrap();
+        let planes = [srv.clone(), varda.clone()];
+        let check = |ws: &Path| enforce_dedicated_workspace_with(ws, Some(&home), &planes);
+
+        let err = check(&home.join("dev")).expect_err("~/dev must be refused");
+        assert!(err.to_string().contains("dev tree"), "{err:#}");
+        for refused in [
+            varda.clone(),
+            varda.join("operations"),
+            varda.join("orchestrate").join("workspace"),
+            srv.clone(),
+            srv.join("operations"),
+            root.clone(),
+        ] {
+            assert!(
+                check(&refused).is_err(),
+                "{} overlaps the control plane and must be refused",
+                refused.display()
+            );
+        }
+        check(&home.join("dev").join("repo")).expect("a repo under ~/dev is a dedicated dir");
+        let default_ws = default_orchestrate_workspace_dir_for(&srv).unwrap();
+        assert_eq!(default_ws, root.join("srv-varda-orchestrate").join("workspace"));
+        check(&default_ws).expect("the default workspace sits outside the control plane");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_outside_refuses_the_record_file_and_its_ancestors() {
+        let root = tmp("outside-record");
+        let ops = root.join("ops");
+        let record = ops.join("resident-workspaces.json");
+        let protected = [ops.clone(), record.clone()];
+        assert!(enforce_workspace_outside(&ops, &protected).is_err());
+        assert!(enforce_workspace_outside(&root, &protected).is_err());
+        assert!(enforce_workspace_outside(&ops.join("sub"), &protected).is_err());
+        enforce_workspace_outside(&root.join("ws"), &protected).expect("a sibling is fine");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_orchestrate_workspace_passes_g1_and_the_mount_denylist() {
+        // #1623 review: the documented default used to live under ~/.varda, which
+        // G1 allowed but the mount denylist refused, so it could never launch.
+        let ws = default_orchestrate_workspace_dir().expect("default workspace resolves");
+        enforce_dedicated_workspace(&ws).expect("the default workspace passes G1");
+        crate::sandbox::check_credential_denylist(&ws)
+            .expect("the default workspace passes the mount denylist");
     }
 
     #[test]
