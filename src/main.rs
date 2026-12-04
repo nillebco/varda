@@ -5300,6 +5300,14 @@ fn resolve_resident_launch(config: &config::Config, workspace: &Path) -> Result<
     let mut effective_env = agent_config.env.clone();
     effective_env.extend(resolved.env.clone());
 
+    // Included agents are marked untrusted even when the fragment is pinned.
+    // Only the central agent definition can approve an extra egress host.
+    let empty_env = std::collections::BTreeMap::new();
+    let trusted_agent_env = if agent_config.untrusted {
+        &empty_env
+    } else {
+        &agent_config.env
+    };
     config::enforce_resident_launch(
         &route.agent,
         &resolved.name,
@@ -5310,9 +5318,7 @@ fn resolve_resident_launch(config: &config::Config, workspace: &Path) -> Result<
         &effective_env,
         config.defaults.forward_ssh_agent,
         &orchestration,
-        // Agent env ONLY (central config): the resident's own LLM base-URL host may
-        // join its egress allowlist; `.varda`/route env must never widen it.
-        &agent_config.env,
+        trusted_agent_env,
     )?;
 
     Ok(ResidentLaunch {
@@ -8385,6 +8391,31 @@ deny_sandboxes = ["local"]
         let launch = resolve_resident_launch(&config, &ws)
             .expect("egress limited to an LLM endpoint must resolve");
         assert_eq!(launch.sandbox, "orchestration");
+    }
+
+    #[test]
+    fn resolve_resident_launch_requires_central_agent_base_url() {
+        let ws = resident_tmp("base-url-origin");
+        let mut config = resident_config(&ws, "docker", "\"llm.example.com\"");
+        let base_url = (
+            "ANTHROPIC_BASE_URL".to_owned(),
+            "https://llm.example.com/v1".to_owned(),
+        );
+        config.routes[0]
+            .env
+            .insert(base_url.0.clone(), base_url.1.clone());
+        assert!(resolve_resident_launch(&config, &ws).is_err());
+
+        config.routes[0].env.clear();
+        let agent = config.agents.get_mut("claude").unwrap();
+        agent.env.insert(base_url.0, base_url.1);
+        agent.untrusted = true;
+        let error = resolve_resident_launch(&config, &ws).unwrap_err();
+        assert!(error.to_string().contains("llm.example.com"), "{error}");
+
+        config.agents.get_mut("claude").unwrap().untrusted = false;
+        resolve_resident_launch(&config, &ws)
+            .expect("central agent base URL should be allowed");
     }
 
     #[test]
