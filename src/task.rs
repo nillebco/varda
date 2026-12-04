@@ -2086,6 +2086,15 @@ pub fn resolve_task_reference_without_materializing(
     })
 }
 
+/// True when `task_ref` is a bare task id (`12`, `0012`, `+12`: whatever the id
+/// parse below accepts), which must resolve as an id and never as a same-named
+/// file in the cwd. An explicit path (`./12`) is not a bare id.
+pub fn is_bare_task_id(task_ref: &Path) -> bool {
+    task_ref
+        .to_str()
+        .is_some_and(|text| text.parse::<u64>().is_ok())
+}
+
 fn resolve_task_reference_with(
     config: &Config,
     task_ref: &Path,
@@ -2095,10 +2104,7 @@ fn resolve_task_reference_with(
     // name exists in the cwd: wrappers run `varda task … <id>` from a repo the box
     // can write, and a planted `./12` must not stand in for task 12. Pass `./12`
     // to name such a file as a path.
-    let bare_id = task_ref
-        .to_str()
-        .is_some_and(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()));
-    if !bare_id && task_ref.exists() {
+    if !is_bare_task_id(task_ref) && task_ref.exists() {
         return Ok(task_ref.to_path_buf());
     }
 
@@ -4500,6 +4506,17 @@ requires_user: false
         let error = format!("{:#}", missing.unwrap_err());
         assert!(error.contains(&format!("no task found with id {missing_id}")) && error.contains("pass './"), "{error}");
         assert_eq!(explicit.unwrap(), explicit_ref, "an explicit ./ path still names the file");
+    }
+
+    #[test]
+    fn every_id_form_the_parser_accepts_is_a_bare_id() {
+        // `+12` parses as id 12, so a planted `./+12` must not shadow it either.
+        for id in ["12", "0012", "+12"] {
+            assert!(is_bare_task_id(Path::new(id)), "{id}");
+        }
+        for path in ["./12", "12.md", "dir/12", " 12", "", "-12", "1 2"] {
+            assert!(!is_bare_task_id(Path::new(path)), "{path:?}");
+        }
     }
 
     #[test]
