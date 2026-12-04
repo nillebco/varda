@@ -1827,10 +1827,18 @@ echo "ALLOWED-TUNNEL $(curl -sS -m 15 -o /dev/null -w '%{{http_code}}' https://w
                 || !line("VIA-INJECTOR-SECRET-HOST ").ends_with(" 200"),
             "(e) {output}"
         );
-        eprintln!(
-            "control (allowed host): {} / {}",
-            line("ALLOWED-DIRECT "),
-            line("ALLOWED-TUNNEL ")
+        // The control must SUCCEED, not merely be printed: the bypass checks
+        // above are negative (`!= 200`), so they pass vacuously when the box has
+        // no network at all (every curl returns 000) or the script never reached
+        // this tail. Asserting the allowed host works proves egress blocks the
+        // secret hosts SELECTIVELY, which is what (e) claims.
+        assert!(
+            line("ALLOWED-DIRECT ").ends_with(" 200"),
+            "(e) control: allowed host did not succeed direct: {output}"
+        );
+        assert!(
+            line("ALLOWED-TUNNEL ").ends_with(" 200"),
+            "(e) control: allowed host did not succeed via the injector tunnel: {output}"
         );
     }
 
