@@ -2171,6 +2171,79 @@ pub(crate) fn sanitize_session_handle(session_id: &str) -> String {
     sanitize_docker_name(session_id)
 }
 
+/// Provider name of the box a session runs in (`varda-sbx-<handle>`), shared by
+/// the docker container/volume and the microsandbox sandbox.
+pub(crate) fn session_box_name(session_id: &str) -> String {
+    format!("varda-sbx-{}", sanitize_session_handle(session_id))
+}
+
+/// Commands that tear a session's box down from OUTSIDE its run (task #1582,
+/// `cancel_subtask`), mirroring each session's own `teardown`. Each entry is
+/// `(argv, required)`: a failing non-required command (an egress-proxy sidecar a
+/// session may never have created) is not an error. Empty for `local`.
+pub(crate) fn out_of_band_teardown(
+    primitive: &str,
+    engine: &str,
+    session_id: &str,
+) -> Vec<(Vec<String>, bool)> {
+    let handle = sanitize_session_handle(session_id);
+    let name = format!("varda-sbx-{handle}");
+    let argv = |parts: &[&str]| parts.iter().map(|part| (*part).to_owned()).collect::<Vec<_>>();
+    match primitive {
+        "microsandbox" => vec![
+            (argv(&["msb", "stop", &name]), false),
+            (argv(&["msb", "rm", "-f", &name]), true),
+        ],
+        "docker" => vec![
+            (argv(&[engine, "rm", "-f", &name]), true),
+            (argv(&[engine, "volume", "rm", "-f", &name]), false),
+            (argv(&[engine, "rm", "-f", &egress_proxy_container(&handle)]), false),
+            (argv(&[engine, "network", "rm", &egress_proxy_network(&handle)]), false),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// The command that reports a session box's lifecycle state, for
+/// [`parse_box_state`]. `None` for a primitive without a box (`local`).
+pub(crate) fn box_state_command(primitive: &str, engine: &str, box_name: &str) -> Option<Vec<String>> {
+    match primitive {
+        "microsandbox" => Some(vec!["msb".to_owned(), "ls".to_owned()]),
+        "docker" => Some(vec![
+            engine.to_owned(),
+            "inspect".to_owned(),
+            "-f".to_owned(),
+            "{{.State.Status}}".to_owned(),
+            box_name.to_owned(),
+        ]),
+        _ => None,
+    }
+}
+
+/// Parse the output of [`box_state_command`]: `Ok(Some(state))`, `Ok(None)` when
+/// the provider has no record of the box, `Err` when the probe itself failed.
+pub(crate) fn parse_box_state(
+    primitive: &str,
+    box_name: &str,
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<Option<String>, String> {
+    match primitive {
+        // `msb ls` lists every sandbox: `<name> <image> <state> ...`.
+        "microsandbox" if success => Ok(stdout
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(box_name))
+            .and_then(|line| line.split_whitespace().nth(2).map(str::to_owned))),
+        "docker" if success => Ok(Some(stdout.trim().to_owned()).filter(|state| !state.is_empty())),
+        "docker" if stderr.to_ascii_lowercase().contains("no such") => Ok(None),
+        _ => Err(format!(
+            "box state probe failed: {}",
+            Some(stderr.trim()).filter(|text| !text.is_empty()).unwrap_or("non-zero exit")
+        )),
+    }
+}
+
 /// Resolve `host` to a single IP address using the host's blocking resolver.
 ///
 /// Runs on the blocking pool so we don't need tokio's optional `net` feature.
@@ -8159,5 +8232,29 @@ mod tests {
             "task mount missing from argv: {:?}",
             wrapped.args
         );
+    }
+
+    #[test]
+    fn out_of_band_teardown_mirrors_each_session_teardown() {
+        let msb = out_of_band_teardown("microsandbox", "docker", "s/1");
+        assert_eq!(msb[1], (vec!["msb".into(), "rm".into(), "-f".into(), "varda-sbx-s-1".into()], true));
+        let docker = out_of_band_teardown("docker", "podman", "s1");
+        assert_eq!(docker[0].0, ["podman", "rm", "-f", "varda-sbx-s1"]);
+        assert!(docker[0].1);
+        assert!(docker.iter().any(|(argv, required)| argv.contains(&"varda-eproxy-s1".to_owned()) && !required));
+        assert!(out_of_band_teardown("local", "docker", "s1").is_empty());
+        assert_eq!(session_box_name("s/1"), "varda-sbx-s-1");
+    }
+
+    #[test]
+    fn parse_box_state_distinguishes_state_absent_and_probe_failure() {
+        let listing = "NAME IMAGE STATUS\nvarda-sbx-a img running\n";
+        assert_eq!(parse_box_state("microsandbox", "varda-sbx-a", true, listing, ""), Ok(Some("running".into())));
+        assert_eq!(parse_box_state("microsandbox", "varda-sbx-b", true, listing, ""), Ok(None));
+        assert!(parse_box_state("microsandbox", "varda-sbx-a", false, "", "msb down").is_err());
+        assert_eq!(parse_box_state("docker", "x", true, "exited\n", ""), Ok(Some("exited".into())));
+        assert_eq!(parse_box_state("docker", "x", false, "", "Error: No such object: x"), Ok(None));
+        assert!(parse_box_state("docker", "x", false, "", "daemon unreachable").is_err());
+        assert_eq!(box_state_command("local", "docker", "x"), None);
     }
 }

@@ -2577,11 +2577,99 @@ impl orchestration::TaskControlPlane for VardaTaskControlPlane {
 #[derive(Clone)]
 pub struct VardaSubtaskHost {
     config: config::Config,
+    commands: std::sync::Arc<dyn HostCommands>,
+}
+
+/// Bound on one liveness probe (`msb ls`, `docker inspect`, `ps`).
+const SUBTASK_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bound on one teardown command (`msb stop`, `docker rm -f`, ...).
+const SUBTASK_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Output of one bounded host command.
+struct HostCommandOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+/// How [`VardaSubtaskHost`] runs provider CLIs (`msb`, `docker`, `ps`). A seam so
+/// the liveness/cancel logic is testable without a sandbox provider.
+trait HostCommands: Send + Sync {
+    fn run(&self, argv: &[String], timeout: Duration) -> Result<HostCommandOutput, String>;
+}
+
+/// Real [`HostCommands`]: a bounded child in its own process group, killed at
+/// the deadline.
+struct BoundedHostCommands;
+
+impl HostCommands for BoundedHostCommands {
+    fn run(&self, argv: &[String], timeout: Duration) -> Result<HostCommandOutput, String> {
+        let (program, args) = argv.split_first().ok_or("empty command")?;
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        let output = capture_bounded_host_credential_command(&mut command, timeout, true)
+            .map_err(|error| format!("`{}` failed: {error}", argv.join(" ")))?;
+        Ok(HostCommandOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
 }
 
 impl VardaSubtaskHost {
     pub fn new(config: config::Config) -> Self {
-        Self { config }
+        Self {
+            config,
+            commands: std::sync::Arc::new(BoundedHostCommands),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_commands(mut self, commands: impl HostCommands + 'static) -> Self {
+        self.commands = std::sync::Arc::new(commands);
+        self
+    }
+
+    /// Primitive and container engine of the sandbox `doc` resolves to, the same
+    /// way `varda doctor` resolves it (route agent first, then the plain route).
+    fn sandbox_primitive(&self, doc: &task::TaskDocument) -> Result<(String, String), String> {
+        let policy = doc
+            .frontmatter
+            .policy_project()
+            .map(PathBuf::from)
+            .ok_or("task has no project")?;
+        let routing_root = routing_root_for(&policy);
+        let pinned = doc.frontmatter.sandbox.as_deref();
+        let agent = routing::match_route_for_task(&self.config, doc, false)
+            .ok()
+            .and_then(|route| self.config.agents.get(&route.agent));
+        let resolved = self
+            .config
+            .resolve_sandbox_for_agent(&policy, &routing_root, pinned, agent)
+            .map_err(|error| format!("could not resolve the task's sandbox: {error:#}"))?;
+        let engine = resolved
+            .config
+            .engine
+            .clone()
+            .filter(|engine| !engine.is_empty())
+            .unwrap_or_else(|| "docker".to_owned());
+        Ok((resolved.config.primitive, engine))
+    }
+
+    /// Host processes (other than this one) whose command line names `box_name`.
+    fn host_pids(&self, box_name: &str) -> Vec<u32> {
+        let argv = ["ps", "-axo", "pid=,command="].map(str::to_owned);
+        let Ok(output) = self.commands.run(&argv, SUBTASK_PROBE_TIMEOUT) else {
+            return Vec::new();
+        };
+        output
+            .stdout
+            .lines()
+            .filter(|line| line.contains(box_name))
+            .filter_map(|line| line.split_whitespace().next()?.parse::<u32>().ok())
+            .filter(|pid| *pid != std::process::id())
+            .collect()
     }
 
     /// The task `id` in `project`, loaded with its definition overlaid. ONLY
@@ -2654,6 +2742,107 @@ fn read_file_tail(path: &Path, lines: usize, max_bytes: u64) -> io::Result<(Stri
 }
 
 impl orchestration::SubtaskHost for VardaSubtaskHost {
+    /// Liveness from the provider itself: `msb ls` / `docker inspect` for the
+    /// latest session's box, host processes naming it, and how long ago the
+    /// session log last grew. A probe failure is reported, never guessed.
+    fn liveness(&self, project: &Path, id: &str) -> Result<orchestration::SubtaskLiveness, String> {
+        let doc = self.task_in_project(project, id)?;
+        let mut liveness = orchestration::SubtaskLiveness {
+            status: doc.frontmatter.status.as_str().to_owned(),
+            ..Default::default()
+        };
+        if let Ok(Some(log)) = self.latest_session_log(&doc) {
+            liveness.seconds_since_output = fs::metadata(&log)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                .map(|elapsed| elapsed.as_secs());
+        }
+        let Some(session) = doc.frontmatter.agent_session_ids.last() else {
+            return Ok(liveness);
+        };
+        let (primitive, engine) = match self.sandbox_primitive(&doc) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                liveness.box_state_error = Some(error);
+                return Ok(liveness);
+            }
+        };
+        liveness.primitive = Some(primitive.clone());
+        let box_name = sandbox::session_box_name(session);
+        if let Some(argv) = sandbox::box_state_command(&primitive, &engine, &box_name) {
+            match self.commands.run(&argv, SUBTASK_PROBE_TIMEOUT).and_then(|output| {
+                sandbox::parse_box_state(&primitive, &box_name, output.success, &output.stdout, &output.stderr)
+            }) {
+                Ok(state) => liveness.box_state = Some(state.unwrap_or_else(|| "absent".to_owned())),
+                Err(error) => liveness.box_state_error = Some(error),
+            }
+            liveness.host_pids = self.host_pids(&box_name);
+            liveness.box_name = Some(box_name);
+        }
+        Ok(liveness)
+    }
+
+    /// Tear down the latest session's box (bounded, best effort like a session's
+    /// own teardown) and mark the task `failed`, the reason recorded as a recap.
+    fn cancel(&self, project: &Path, id: &str, reason: &str) -> Result<orchestration::CancelOutcome, String> {
+        let doc = self.task_in_project(project, id)?;
+        let previous = doc.frontmatter.status;
+        if matches!(
+            previous,
+            task::TaskStatus::Done
+                | task::TaskStatus::Review
+                | task::TaskStatus::Failed
+                | task::TaskStatus::NeedsUser
+        ) {
+            return Err(format!(
+                "cancel_subtask: task '{id}' already settled as '{}'",
+                previous.as_str()
+            ));
+        }
+        let mut box_name = None;
+        let mut teardown_errors = Vec::new();
+        if let Some(session) = doc.frontmatter.agent_session_ids.last() {
+            match self.sandbox_primitive(&doc) {
+                Ok((primitive, engine)) => {
+                    let commands = sandbox::out_of_band_teardown(&primitive, &engine, session);
+                    if !commands.is_empty() {
+                        box_name = Some(sandbox::session_box_name(session));
+                    }
+                    for (argv, required) in commands {
+                        let result = self.commands.run(&argv, SUBTASK_TEARDOWN_TIMEOUT);
+                        let failure = match result {
+                            Ok(output) if output.success => None,
+                            Ok(output) => Some(format!("`{}`: {}", argv.join(" "), output.stderr.trim())),
+                            Err(error) => Some(error),
+                        };
+                        if let Some(failure) = failure.filter(|_| required) {
+                            teardown_errors.push(failure);
+                        }
+                    }
+                }
+                Err(error) => teardown_errors.push(error),
+            }
+        }
+        let recap = format!(
+            "## Cancelled\n\nCancelled by its orchestrator via `cancel_subtask` (was `{}`).\n\nReason: {reason}\n",
+            previous.as_str()
+        );
+        task::update_task_fields(&self.config, &doc.path, None, |state| {
+            let recap_path = runner::write_recap(&self.config, &state.path, &recap)?;
+            state.set_status(task::TaskStatus::Failed);
+            state.set_recap(recap_path.display().to_string());
+            Ok(())
+        })
+        .map_err(|error| format!("cancel_subtask: failed to mark task '{id}' failed: {error:#}"))?;
+        Ok(orchestration::CancelOutcome {
+            previous_status: previous.as_str().to_owned(),
+            box_name,
+            teardown_errors,
+            run_aborted: false,
+        })
+    }
+
     fn log_tail(
         &self,
         project: &Path,
@@ -7582,6 +7771,140 @@ mod tests {
         assert_eq!(tail, "aaaaaaaaaa\nbbbb\ncccc");
         assert!(!truncated);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Scripted [`HostCommands`]: answers by program name and records each argv.
+    #[derive(Clone, Default)]
+    struct FakeHostCommands {
+        ran: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        msb_ls: String,
+        fail_rm: bool,
+    }
+
+    impl HostCommands for FakeHostCommands {
+        fn run(&self, argv: &[String], _timeout: Duration) -> Result<HostCommandOutput, String> {
+            self.ran.lock().unwrap().push(argv.join(" "));
+            let ok = |stdout: &str| HostCommandOutput {
+                success: true,
+                stdout: stdout.to_owned(),
+                stderr: String::new(),
+            };
+            Ok(match argv.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                ["msb", "ls"] => ok(&self.msb_ls),
+                ["ps", ..] => ok("  4242 msb exec varda-sbx-sess-1 -- claude\n  4243 vim notes\n"),
+                ["msb", "rm", ..] if self.fail_rm => HostCommandOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: "boom".to_owned(),
+                },
+                _ => ok(""),
+            })
+        }
+    }
+
+    /// `subtask_host_fixture` with task 7 marked running in a microsandbox with
+    /// one recorded session and its log.
+    fn running_msb_subtask(label: &str) -> (PathBuf, PathBuf, config::Config) {
+        let (root, project, mut config) = subtask_host_fixture(label, vec![], false);
+        config.sandboxes.insert(
+            "worker".to_owned(),
+            config::SandboxConfig {
+                primitive: "microsandbox".to_owned(),
+                ..Default::default()
+            },
+        );
+        let runs = Path::new(&config.defaults.operations_dir).join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let log = runs.join("sess-1.log");
+        std::fs::write(&log, "working\n").unwrap();
+        let definition = project.join(".varda/tasks/7-update.md");
+        task::update_task_fields(&config, &definition, None, |doc| {
+            doc.set_status(task::TaskStatus::Running);
+            doc.frontmatter.agent_session_ids = vec!["sess-1".to_owned()];
+            doc.frontmatter.agent_session_logs = vec![log.display().to_string()];
+            Ok(())
+        })
+        .unwrap();
+        (root, project, config)
+    }
+
+    #[test]
+    fn subtask_status_reads_box_state_from_msb_ls_not_the_task_file() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("status");
+        let commands = FakeHostCommands {
+            msb_ls: "NAME IMAGE STATUS\nvarda-sbx-other img running\nvarda-sbx-sess-1 img stopped\n".to_owned(),
+            ..Default::default()
+        };
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(commands.clone());
+        let live = host.liveness(&project, "7").unwrap();
+        // The task file says running; the provider says the box stopped.
+        assert_eq!(live.status, "running");
+        assert_eq!(live.primitive.as_deref(), Some("microsandbox"));
+        assert_eq!(live.box_name.as_deref(), Some("varda-sbx-sess-1"));
+        assert_eq!(live.box_state.as_deref(), Some("stopped"));
+        assert_eq!(live.host_pids, vec![4242]);
+        assert!(live.seconds_since_output.is_some_and(|secs| secs < 600));
+
+        let gone = VardaSubtaskHost::new(config.clone()).with_commands(FakeHostCommands::default());
+        assert_eq!(gone.liveness(&project, "7").unwrap().box_state.as_deref(), Some("absent"));
+        let err = gone.liveness(&root.join("other"), "7").unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cancel_subtask_tears_down_the_box_and_marks_the_task_failed_with_the_reason() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("cancel");
+        let commands = FakeHostCommands::default();
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(commands.clone());
+        let outcome = host.cancel(&project, "7", "superseded by #8").unwrap();
+        assert_eq!(outcome.previous_status, "running");
+        assert_eq!(outcome.box_name.as_deref(), Some("varda-sbx-sess-1"));
+        assert!(outcome.teardown_errors.is_empty(), "{:?}", outcome.teardown_errors);
+        assert_eq!(
+            *commands.ran.lock().unwrap(),
+            ["msb stop varda-sbx-sess-1", "msb rm -f varda-sbx-sess-1"]
+        );
+        let summary = VardaTaskControlPlane::new(config.clone()).find(&project, 7).unwrap();
+        let state = task::load_task(&summary.path).unwrap();
+        assert_eq!(state.frontmatter.status, task::TaskStatus::Failed);
+        let recap = std::fs::read_to_string(state.frontmatter.recaps.last().unwrap()).unwrap();
+        assert!(recap.contains("Reason: superseded by #8"), "{recap}");
+
+        // A settled task is never cancelled again.
+        let err = host.cancel(&project, "7", "again").unwrap_err();
+        assert!(err.contains("already settled"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cancel_subtask_reports_a_failed_teardown_but_still_marks_failed() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("cancel-fail");
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(FakeHostCommands {
+            fail_rm: true,
+            ..Default::default()
+        });
+        let outcome = host.cancel(&project, "7", "wedged").unwrap();
+        assert_eq!(outcome.teardown_errors.len(), 1, "{:?}", outcome.teardown_errors);
+        assert!(outcome.teardown_errors[0].contains("boom"));
+        let summary = VardaTaskControlPlane::new(config).find(&project, 7).unwrap();
+        assert_eq!(task::load_task(&summary.path).unwrap().frontmatter.status, task::TaskStatus::Failed);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_host_commands_kill_a_hung_probe() {
+        let started = Instant::now();
+        let result = BoundedHostCommands.run(
+            &["sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()],
+            Duration::from_millis(300),
+        );
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     }
 
     #[test]

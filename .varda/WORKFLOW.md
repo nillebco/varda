@@ -132,6 +132,10 @@ is read-only in the box, and the resident must not build):
   Use it to check a worker's change; never build in your own box.
 - `subtask_log(subtask_id, tail_lines)` returns the tail of the worker's real
   session log (redacted), for when the recap is a budget verdict or missing.
+- `subtask_status(subtask_id)` asks the sandbox itself whether a worker is
+  alive (box state, host pids, seconds since last output); `task inspect` is not
+  the truth. `cancel_subtask(subtask_id, reason)` tears down a worker you spawned
+  and marks it failed — use it on a wedged or superseded worker.
 
 1. Prioritize the backlog into the next wave, selecting tasks whose expected
    file footprints are disjoint enough to parallelize. Discover work via the

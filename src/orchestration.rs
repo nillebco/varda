@@ -702,6 +702,14 @@ const MAX_VERIFY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// secrets redacted like recaps (task #1581): the real log, which a budget
 /// verdict at the ceiling (#662) replaces in the recap.
 pub const SUBTASK_LOG_TOOL: &str = "subtask_log";
+/// Liveness of a subtask from the sandbox primitive's own view (task #1582):
+/// box state (`msb ls` is the truth, not the task file), host processes, and
+/// seconds since the session log last grew.
+pub const SUBTASK_STATUS_TOOL: &str = "subtask_status";
+/// Tear down a subtask's box and mark the task failed with a reason (task #1582).
+pub const CANCEL_SUBTASK_TOOL: &str = "cancel_subtask";
+/// Upper bound on a `cancel_subtask` reason recorded in the task's recap.
+const MAX_CANCEL_REASON_BYTES: usize = 2048;
 /// Default and ceiling for how many trailing output lines a tool returns.
 const DEFAULT_TAIL_LINES: usize = 80;
 const MAX_TAIL_LINES: usize = 500;
@@ -919,6 +927,44 @@ pub struct SubtaskLog {
     pub tail: String,
 }
 
+/// `subtask_status` result (task #1582). The host fills everything but
+/// `run_live`, which only the broker's spawn state knows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SubtaskLiveness {
+    /// Task status from the state store (what `task inspect` shows).
+    pub status: String,
+    /// Sandbox primitive of the task's latest session (`microsandbox`, `docker`,
+    /// `local`), when resolvable.
+    pub primitive: Option<String>,
+    /// Provider box name of the latest session (`varda-sbx-<session>`).
+    pub box_name: Option<String>,
+    /// Provider-reported box state (`running`, `stopped`, ...); `absent` when the
+    /// provider has no record of it; `None` when there is no box to ask about.
+    pub box_state: Option<String>,
+    /// Why the box state could not be read, when it could not.
+    pub box_state_error: Option<String>,
+    /// Host processes whose command line names the box (the provider client
+    /// driving it). Empty when none are alive.
+    pub host_pids: Vec<u32>,
+    /// Seconds since the latest session log was last written.
+    pub seconds_since_output: Option<u64>,
+    /// Whether this broker's run of the subtask is still in flight in-process
+    /// (`None` when this broker never ran it).
+    pub run_live: Option<bool>,
+}
+
+/// `cancel_subtask` result (task #1582).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CancelOutcome {
+    pub previous_status: String,
+    /// Box torn down (`None` when the task had no box, e.g. `local` or never ran).
+    pub box_name: Option<String>,
+    /// Teardown commands that failed (best effort, like a session's own teardown).
+    pub teardown_errors: Vec<String>,
+    /// Whether this broker aborted its in-process run of the subtask.
+    pub run_aborted: bool,
+}
+
 /// Host-side seam for the resident's host tools that act on one subtask
 /// (`verify_subtask`, ...). The broker has already applied the lineage gate;
 /// implementations resolve `id` ONLY within `project` (the caller's own project,
@@ -939,6 +985,18 @@ pub trait SubtaskHost: Send + Sync {
     /// Last `tail_lines` lines of the task's latest session log, UNREDACTED (the
     /// broker redacts). Must read a bounded amount of the file.
     fn log_tail(&self, _project: &Path, _id: &str, _tail_lines: usize) -> Result<SubtaskLog, String> {
+        Err(RESULTS_UNAVAILABLE.to_owned())
+    }
+
+    /// Liveness from the sandbox primitive (`run_live` left `None`). Every probe
+    /// must be bounded.
+    fn liveness(&self, _project: &Path, _id: &str) -> Result<SubtaskLiveness, String> {
+        Err(RESULTS_UNAVAILABLE.to_owned())
+    }
+
+    /// Tear down the task's box (bounded) and mark it `failed`, recording
+    /// `reason`. Refuses a task that already settled.
+    fn cancel(&self, _project: &Path, _id: &str, _reason: &str) -> Result<CancelOutcome, String> {
         Err(RESULTS_UNAVAILABLE.to_owned())
     }
 }
@@ -1176,6 +1234,29 @@ impl SharedSpawnState {
             .handles
             .get(id)
             .is_some_and(|handle| !handle.is_finished())
+    }
+
+    /// Whether this root run owns a detached run for `id` at all (live or not).
+    pub fn has_handle(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .expect("spawn state mutex poisoned")
+            .handles
+            .contains_key(id)
+    }
+
+    /// Abort this root run's in-flight detached run of `id`. Returns whether a
+    /// live run was aborted. The handle stays registered so the run path still
+    /// drains it.
+    pub fn abort_handle(&self, id: &str) -> bool {
+        let state = self.0.lock().expect("spawn state mutex poisoned");
+        match state.handles.get(id) {
+            Some(handle) if !handle.is_finished() => {
+                handle.abort();
+                true
+            }
+            _ => false,
+        }
     }
 
     #[cfg(test)]
@@ -1833,6 +1914,51 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
         Ok(report)
     }
 
+    /// `subtask_status` (task #1582): lineage-gated liveness from the sandbox
+    /// primitive, plus whether this broker's in-process run is still in flight.
+    fn subtask_status(&self, parent_id: &str, id: &str) -> Result<SubtaskLiveness, String> {
+        let project = self.host_tool_scope(SUBTASK_STATUS_TOOL, parent_id, id)?;
+        let mut liveness = self.subtask_host.liveness(project, id)?;
+        liveness.run_live = self
+            .state
+            .has_handle(id)
+            .then(|| self.state.has_live_handle(id));
+        Ok(liveness)
+    }
+
+    /// `cancel_subtask` (task #1582). Stricter than the other host tools: only a
+    /// caller's OWN descendants, never an arbitrary task in the project (that
+    /// could be a human's interactive session). Aborts this broker's in-process
+    /// run first, so its runner cannot overwrite the `failed` status, then the
+    /// host tears the box down and records the reason. The child's fan-out slot
+    /// is released.
+    fn cancel_subtask(&self, parent_id: &str, id: &str, reason: &str) -> Result<CancelOutcome, String> {
+        let project = self
+            .task_control_plane_project
+            .as_deref()
+            .ok_or_else(|| RESULTS_UNAVAILABLE.to_owned())?;
+        if !self.is_descendant(parent_id, id) {
+            return Err(format!(
+                "cancel_subtask denied: task '{id}' is not a subtask spawned by caller '{parent_id}' \
+                 (or by one of its descendants)"
+            ));
+        }
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err("cancel_subtask requires a non-empty `reason`".to_owned());
+        }
+        if reason.len() > MAX_CANCEL_REASON_BYTES {
+            return Err(format!(
+                "cancel_subtask: `reason` exceeds {MAX_CANCEL_REASON_BYTES} bytes"
+            ));
+        }
+        let run_aborted = self.state.abort_handle(id);
+        let mut outcome = self.subtask_host.cancel(project, id, reason)?;
+        outcome.run_aborted = run_aborted;
+        self.release_fanout(id);
+        Ok(outcome)
+    }
+
     /// `subtask_log` (task #1581): lineage-gated tail of the subtask's latest
     /// session log, redacted with the same [`redact_secrets`] as recaps.
     fn subtask_log(
@@ -1925,7 +2051,9 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
                 {"name": CREATE_TASK_TOOL, "description": "File a NEW task on YOUR OWN project's board WITHOUT launching it. Use this to record a finding, defect, or follow-up discovered mid-run (instead of burying it in a recap or handing it to a human in prose), or as step one of launching new work: create_task, then run_subtask on the returned id. Consumes no fan-out and no child budget. Always lands in your own project (there is no project argument); status is always backlog (default) or ready, never running or a terminal status. Returns {id, slug}.", "inputSchema": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string", "description": "Short task title/name."}, "body": {"type": "string", "description": "Full task body/description — the finding, in full."}, "assignee": {"type": "string", "description": "Optional suggested assignee."}, "sandbox": {"type": "string", "description": "Optional suggested sandbox name."}, "status": {"type": "string", "enum": ["backlog", "ready"], "description": "Initial status; defaults to backlog."}}}},
                 {"name": UPDATE_TASK_TOOL, "description": "Update a task in your lineage (or, as the root/orchestrator, any task in your project) so the next dispatch picks it up: re-pin its assignee (must be a headless-capable agent) or sandbox (a centrally configured sandbox the orchestration policy allows; never 'local'), set its cooperative bounds, and/or append text to its brief. Written through to the repo definition and the operations copy, so it is not reverted at dispatch. Refused while the task is running for a sandbox change. Returns {id, updated, definition_updated}.", "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer", "description": "Numeric task id."}, "assignee": {"type": "string"}, "sandbox": {"type": "string"}, "idle_timeout": {"type": "integer", "minimum": 1, "description": "Seconds without output before the run is idle-stopped."}, "max_seconds": {"description": "Soft total ceiling in seconds, or \"none\".", "anyOf": [{"type": "integer", "minimum": 1}, {"type": "string", "enum": ["none"]}]}, "max_continuations": {"type": "integer", "minimum": 0}, "max_tool_calls": {"type": "integer", "minimum": 1}, "body_addendum": {"type": "string", "description": "Text appended to the task's brief."}}}},
                 {"name": VERIFY_SUBTASK_TOOL, "description": "Run the route's configured `verify` commands (e.g. cargo check/test) ON THE HOST in a subtask's checkout and return {passed, exit_code, timed_out, output_capped, commands_run, output_tail}. Use this instead of building in your own box. Bounded by `timeout_seconds` (default 1200, max 1800); a command flooding output (log over 16 MiB) is killed and reported as output_capped. Refused when the route has no `verify` configured, when the route comes from an included fragment, and for repo-only task definitions (no host state). Only for tasks in your lineage (the root: any task in its project).", "inputSchema": {"type": "object", "required": ["subtask_id"], "properties": {"subtask_id": {"type": "string"}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800}, "tail_lines": {"type": "integer", "minimum": 1, "maximum": 500}}}},
-                {"name": SUBTASK_LOG_TOOL, "description": "Tail of a subtask's latest session log (the real agent output, which the recap may replace with a budget verdict), secrets redacted like recaps. Returns {subtask_id, session_id, sessions, truncated, tail}. Only for tasks in your lineage (the root: any task in its project).", "inputSchema": {"type": "object", "required": ["subtask_id"], "properties": {"subtask_id": {"type": "string"}, "tail_lines": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Lines from the end (default 80)."}}}}
+                {"name": SUBTASK_LOG_TOOL, "description": "Tail of a subtask's latest session log (the real agent output, which the recap may replace with a budget verdict), secrets redacted like recaps. Returns {subtask_id, session_id, sessions, truncated, tail}. Only for tasks in your lineage (the root: any task in its project).", "inputSchema": {"type": "object", "required": ["subtask_id"], "properties": {"subtask_id": {"type": "string"}, "tail_lines": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Lines from the end (default 80)."}}}},
+                {"name": SUBTASK_STATUS_TOOL, "description": "Is a subtask alive? Asks the sandbox primitive itself (`msb ls` / the container engine), not the task file: returns {status, primitive, box_name, box_state, box_state_error, host_pids, seconds_since_output, run_live}. A quiet worker has a running box and a recent seconds_since_output; a dead one has an absent/stopped box or no live host process. Only for tasks in your lineage (the root: any task in its project).", "inputSchema": {"type": "object", "required": ["subtask_id"], "properties": {"subtask_id": {"type": "string"}}}},
+                {"name": CANCEL_SUBTASK_TOOL, "description": "Cancel a subtask YOU spawned (or one of its descendants): stops its in-flight run, tears down its box, and marks the task failed with your reason (recorded in its recap). Refused for a task that already settled. Returns {previous_status, box_name, teardown_errors, run_aborted}.", "inputSchema": {"type": "object", "required": ["subtask_id", "reason"], "properties": {"subtask_id": {"type": "string"}, "reason": {"type": "string", "description": "Why it is cancelled (max 2048 bytes)."}}}}
             ]
         })
     }
@@ -2212,6 +2340,35 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
                 match self.subtask_log(parent_id, &sid, usize_arg(&args, "tail_lines")) {
                     Ok(log) => {
                         let mut payload = json!(log);
+                        payload["subtask_id"] = json!(sid);
+                        rpc_result(id, tool_text(&payload.to_string(), false))
+                    }
+                    Err(error) => rpc_result(id, tool_text(&error, true)),
+                }
+            }
+            SUBTASK_STATUS_TOOL => {
+                let Some(sid) = str_arg(&args, "subtask_id") else {
+                    return rpc_error(id, -32602, "subtask_status requires a `subtask_id`");
+                };
+                match self.subtask_status(parent_id, &sid) {
+                    Ok(liveness) => {
+                        let mut payload = json!(liveness);
+                        payload["subtask_id"] = json!(sid);
+                        rpc_result(id, tool_text(&payload.to_string(), false))
+                    }
+                    Err(error) => rpc_result(id, tool_text(&error, true)),
+                }
+            }
+            CANCEL_SUBTASK_TOOL => {
+                let Some(sid) = str_arg(&args, "subtask_id") else {
+                    return rpc_error(id, -32602, "cancel_subtask requires a `subtask_id`");
+                };
+                let Some(reason) = str_arg(&args, "reason") else {
+                    return rpc_error(id, -32602, "cancel_subtask requires a `reason`");
+                };
+                match self.cancel_subtask(parent_id, &sid, &reason) {
+                    Ok(outcome) => {
+                        let mut payload = json!(outcome);
                         payload["subtask_id"] = json!(sid);
                         rpc_result(id, tool_text(&payload.to_string(), false))
                     }
@@ -2973,7 +3130,9 @@ deny_sandboxes = ["local"]
                 CREATE_TASK_TOOL,
                 UPDATE_TASK_TOOL,
                 VERIFY_SUBTASK_TOOL,
-                SUBTASK_LOG_TOOL
+                SUBTASK_LOG_TOOL,
+                SUBTASK_STATUS_TOOL,
+                CANCEL_SUBTASK_TOOL
             ]
         );
         // #645: the combined create+run tool is gone; creation and launch are
@@ -4232,6 +4391,7 @@ deny_sandboxes = ["local"]
     struct StubSubtaskHost {
         verified: Arc<Mutex<Vec<(String, String, Duration, usize)>>>,
         logged: Arc<Mutex<Vec<(String, String, usize)>>>,
+        cancelled: Arc<Mutex<Vec<(String, String, String)>>>,
     }
 
     impl SubtaskHost for StubSubtaskHost {
@@ -4255,6 +4415,31 @@ deny_sandboxes = ["local"]
                 output_capped: false,
                 commands_run: vec!["cargo test".to_owned()],
                 output_tail: "test result: FAILED\nGITHUB_TOKEN=leaked-value".to_owned(),
+            })
+        }
+
+        fn liveness(&self, _project: &Path, id: &str) -> Result<SubtaskLiveness, String> {
+            Ok(SubtaskLiveness {
+                status: "running".to_owned(),
+                primitive: Some("microsandbox".to_owned()),
+                box_name: Some(format!("varda-sbx-{id}")),
+                box_state: Some("running".to_owned()),
+                seconds_since_output: Some(12),
+                ..Default::default()
+            })
+        }
+
+        fn cancel(&self, project: &Path, id: &str, reason: &str) -> Result<CancelOutcome, String> {
+            self.cancelled.lock().unwrap().push((
+                project.display().to_string(),
+                id.to_owned(),
+                reason.to_owned(),
+            ));
+            Ok(CancelOutcome {
+                previous_status: "running".to_owned(),
+                box_name: Some(format!("varda-sbx-{id}")),
+                teardown_errors: Vec::new(),
+                run_aborted: false,
             })
         }
 
@@ -4385,5 +4570,110 @@ deny_sandboxes = ["local"]
         let result = broker.subtask_result("child").unwrap();
         let recap = result["recap"].as_str().unwrap();
         assert!(!recap.contains("abc123"), "{recap}");
+    }
+    // --- subtask_status + cancel_subtask (task #1582) --------------------
+
+    #[test]
+    fn subtask_status_refuses_outside_lineage_and_reports_in_process_liveness() {
+        let broker = host_broker("1", StubSubtaskHost::default());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        let sibling = broker.run_subtask("1", "11").unwrap();
+        let err = broker.subtask_status(&worker, &sibling).unwrap_err();
+        assert!(err.contains("lineage"), "{err}");
+
+        let status = broker.subtask_status("1", &worker).unwrap();
+        assert_eq!(status.box_state.as_deref(), Some("running"));
+        assert_eq!(status.seconds_since_output, Some(12));
+        assert_eq!(status.run_live, None, "MockLauncher registers no handle");
+    }
+
+    #[tokio::test]
+    async fn subtask_status_reports_a_live_then_finished_in_process_run() {
+        let state = SharedSpawnState::new();
+        let broker = SpawnBroker::with_shared_state(base_policy(), "1", 0, state.clone(), MockLauncher::new())
+            .with_task_control_plane(StubControlPlane::new(), PathBuf::from("/proj/a"))
+            .with_subtask_host(StubSubtaskHost::default());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        state.insert_handle(worker.clone(), tokio::spawn(async move {
+            let _ = rx.await;
+        }));
+        assert_eq!(broker.subtask_status("1", &worker).unwrap().run_live, Some(true));
+        tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.has_live_handle(&worker) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the handle finishes promptly");
+        assert_eq!(broker.subtask_status("1", &worker).unwrap().run_live, Some(false));
+    }
+
+    #[tokio::test]
+    async fn cancel_subtask_aborts_the_run_releases_the_slot_and_marks_failed() {
+        let state = SharedSpawnState::new();
+        let host = StubSubtaskHost::default();
+        let broker = SpawnBroker::with_shared_state(base_policy(), "1", 0, state.clone(), MockLauncher::new())
+            .with_task_control_plane(StubControlPlane::new(), PathBuf::from("/proj/a"))
+            .with_subtask_host(host.clone());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        assert_eq!(broker.children_of("1"), 1);
+        // A run that would never finish on its own.
+        state.insert_handle(worker.clone(), tokio::spawn(std::future::pending::<()>()));
+
+        let outcome = broker.cancel_subtask("1", &worker, "wedged after 40 min").unwrap();
+        assert!(outcome.run_aborted);
+        assert_eq!(outcome.box_name.as_deref(), Some("varda-sbx-10"));
+        assert_eq!(broker.children_of("1"), 0, "the fan-out slot is released");
+        assert_eq!(
+            host.cancelled.lock().unwrap()[0],
+            ("/proj/a".to_owned(), "10".to_owned(), "wedged after 40 min".to_owned())
+        );
+        let handle = state.drain_handles().pop().unwrap().1;
+        let joined = tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap();
+        assert!(joined.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn cancel_subtask_is_only_for_the_callers_own_descendants() {
+        let host = StubSubtaskHost::default();
+        let broker = host_broker("1", host.clone());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        let sibling = broker.run_subtask("1", "11").unwrap();
+        // Even the root may not cancel a project task it never spawned...
+        let err = broker.cancel_subtask("1", "42", "stop").unwrap_err();
+        assert!(err.contains("not a subtask"), "{err}");
+        // ...a worker may not cancel a sibling, itself, or its parent...
+        for target in [sibling.as_str(), worker.as_str(), "1"] {
+            let err = broker.cancel_subtask(&worker, target, "stop").unwrap_err();
+            assert!(err.contains("not a subtask"), "{target}: {err}");
+        }
+        // ...and a reason is mandatory and bounded.
+        assert!(broker.cancel_subtask("1", &worker, "  ").is_err());
+        let long = "x".repeat(MAX_CANCEL_REASON_BYTES + 1);
+        assert!(broker.cancel_subtask("1", &worker, &long).is_err());
+        assert!(host.cancelled.lock().unwrap().is_empty(), "denials never reach the host");
+    }
+
+    #[test]
+    fn rpc_cancel_and_status_require_their_arguments() {
+        let broker = host_broker("1", StubSubtaskHost::default());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        let call = |name: &str, args: Value| {
+            broker.handle_rpc(
+                "1",
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": name, "arguments": args}}),
+            )
+        };
+        assert_eq!(call(CANCEL_SUBTASK_TOOL, json!({"subtask_id": worker}))["error"]["code"], json!(-32602));
+        assert_eq!(call(SUBTASK_STATUS_TOOL, json!({}))["error"]["code"], json!(-32602));
+        let resp = call(CANCEL_SUBTASK_TOOL, json!({"subtask_id": worker, "reason": "superseded"}));
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        let resp = call(SUBTASK_STATUS_TOOL, json!({"subtask_id": worker}));
+        let status: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(status["box_state"], json!("running"));
     }
 }
