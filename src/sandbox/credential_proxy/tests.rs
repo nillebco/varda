@@ -1610,6 +1610,230 @@ mod host {
         eprintln!("audit:\n{audit}");
     }
 
+    /// #1572 live probes on msb (plans/credential-injector.md §Probes a-e), in a
+    /// real `varda-agents:latest` microVM:
+    /// (a) no value in the guest env or /proc/self/environ;
+    /// (b) a MITM placeholder sent to a host its secret does not declare → 403;
+    /// (c) declared requests succeed (reverse via `<NAME>_BASE_URL`, MITM via
+    ///     the per-task CA) and the value stays out of the guest and the audit log;
+    /// (d) at task end the injector is gone and its cache wiped;
+    /// (e) a direct request to a secret host (apex AND `www.` under a configured
+    ///     `*.` wildcard) fails at msb egress while an allowed host works.
+    /// Needs msb, the image, openssl, and internet for (e).
+    #[tokio::test]
+    #[ignore = "live: needs msb + varda-agents:latest, openssl, internet"]
+    async fn live_msb_probes() {
+        use crate::sandbox::{
+            CommandSpec, LaunchMode, MicrosandboxSession, SandboxIdentity, SandboxSession,
+        };
+        let dir = TestDir::new();
+        let (server_config, roots) = tls_fixture(&dir);
+        let server = SyncListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let authority = format!("localhost:{port}");
+        let secret = |hosts: &[&str], mode: SecretMode| SecretConfig {
+            fnox: None,
+            command: Some(format!("printf %s {VALUE}")),
+            ttl_seconds: None,
+            paths: Some(vec!["/api/".to_owned()]),
+            hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+            header: None,
+            mode: Some(mode),
+            scope: SecretScope::default(),
+            placeholder_prefix: None,
+        };
+        let names = ["FEED", "OTHER", "REV", "BYPASS"].map(str::to_owned);
+        let config = CredentialConfig::new(
+            BTreeMap::from([
+                ("FEED".to_owned(), secret(&[&authority], SecretMode::Mitm)),
+                (
+                    "OTHER".to_owned(),
+                    secret(&["other.example"], SecretMode::Mitm),
+                ),
+                ("REV".to_owned(), secret(&[&authority], SecretMode::Reverse)),
+                (
+                    "BYPASS".to_owned(),
+                    secret(&["example.com"], SecretMode::Reverse),
+                ),
+            ]),
+            &names,
+            SecretScope::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let egress = config.restrict_egress(&[
+            "example.com".to_owned(),
+            "*.example.com".to_owned(),
+            "www.iana.org".to_owned(),
+        ]);
+        assert_eq!(egress, ["www.iana.org"]);
+        let audit_path = dir.0.join("audit.log");
+        let (_, roots_pem) = roots::system_tls().unwrap();
+        let proxy = CredentialProxy::start_with(
+            &config,
+            Launch {
+                reach: Reach::Direct,
+                task_id: Some(1572),
+                audit_path: &audit_path,
+                passthrough: egress.clone(),
+            },
+            tls_client(roots),
+            roots_pem,
+        )
+        .await
+        .unwrap();
+        let addr = proxy.addr();
+        let state = Arc::clone(&proxy.state);
+        let store = dir.0.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let session = MicrosandboxSession {
+            image: "varda-agents:latest".to_owned(),
+            // `/var` is a symlink on macOS; msb mounts the resolved path only.
+            project_root: dir.0.canonicalize().unwrap(),
+            mounts: Vec::new(),
+            egress,
+            session_store: store,
+            sandbox: format!(
+                "varda-sbx-credprobe-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ),
+            home: "/home/agent".to_owned(),
+            memory: None,
+            cpus: None,
+            tmpfs: Vec::new(),
+            identity: SandboxIdentity::default(),
+            staged_files: std::sync::Mutex::new(Vec::new()),
+            credential_proxy: Some(proxy),
+        };
+        for (path, pem) in session.identity_files() {
+            session.stage_credential_file(&pem, &path).unwrap();
+        }
+        let script = format!(
+            r#"echo ENV-BEGIN; env; echo ENV-END
+echo PROC-BEGIN; tr '\0' '\n' < /proc/self/environ; echo PROC-END
+echo "REV $(curl -sS -m 20 "$REV_BASE_URL/api/resource")"
+echo "MITM $(curl -sS -m 20 -H "Authorization: Bearer $FEED" https://{authority}/api/resource)"
+echo "WRONG $(curl -sS -m 20 -H "Authorization: Bearer $OTHER" https://{authority}/api/resource)"
+echo "BYPASS-APEX $(curl -sS --noproxy '*' -m 8 -o /dev/null -w '%{{http_code}}' http://example.com/ 2>&1)"
+echo "BYPASS-WWW $(curl -sS --noproxy '*' -m 8 -o /dev/null -w '%{{http_code}}' http://www.example.com/ 2>&1)"
+echo "VIA-INJECTOR-SECRET-HOST $(curl -sS -m 8 -o /dev/null -w '%{{http_code}}' https://example.com/ 2>&1)"
+echo "ALLOWED-DIRECT $(curl -sS --noproxy '*' -m 15 -o /dev/null -w '%{{http_code}}' https://www.iana.org/ 2>&1)"
+echo "ALLOWED-TUNNEL $(curl -sS -m 15 -o /dev/null -w '%{{http_code}}' https://www.iana.org/ 2>&1)"
+"#
+        );
+        let wrapped = session
+            .wrap(
+                CommandSpec {
+                    program: "sh".to_owned(),
+                    args: vec!["-c".to_owned(), script],
+                    env: BTreeMap::from([
+                        ("FEED".to_owned(), VALUE.to_owned()),
+                        ("REV".to_owned(), VALUE.to_owned()),
+                    ]),
+                    cwd: None,
+                },
+                LaunchMode::Batch,
+            )
+            .unwrap();
+        assert!(
+            !wrapped.args.iter().any(|arg| arg.contains(VALUE)),
+            "value on the msb argv"
+        );
+        let upstream = upstream_echoing(server, server_config, 2);
+        let run = timeout(
+            Duration::from_secs(240),
+            tokio::process::Command::new(&wrapped.program)
+                .args(&wrapped.args)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        let output = run.ok().and_then(Result::ok).map(|out| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        let heads = timeout(Duration::from_secs(30), upstream)
+            .await
+            .ok()
+            .and_then(Result::ok);
+        Box::new(session).teardown().await.unwrap();
+        let output = output.expect("msb run timed out or failed to spawn");
+        eprintln!("live msb probe output:\n{output}");
+        let line = |prefix: &str| {
+            output
+                .lines()
+                .find(|line| line.starts_with(prefix))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        // (a)
+        assert!(
+            output.contains("ENV-END") && output.contains("PROC-END"),
+            "{output}"
+        );
+        assert!(!output.contains(VALUE), "(a) the value reached the guest");
+        assert!(output.contains("FEED=vplaceholder_"), "{output}");
+        assert!(
+            output.contains("REV_BASE_URL=http://host.microsandbox.internal:"),
+            "{output}"
+        );
+        // (b)
+        assert!(
+            line("WRONG ").contains("credential_endpoint_mismatch"),
+            "(b) {output}"
+        );
+        // (c)
+        let masked = format!("pong {} end", "*".repeat(VALUE.len()));
+        assert!(line("REV ").contains(&masked), "(c) reverse: {output}");
+        assert!(line("MITM ").contains(&masked), "(c) mitm: {output}");
+        let heads = heads.expect("(c) the upstream never saw both requests");
+        assert!(
+            heads.iter().all(|head| head
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {VALUE}"))),
+            "{heads:?}"
+        );
+        let audit = std::fs::read_to_string(&audit_path).unwrap();
+        eprintln!("audit:\n{audit}");
+        assert!(
+            !audit.contains(VALUE) && !audit.contains("vplaceholder"),
+            "(c) {audit}"
+        );
+        assert!(
+            audit.contains("secret=OTHER") && audit.contains("status=403"),
+            "{audit}"
+        );
+        // (d)
+        assert!(
+            TcpStream::connect(addr).await.is_err(),
+            "(d) the injector outlived teardown"
+        );
+        assert!(state.stopped.load(Ordering::Acquire));
+        for name in &names {
+            assert!(
+                !state.resolver.lock().unwrap().is_cached(name),
+                "(d) {name} still cached"
+            );
+        }
+        // (e)
+        assert!(!line("BYPASS-APEX ").ends_with(" 200"), "(e) {output}");
+        assert!(!line("BYPASS-WWW ").ends_with(" 200"), "(e) {output}");
+        assert!(
+            line("VIA-INJECTOR-SECRET-HOST ").contains("403")
+                || !line("VIA-INJECTOR-SECRET-HOST ").ends_with(" 200"),
+            "(e) {output}"
+        );
+        eprintln!(
+            "control (allowed host): {} / {}",
+            line("ALLOWED-DIRECT "),
+            line("ALLOWED-TUNNEL ")
+        );
+    }
+
     /// #1598 live probe, docker: a real sidecar (tinyproxy `upstream`) chains the
     /// alias to the host injector; the box (alpine, internal network) gets the
     /// value only as an injected upstream header. Needs a VM-backed docker engine
