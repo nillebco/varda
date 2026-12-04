@@ -5,10 +5,15 @@
 //!
 //! It is pattern-based: the host does not hold the values of the secrets a run
 //! used (they are resolved lazily and never stored), so it removes what LOOKS
-//! like a credential — well-known token prefixes, bare JWTs, URL userinfo,
-//! bearer tokens, PEM private keys (including a block whose BEGIN line was cut
-//! off by a tail), and the value of any `KEY=value` / `key: value` pair whose
-//! key names a secret. It reduces accidental leaks; it is not a guarantee.
+//! like a credential — well-known token prefixes, bare JWTs, bare 40-character
+//! AWS secret access keys, URL userinfo, bearer tokens, PEM private keys
+//! (including a block whose BEGIN line was cut off by a tail), the value of any
+//! `KEY=value` / `key: value` pair whose key names a secret, and the body of a
+//! YAML block scalar (`password: |`) under such a key. It reduces accidental
+//! leaks; it is not a guarantee.
+//!
+//! Every scanner is a hand-written single pass with no backtracking, so the
+//! cost stays linear in the input (no regex engine, no catastrophic cases).
 
 /// Replacement for a redacted value.
 pub const REDACTED: &str = "<redacted>";
@@ -59,16 +64,44 @@ const SECRET_KEY_WORDS: &[&str] = &[
 /// preserved, so a redacted log tail keeps its line count.
 pub fn redact_secrets(text: &str) -> String {
     let orphan_keys = orphan_pem_ranges(text);
+    let mut orphan_idx = 0;
     let mut out = String::with_capacity(text.len());
     let mut in_private_key = false;
+    // Indentation of a `secret_key: |` header whose block-scalar body is being
+    // redacted: lines indented deeper (or blank) belong to the body.
+    let mut yaml_secret_block: Option<usize> = None;
     let mut pos = 0;
     for line in text.split_inclusive('\n') {
         let line_start = pos;
         pos += line.len();
         let (body, eol) = split_eol(line);
+        if let Some(indent) = yaml_secret_block {
+            if body.trim().is_empty() {
+                out.push_str(line);
+                continue;
+            }
+            let line_indent = leading_indent(body);
+            if line_indent > indent {
+                out.push_str(&body[..line_indent]);
+                out.push_str(REDACTED);
+                out.push_str(eol);
+                continue;
+            }
+            yaml_secret_block = None;
+        }
+        if let Some(indent) = yaml_secret_block_header(body) {
+            yaml_secret_block = Some(indent);
+        }
+        // Ranges are sorted and disjoint and lines arrive in order, so a
+        // cursor keeps this lookup amortized O(1) per line; scanning from the
+        // first range for every line is quadratic on a tail that holds many
+        // cut key blocks (#1622).
+        while orphan_idx < orphan_keys.len() && orphan_keys[orphan_idx].1 <= line_start {
+            orphan_idx += 1;
+        }
         if let Some(&(start, end)) = orphan_keys
-            .iter()
-            .find(|(s, e)| line_start >= *s && line_start < *e)
+            .get(orphan_idx)
+            .filter(|(s, e)| line_start >= *s && line_start < *e)
         {
             // A private key block whose BEGIN line is missing (a tail cut
             // inside the block): redact the body through the END marker,
@@ -103,7 +136,8 @@ pub fn redact_secrets(text: &str) -> String {
         let redacted = redact_keyed_values(&redacted);
         let redacted = redact_bearer(&redacted);
         let redacted = redact_jwts(&redacted);
-        out.push_str(&redact_prefixed_tokens(&redacted));
+        let redacted = redact_prefixed_tokens(&redacted);
+        out.push_str(&redact_aws_secret_keys(&redacted));
         out.push_str(eol);
     }
     out
@@ -235,21 +269,25 @@ fn redact_url_userinfo(line: &str) -> String {
     out
 }
 
-/// `Bearer <token>` / `Basic <token>` (case-insensitive) → the scheme kept, the
-/// token redacted.
+/// `Bearer <token>` / `Basic <token>` (case-insensitive, any run of spaces or
+/// tabs between scheme and token) → the scheme kept, the token redacted.
 fn redact_bearer(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     while i < line.len() {
-        let scheme = ["bearer ", "basic "]
+        let scheme = ["bearer", "basic"]
             .into_iter()
             .find(|scheme| lower[i..].starts_with(scheme))
-            .filter(|_| i == 0 || !line.as_bytes()[i - 1].is_ascii_alphanumeric());
+            .filter(|_| i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
         if let Some(scheme) = scheme {
-            let value_start = i + scheme.len();
-            let value_end = token_end(line.as_bytes(), value_start);
-            if value_end > value_start {
+            let mut value_start = i + scheme.len();
+            while value_start < bytes.len() && matches!(bytes[value_start], b' ' | b'\t') {
+                value_start += 1;
+            }
+            let value_end = token_end(bytes, value_start);
+            if value_start > i + scheme.len() && value_end > value_start {
                 out.push_str(&line[i..value_start]);
                 out.push_str(REDACTED);
                 i = value_end;
@@ -261,6 +299,89 @@ fn redact_bearer(line: &str) -> String {
         i += next;
     }
     out
+}
+
+/// Length of an AWS secret access key: 40 base64 characters.
+const AWS_SECRET_KEY_LEN: usize = 40;
+
+/// A bare AWS secret access key (no `aws_secret_access_key=` in front, which
+/// [`redact_keyed_values`] already covers): a standalone run of exactly 40
+/// `[A-Za-z0-9+/]` characters mixing upper case, lower case and digits. The
+/// mix keeps 40-hex git SHAs (no upper case) intact; the standalone rule
+/// (no `[A-Za-z0-9+/=._-]` on either side) keeps longer blobs and file paths
+/// with an extension intact. Single pass: each run is scanned once.
+fn redact_aws_secret_keys(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let in_key = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/');
+    let adjacent = |b: u8| in_key(b) || matches!(b, b'=' | b'.' | b'_' | b'-');
+    let mut out = String::with_capacity(line.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !in_key(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && in_key(bytes[i]) {
+            i += 1;
+        }
+        let run = &bytes[start..i];
+        let standalone = (start == 0 || !adjacent(bytes[start - 1]))
+            && (i == bytes.len() || !adjacent(bytes[i]));
+        if standalone
+            && run.len() == AWS_SECRET_KEY_LEN
+            && run.iter().any(u8::is_ascii_uppercase)
+            && run.iter().any(u8::is_ascii_lowercase)
+            && run.iter().any(u8::is_ascii_digit)
+        {
+            out.push_str(&line[copied..start]);
+            out.push_str(REDACTED);
+            copied = i;
+        }
+    }
+    out.push_str(&line[copied..]);
+    out
+}
+
+/// Width of the leading space/tab run of `line`.
+fn leading_indent(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
+/// `<indent>[- ]key: |` (or `>`, with optional chomping/indentation indicators
+/// and a trailing comment) where `key` names a secret: the start of a YAML
+/// block scalar whose following, deeper-indented lines are the secret. Returns
+/// the header's indentation. Spaces/tabs around the colon and after a `-` are
+/// tolerated (`password : |` is valid YAML, and [`redact_keyed_values`] already
+/// accepts the inline form).
+fn yaml_secret_block_header(line: &str) -> Option<usize> {
+    let indent = leading_indent(line);
+    let rest = &line[indent..];
+    let rest = match rest.strip_prefix('-') {
+        Some(after_dash) => after_dash.trim_start_matches([' ', '\t']),
+        None => rest,
+    };
+    let rest = rest.trim_start_matches(['"', '\'']);
+    let key_len = rest.bytes().take_while(|b| is_key_byte(*b)).count();
+    if key_len == 0 {
+        return None;
+    }
+    let key = rest[..key_len].to_ascii_uppercase();
+    if !SECRET_KEY_WORDS.iter().any(|word| key.contains(word)) {
+        return None;
+    }
+    let rest = rest[key_len..]
+        .trim_start_matches(['"', '\''])
+        .trim_start_matches([' ', '\t']);
+    let rest = rest.strip_prefix(':')?.trim_start_matches([' ', '\t']);
+    let indicator = rest.strip_prefix(['|', '>'])?;
+    let modifiers = indicator
+        .bytes()
+        .take_while(|b| matches!(b, b'+' | b'-') || b.is_ascii_digit())
+        .count();
+    let tail = indicator[modifiers..].trim_start_matches([' ', '\t']);
+    (tail.is_empty() || tail.starts_with('#')).then_some(indent)
 }
 
 /// A bare JWT (`eyJ…`.`eyJ…`.`signature`) — e.g. an OIDC id_token echoed into
@@ -488,6 +609,111 @@ mod tests {
         assert!(!out.contains("MIIEvQIBADAN"), "{out}");
         assert!(out.contains("after the block"), "rest of text swallowed: {out}");
         assert_eq!(out.lines().count(), text.lines().count());
+    }
+
+    #[test]
+    fn redacts_bare_aws_secret_keys_but_not_git_shas_or_paths() {
+        let key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let text = format!(
+            "secret {key}\n\"{key}\"\ncommit 3f2a9c1e5b7d4a6f8e0c2b4d6f8a0c2e4b6d8f0a\n\
+             upper 3F2A9C1E5B7D4A6F8E0C2B4D6F8A0C2E4B6D8F0A\n\
+             path Users/nilleb/dev/nillebco/varda/src/m1.rs\n\
+             longer {key}AB and 39 {}\n",
+            &key[..39]
+        );
+        let out = redact_secrets(&text);
+        assert_eq!(out.matches(key).count(), 1, "only the 42-char run keeps it: {out}");
+        assert!(out.starts_with("secret <redacted>\n\"<redacted>\"\n"), "{out}");
+        assert!(out.contains("3f2a9c1e5b7d4a6f8e0c2b4d6f8a0c2e4b6d8f0a"), "git sha: {out}");
+        assert!(out.contains("3F2A9C1E5B7D4A6F8E0C2B4D6F8A0C2E4B6D8F0A"), "{out}");
+        assert!(out.contains("src/m1.rs"), "{out}");
+        assert!(out.contains(&format!("{key}AB")), "41 chars is not a key: {out}");
+        assert!(out.contains(&key[..39]), "39 chars is not a key: {out}");
+    }
+
+    #[test]
+    fn redacts_yaml_block_scalar_secret_bodies() {
+        let text = "db:\n  password: |\n    hunter2-line-one\n\n    hunter2-line-two\n  user: ivo\n\
+                    private_key: >-  # folded\n  MIIEvQ-body\nnext: kept\n\
+                    description: |\n  plain prose stays\n";
+        let out = redact_secrets(text);
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(!out.contains("MIIEvQ-body"), "{out}");
+        assert!(out.contains("  user: ivo"), "block ends at a shallower line: {out}");
+        assert!(out.contains("next: kept"), "{out}");
+        assert!(out.contains("plain prose stays"), "non-secret block untouched: {out}");
+        assert!(out.contains("    <redacted>\n"), "indentation kept: {out}");
+        assert_eq!(out.lines().count(), text.lines().count(), "{out}");
+    }
+
+    #[test]
+    fn redacts_yaml_block_scalar_headers_with_extra_whitespace() {
+        // Valid YAML shapes whose inline form `redact_keyed_values` already
+        // accepts: space/tab before the colon, several spaces after a list `-`.
+        let text = "password : |\n  hunter2-one\nnext: kept\n\
+                    api_key\t: >\n  hunter2-two\nnext: kept\n\
+                    -  secret: |\n    hunter2-three\nnext: kept\n";
+        let out = redact_secrets(text);
+        for secret in ["hunter2-one", "hunter2-two", "hunter2-three"] {
+            assert!(!out.contains(secret), "{secret} leaked: {out}");
+        }
+        assert_eq!(out.matches("next: kept").count(), 3, "{out}");
+        assert_eq!(out.lines().count(), text.lines().count(), "{out}");
+    }
+
+    #[test]
+    fn orphan_lookup_handles_ranges_separated_by_plain_lines() {
+        let text = "AAAA\n-----END RSA PRIVATE KEY-----\nplain one\nplain two\n\
+                    BBBB\n-----END RSA PRIVATE KEY-----\nplain three\n";
+        let out = redact_secrets(text);
+        assert!(!out.contains("AAAA"), "{out}");
+        assert!(!out.contains("BBBB"), "{out}");
+        for kept in ["plain one", "plain two", "plain three"] {
+            assert!(out.contains(kept), "{kept} lost: {out}");
+        }
+        assert_eq!(out.lines().count(), text.lines().count(), "{out}");
+    }
+
+    #[test]
+    fn redacts_bearer_and_basic_tokens_after_tabs() {
+        let text = "Bearer\tabc123tok\nsent basic \t dXNlcjpwYXNz now\nbearers are fine\nbearer\n";
+        let out = redact_secrets(text);
+        assert!(!out.contains("abc123tok"), "{out}");
+        assert!(!out.contains("dXNlcjpwYXNz"), "{out}");
+        assert!(out.contains("Bearer\t<redacted>"), "{out}");
+        assert!(out.contains("bearers are fine"), "{out}");
+        assert!(out.ends_with("bearer\n"), "{out}");
+    }
+
+    #[test]
+    fn scanners_stay_linear_on_adversarial_input() {
+        // Long runs that each scanner would re-scan from every offset if it
+        // backtracked. A quadratic pass over 1 MiB would take far longer.
+        let big = 1 << 20;
+        for text in [
+            "A1b".repeat(big / 3),
+            "bearer\t".repeat(big / 7),
+            format!("password: |\n{}", "  x\n".repeat(big / 4)),
+            "eyJ".repeat(big / 3),
+            "a+".repeat(big / 2),
+            // Many cut PEM blocks followed by plain lines: the orphan-range
+            // lookup must not re-scan earlier ranges for every line (#1622).
+            // Sized so a quadratic lookup blows the bound (~30 s) while a
+            // linear one stays far below it.
+            format!(
+                "{}{}",
+                "AAAA\n-----END RSA PRIVATE KEY-----\n".repeat(big / 16),
+                "plain line\n".repeat(big / 16)
+            ),
+        ] {
+            let started = std::time::Instant::now();
+            let _ = redact_secrets(&text);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "took {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[test]

@@ -193,7 +193,9 @@ is read-only in the box, and the resident must not build):
      branch: `git branch feat/<slug> HEAD`. Never switch branches while workers
      are integrating, because the merge target is the checked-out branch.
    - Publish it with `git_push(branch="feat/<slug>")`. gcp-broker refuses
-     `main`/`master`/`release/*`, so never try to push those.
+     the protected branches `main`, `master`, `develop`, `production`, `prod`,
+     `release/*` and `gh-pages` (plus any the repo policy adds), so never try
+     to push those.
    - Open the PR with `gh_pr_create(head="feat/<slug>", title, body)`. The body
      lists the task ids, the reviewer verdicts, the post-merge gate result, and
      any G5 dependency-manifest changes.

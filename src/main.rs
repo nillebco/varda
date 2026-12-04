@@ -2667,7 +2667,7 @@ impl VardaSubtaskHost {
         output
             .stdout
             .lines()
-            .filter(|line| line.contains(box_name))
+            .filter(|line| command_names_box(line, box_name))
             .filter_map(|line| line.split_whitespace().next()?.parse::<u32>().ok())
             .filter(|pid| *pid != std::process::id())
             .collect()
@@ -4356,25 +4356,18 @@ async fn run_task_path_for_parallel(
         .get(&route.agent)
         .expect("routing ensures the selected agent exists");
     let display_name = route.display_name().to_owned();
-    let client = build_client(
-        &config,
-        &display_name,
-        agent_config,
-        &route.sandbox,
-        &route.route_mounts,
-        &route.route_env,
-        route.untrusted,
-        task_document.frontmatter.project.as_deref().map(Path::new),
-        task_document
-            .frontmatter
-            .mother_project
-            .as_deref()
-            .map(Path::new),
-        task_document.sandbox_selection(&config),
-        &task_document.frontmatter.bounds.egress,
-        &task_document.frontmatter.bounds.mounts,
-        &task_document.frontmatter.bounds.secrets,
-    )?;
+    // Same effective-plan + resident gate as every other dispatch (#1607). This
+    // path runs `varda run` ready-tasks, `varda run --plan`, AND broker-spawned
+    // subtasks (`run_subtask`), so a resident task reaching it — a Ready resident
+    // picked up by `varda run`, or the resident re-running its own id via the
+    // broker — must be validated, not launched straight from its frontmatter.
+    let plan = plan_task_launch(&config, &task_document, &route, agent_config)?;
+    if let Some(workspace) = resident_workspace_for(&task_path, &task_document)? {
+        enforce_resident_plan(&config, &route.agent, agent_config, &plan, &workspace).context(
+            "resident dispatch refused: the resident task's effective launch violates resident policy",
+        )?;
+    }
+    let client = client_from_plan(&config, &display_name, agent_config, plan)?;
     // POLICY reads (orchestration policy + sandbox-primitive/transport selection)
     // key on the MOTHER repo root via `policy_project`; MOUNT/cwd (the socket dir,
     // the launcher's project root) keeps `project`. For a non-orchestrated task
@@ -6404,6 +6397,88 @@ fn ensure_resident_task_ready(task_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Filename marker of the task `varda orchestrate` scaffolds (and later reuses)
+/// for the resident: `<id>-resident-orchestrator.md`.
+const RESIDENT_TASK_NAME: &str = "resident-orchestrator";
+
+/// True for a resident task file (see [`RESIDENT_TASK_NAME`]). The marker is the
+/// task FILENAME, chosen by the host scaffold; frontmatter the resident can edit
+/// from inside its box plays no part in the decision.
+///
+/// Matches the scaffold's exact shape — `resident-orchestrator` or the
+/// `<id>-resident-orchestrator` the host mints — NOT an arbitrary substring. A
+/// ordinary dev task that merely mentions the marker (e.g.
+/// `1650-fix-resident-orchestrator-egress.md`) is NOT a resident and must keep
+/// its frontmatter overrides on `task run`/`resume`/spawn instead of being
+/// forced through (and refused by) the resident gate.
+fn is_resident_task_path(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem == RESIDENT_TASK_NAME || stem.ends_with(&format!("-{RESIDENT_TASK_NAME}"))
+        })
+}
+
+/// The orchestration workspace a RESIDENT task's launch must be validated against
+/// ([`enforce_resident_plan`]): its `project`. `None` for any other task. A
+/// resident task without a project is refused rather than launched ungated.
+///
+/// Every dispatch of a resident task goes through the resident gate, not only
+/// `varda orchestrate`: `varda task resume` (fresh or captured session),
+/// `varda task run`, `varda task plan`, and the parallel launcher behind
+/// `varda run` (ready-tasks / `--plan`) and the broker's `run_subtask` would
+/// otherwise relaunch it with frontmatter overrides (egress, sandbox, mounts,
+/// secrets) that widen policy (#1607).
+fn resident_workspace_for(
+    task_path: &Path,
+    task_document: &task::TaskDocument,
+) -> Result<Option<PathBuf>> {
+    if !is_resident_task_path(task_path) {
+        return Ok(None);
+    }
+    let project = task_document.frontmatter.project.as_deref().with_context(|| {
+        format!(
+            "resident task {} has no `project`; refusing to launch it outside the resident gate",
+            task_path.display()
+        )
+    })?;
+    Ok(Some(PathBuf::from(project)))
+}
+
+/// Route a resumed task and resolve its effective launch plan; for a resident
+/// task, validate that plan with [`enforce_resident_plan`] exactly as the
+/// `orchestrate` dispatch does (#1607). The client must be built from the
+/// returned plan.
+fn plan_resume_launch(
+    config: &config::Config,
+    task_path: &Path,
+    task_document: &task::TaskDocument,
+) -> Result<(routing::RouteMatch, LaunchPlan)> {
+    let route = routing::match_route_for_task(config, task_document, false)?;
+    let agent_config = config
+        .agents
+        .get(&route.agent)
+        .expect("routing ensures the selected agent exists");
+    let plan = plan_task_launch(config, task_document, &route, agent_config)?;
+    if let Some(workspace) = resident_workspace_for(task_path, task_document)? {
+        enforce_resident_plan(config, &route.agent, agent_config, &plan, &workspace).context(
+            "resident resume refused: the resident task's effective launch violates resident policy",
+        )?;
+    }
+    Ok((route, plan))
+}
+
+/// True when `command_line` names `box_name` as a WHOLE token (#1613): a token
+/// is a maximal run of the box-name charset (`[A-Za-z0-9_.-]`, see
+/// `sanitize_docker_name`), so `varda-sbx-sess-1` does not match
+/// `varda-sbx-sess-10`, while `--name=varda-sbx-sess-1` or a path segment does.
+fn command_names_box(command_line: &str, box_name: &str) -> bool {
+    !box_name.is_empty()
+        && command_line
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+            .any(|token| token == box_name)
+}
+
 /// Resolve or scaffold the RESIDENT task for `workspace`. Reuses an existing
 /// `resident-orchestrator` task under the workspace project when present; otherwise
 /// scaffolds a minimal one whose body points at `.varda/WORKFLOW.md`.
@@ -6412,15 +6487,11 @@ fn resolve_or_scaffold_resident_task(
     workspace: &Path,
     agent: &str,
 ) -> Result<PathBuf> {
-    const RESIDENT_TASK_NAME: &str = "resident-orchestrator";
     if let Ok(existing) = task::list_tasks(config, workspace) {
-        if let Some(found) = existing.into_iter().find(|t| {
-            t.path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(|stem| stem.contains(RESIDENT_TASK_NAME))
-                .unwrap_or(false)
-        }) {
+        if let Some(found) = existing
+            .into_iter()
+            .find(|t| is_resident_task_path(&t.path))
+        {
             return Ok(found.path);
         }
     }
@@ -6648,7 +6719,14 @@ async fn run_task_command_inner(
         .expect("routing ensures the selected agent exists");
     let display_name = route.display_name().to_owned();
     let plan = plan_task_launch(&config, &task_document, &route, agent_config)?;
-    if let Some(workspace) = resident_workspace {
+    // `orchestrate` names the workspace; any other dispatch of a resident task
+    // (`task run`, `task resume` falling back to a fresh session) is detected
+    // from the task file and gated the same way (#1607).
+    let resident_workspace = match resident_workspace {
+        Some(workspace) => Some(workspace.to_path_buf()),
+        None => resident_workspace_for(&task_path, &task_document)?,
+    };
+    if let Some(workspace) = resident_workspace.as_deref() {
         enforce_resident_plan(&config, &route.agent, agent_config, &plan, workspace)
             .context("resident dispatch refused: the resident task's effective launch violates resident policy")?;
         say!(to_stderr, "orchestrate: resident dispatch request validated");
@@ -7073,25 +7151,16 @@ async fn plan_task_command(task_path: &Path) -> Result<()> {
         .get(&route.agent)
         .expect("routing ensures the selected agent exists");
     let display_name = route.display_name().to_owned();
-    let client = build_client(
-        &config,
-        &display_name,
-        agent_config,
-        &route.sandbox,
-        &route.route_mounts,
-        &route.route_env,
-        route.untrusted,
-        task_document.frontmatter.project.as_deref().map(Path::new),
-        task_document
-            .frontmatter
-            .mother_project
-            .as_deref()
-            .map(Path::new),
-        task_document.sandbox_selection(&config),
-        &task_document.frontmatter.bounds.egress,
-        &task_document.frontmatter.bounds.mounts,
-        &task_document.frontmatter.bounds.secrets,
-    )?;
+    // `task plan` launches the agent in the sandbox to draft a plan, so it is a
+    // resident dispatch too (#1607): validate the effective plan, don't build the
+    // client straight from the resident's frontmatter overrides.
+    let plan = plan_task_launch(&config, &task_document, &route, agent_config)?;
+    if let Some(workspace) = resident_workspace_for(&task_path, &task_document)? {
+        enforce_resident_plan(&config, &route.agent, agent_config, &plan, &workspace).context(
+            "resident dispatch refused: the resident task's effective launch violates resident policy",
+        )?;
+    }
+    let client = client_from_plan(&config, &display_name, agent_config, plan)?;
     let outcome = runner::plan_task(
         &config,
         &display_name,
@@ -7198,32 +7267,16 @@ async fn run_captured_resume_command(
     task_document: &task::TaskDocument,
     resume_command: String,
 ) -> Result<()> {
-    let route = routing::match_route_for_task(config, task_document, false)?;
+    // Same plan + resident gate as the orchestrate dispatch (#1607); the client
+    // is built from exactly the validated plan.
+    let (route, plan) = plan_resume_launch(config, task_path, task_document)?;
     println!("estimated_prompt_tokens: {}", route.estimated_prompt_tokens);
     let agent_config = config
         .agents
         .get(&route.agent)
         .expect("routing ensures the selected agent exists");
     let display_name = route.display_name().to_owned();
-    let client = build_client(
-        config,
-        &display_name,
-        agent_config,
-        &route.sandbox,
-        &route.route_mounts,
-        &route.route_env,
-        route.untrusted,
-        task_document.frontmatter.project.as_deref().map(Path::new),
-        task_document
-            .frontmatter
-            .mother_project
-            .as_deref()
-            .map(Path::new),
-        task_document.sandbox_selection(config),
-        &task_document.frontmatter.bounds.egress,
-        &task_document.frontmatter.bounds.mounts,
-        &task_document.frontmatter.bounds.secrets,
-    )?;
+    let client = client_from_plan(config, &display_name, agent_config, plan)?;
     if config.git.auto_commit {
         git::commit_task_file(
             task_path,
@@ -8437,6 +8490,18 @@ mod tests {
         })
         .unwrap();
         (root, project, config)
+    }
+
+    #[test]
+    fn host_pids_match_the_box_name_as_a_whole_token() {
+        let name = "varda-sbx-sess-1";
+        assert!(command_names_box("msb exec varda-sbx-sess-1 -- claude", name));
+        assert!(command_names_box("docker run --name=varda-sbx-sess-1 img", name));
+        assert!(command_names_box("tail /tmp/varda-sbx-sess-1/log", name));
+        assert!(!command_names_box("msb exec varda-sbx-sess-10 -- claude", name));
+        assert!(!command_names_box("msb exec xvarda-sbx-sess-1 -- claude", name));
+        assert!(!command_names_box("msb exec varda-sbx-sess-1.bak", name));
+        assert!(!command_names_box("anything", ""));
     }
 
     #[test]
@@ -10330,6 +10395,105 @@ deny_sandboxes = ["local"]
         let plan = plan_task_launch(config, &task_document, &route, agent_config)?;
         enforce_resident_plan(config, &route.agent, agent_config, &plan, ws)?;
         Ok(plan)
+    }
+
+    /// Write a task for `ws` named `<file_name>` with `extra` frontmatter, load
+    /// it, and run the resume planning path (`plan_resume_launch`) on it.
+    fn resume_gate(
+        config: &config::Config,
+        ws: &Path,
+        file_name: &str,
+        extra: &str,
+    ) -> Result<LaunchPlan> {
+        let dir = std::env::temp_dir().join(format!("varda-resume-gate-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(file_name);
+        fs::write(
+            &path,
+            format!(
+                "---\nproject: {}\nstatus: ready\n{extra}---\n\n# Resident orchestrator\n",
+                ws.display()
+            ),
+        )
+        .unwrap();
+        let task_document = task::load_task(&path).unwrap();
+        let result = plan_resume_launch(config, &path, &task_document).map(|(_, plan)| plan);
+        let _ = fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn resume_of_a_resident_task_goes_through_the_resident_gate() {
+        // #1607: `varda task resume` used to build the client straight from the
+        // task frontmatter, so a resident task widened to github.com relaunched.
+        let ws = resident_tmp("resume-gate");
+        let config = resident_config(&ws, "microsandbox", "\"api.anthropic.com\"");
+        let resident = "12-resident-orchestrator.md";
+
+        let plan = resume_gate(&config, &ws, resident, "")
+            .expect("an unchanged resident task still resumes");
+        assert_eq!(plan.sandbox_name, "orchestration");
+
+        let err = resume_gate(&config, &ws, resident, "egress:\n- github.com\n")
+            .expect_err("a resumed resident task with an egress override must be refused");
+        let text = format!("{err:#}");
+        assert!(text.contains("resident resume refused"), "{text}");
+        assert!(text.contains("github.com"), "{text}");
+
+        let err = resume_gate(&config, &ws, resident, "sandbox: local\n")
+            .expect_err("a resumed resident task re-pinned to `local` must be refused");
+        assert!(format!("{err:#}").contains("resident resume refused"), "{err:#}");
+
+        // A non-resident task keeps its frontmatter overrides on resume.
+        let plan = resume_gate(&config, &ws, "13-ordinary.md", "egress:\n- github.com\n")
+            .expect("a non-resident task is not subject to the resident gate");
+        let ProviderSource::Config { config: sandbox, .. } = &plan.provider else {
+            panic!("expected a project-resolved sandbox");
+        };
+        assert!(sandbox.egress.iter().any(|host| host == "github.com"));
+    }
+
+    #[test]
+    fn resident_tasks_are_detected_by_their_scaffolded_filename() {
+        let doc = |project: Option<&str>| {
+            let frontmatter = match project {
+                Some(project) => format!("---\nproject: {project}\n---\n\n# R\n"),
+                None => "---\nstatus: ready\n---\n\n# R\n".to_owned(),
+            };
+            let path = std::env::temp_dir().join(format!("varda-r-{}.md", uuid::Uuid::new_v4()));
+            fs::write(&path, frontmatter).unwrap();
+            let doc = task::load_task_raw(&path).unwrap();
+            let _ = fs::remove_file(&path);
+            doc
+        };
+        let resident = Path::new("/ops/tasks/p/7-resident-orchestrator.md");
+        assert_eq!(
+            resident_workspace_for(resident, &doc(Some("/ws"))).unwrap(),
+            Some(PathBuf::from("/ws"))
+        );
+        assert!(
+            resident_workspace_for(resident, &doc(None)).is_err(),
+            "a resident task without a project is refused, not launched ungated"
+        );
+        assert_eq!(
+            resident_workspace_for(Path::new("/ops/tasks/p/8-fix-bug.md"), &doc(Some("/ws")))
+                .unwrap(),
+            None
+        );
+        // A dev task that merely MENTIONS the marker is not the resident: it must
+        // not be dragged through the resident gate (which would refuse it once
+        // spawned as an isolated worker, mother_project != project).
+        assert_eq!(
+            resident_workspace_for(
+                Path::new("/ops/tasks/p/1650-fix-resident-orchestrator-egress.md"),
+                &doc(Some("/ws"))
+            )
+            .unwrap(),
+            None
+        );
+        assert!(is_resident_task_path(Path::new(
+            "/ops/tasks/p/resident-orchestrator.md"
+        )));
     }
 
     #[test]

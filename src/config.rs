@@ -745,6 +745,11 @@ pub struct SandboxConfig {
     /// (docs/sandboxing.md, "Offline cargo builds"). Central config only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cargo_vendor: bool,
+    /// Let `cargo_vendor` vendor git dependencies. Off by default: the host
+    /// fetches them with the host user's git credentials (#1600), so a project
+    /// with git deps is refused unless the operator opts in. Central config only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cargo_vendor_git: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     /// Path to a Dockerfile to build the sandbox image from. When set, the
@@ -1169,11 +1174,13 @@ fn reject_varda_central_fields(text: &str, varda_path: &Path) -> Result<()> {
         // `untrusted`) would let it through. Refuse it here, like `secrets_scope`.
         if table
             .get("sandbox")
-            .is_some_and(|sandbox| sandbox.get("cargo_vendor").is_some())
+            .is_some_and(|sandbox| {
+                sandbox.get("cargo_vendor").is_some() || sandbox.get("cargo_vendor_git").is_some()
+            })
         {
             bail!(
-                "`.varda` at {} declares `cargo_vendor`, which only the trusted \
-                 central config may set (it runs `cargo vendor` on the host)",
+                "`.varda` at {} declares `cargo_vendor`/`cargo_vendor_git`, which only the \
+                 trusted central config may set (it runs `cargo vendor` on the host)",
                 varda_path.display()
             );
         }
@@ -1656,6 +1663,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             cargo_vendor: false,
+            cargo_vendor_git: false,
             image: None,
             build: None,
             image_from: None,
@@ -5267,6 +5275,14 @@ mod m6b_tests {
 
         let err = config.resolve_sandbox_for(&proj, &root, None).unwrap_err();
         assert!(err.to_string().contains("cargo_vendor"), "{err}");
+        // Nor the git opt-in (#1600): it widens what the host fetches.
+        fs::write(
+            proj.join(VARDA_FILE),
+            "[sandbox]\nprimitive = \"docker\"\nimage = \"x:1\"\ncargo_vendor_git = true\n",
+        )
+        .unwrap();
+        let err = config.resolve_sandbox_for(&proj, &root, None).unwrap_err();
+        assert!(err.to_string().contains("cargo_vendor_git"), "{err}");
         let _ = fs::remove_dir_all(&root);
     }
 

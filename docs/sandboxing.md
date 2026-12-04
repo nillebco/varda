@@ -98,9 +98,10 @@ cargo_vendor = true
 
 Before such a sandbox launches for a project with a `Cargo.lock`, Varda runs on the **host**
 (which has network) `cargo vendor --locked --versioned-dirs` into
-`<varda_home>/cache/cargo-vendor/<sha256(Cargo.lock)>/`, unless that entry already exists — so
-the first launch after a lockfile change pays for the download and every later launch on the same
-lockfile reuses it. The step is bounded (10 minutes, lock wait included), vendors into a staging
+`<varda_home>/cache/cargo-vendor/<key>/`, where `<key>` is a sha256 over the `Cargo.lock` and the
+root `Cargo.toml`, unless that entry already exists — so the first launch after a lockfile change
+pays for the download and every later launch on the same lockfile and manifest (any clone of the
+repo) reuses it. The step is bounded (10 minutes, lock wait included), vendors into a staging
 dir that is atomically renamed into place (a failed or interrupted run publishes nothing), runs
 `cargo` from inside the cache dir so the project's own `.cargo/config.toml`/`rust-toolchain.toml`
 cannot choose what executes on the host, and keeps the 8 most recently used entries (an entry a
@@ -115,7 +116,7 @@ running box still uses is never pruned). Each entry holds two read-only bind mou
   without rewriting the agent command or touching the image's `$CARGO_HOME`; a project's own
   `.cargo/config.toml` still merges on top.
 
-The box also gets `CARGO_NET_OFFLINE=true` and `VARDA_CARGO_VENDOR=<lockfile sha256>`.
+The box also gets `CARGO_NET_OFFLINE=true` and `VARDA_CARGO_VENDOR=<key>`.
 `cargo_vendor` is central-config only: it is refused for `local`, for sandboxes declared by a
 less-trusted include fragment, and for a repo-committed inline `.varda` `[sandbox]` (it runs
 `cargo` on the host, so a repo must not be able to opt into it).
@@ -124,15 +125,22 @@ less-trusted include fragment, and for a repo-committed inline `.varda` `[sandbo
 host against the manifests of every project routed to that sandbox. `cargo vendor` never runs
 build scripts or proc macros, and it is invoked from inside the host-owned cache dir so a
 project's `.cargo/config.toml`/`rust-toolchain.toml` cannot choose what executes on the host. It
-does, however, resolve the project's manifest: path dependencies are copied into the vendor tree
-(and so mounted into the box), and git dependencies are fetched with the host user's git
-credentials. Only enable it for sandboxes whose projects you trust to that degree; a symlinked
-`Cargo.lock`/`Cargo.toml` or a path/git dep pointing outside the project can read host paths.
+does, however, resolve the project's manifests on the host, so Varda refuses (#1600):
+
+- a symlinked `Cargo.lock` or `Cargo.toml` (checked with `symlink_metadata` and opened with
+  `O_NOFOLLOW`), so a lockfile cannot point at a host file;
+- git dependencies, unless the sandbox also sets `cargo_vendor_git = true` (central config only):
+  `cargo vendor` fetches them with the host user's git credentials;
+- a path dependency whose manifest resolves (symlinks followed) outside the project root, checked
+  on every launch — cache hit or not — with an offline `cargo metadata` against the vendor tree.
+
+Only enable it for sandboxes whose projects you trust to that degree: cargo still reads the
+project's other manifests on the host.
 
 **A failed vendor step is loud, never silent.** If `cargo vendor` fails (no network, a bad
-lockfile, `cargo` not on varda's `PATH`, timeout), Varda prints an `ERROR:` line, appends it to
-the run's session log, exports it into the box as `VARDA_CARGO_VENDOR_ERROR`, and launches without
-the vendor mounts — offline builds then see only whatever crate cache the image carries, and fail
+lockfile, `cargo` not on varda's `PATH`, timeout), Varda prints an `ERROR:` line and appends it
+to the run's session log; the box gets only a fixed notice in `VARDA_CARGO_VENDOR_ERROR` (never the
+raw error, which can quote host files), and the launch proceeds without the vendor mounts — offline builds then see only whatever crate cache the image carries, and fail
 with cargo's offline-resolution error if it is stale.
 
 **Docker on a VM-backed daemon:** the vendor entry is a host bind mount, so the daemon must share
