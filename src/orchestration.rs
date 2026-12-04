@@ -1928,10 +1928,13 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
 
     /// `cancel_subtask` (task #1582). Stricter than the other host tools: only a
     /// caller's OWN descendants, never an arbitrary task in the project (that
-    /// could be a human's interactive session). Aborts this broker's in-process
-    /// run first, so its runner cannot overwrite the `failed` status, then the
-    /// host tears the box down and records the reason. The child's fan-out slot
-    /// is released.
+    /// could be a human's interactive session), AND only while this broker has a
+    /// live in-process run of it — a descendant that already settled and was later
+    /// resumed by a human (or another resident) is not this broker's to tear down
+    /// (#1611). Aborts the in-process run first (the abort propagates to the inner
+    /// runner), then the host tears the box down and records the reason, refusing
+    /// to clobber a status that settled meanwhile. The child's fan-out slot is
+    /// released.
     fn cancel_subtask(&self, parent_id: &str, id: &str, reason: &str) -> Result<CancelOutcome, String> {
         let project = self
             .task_control_plane_project
@@ -1950,6 +1953,20 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
         if reason.len() > MAX_CANCEL_REASON_BYTES {
             return Err(format!(
                 "cancel_subtask: `reason` exceeds {MAX_CANCEL_REASON_BYTES} bytes"
+            ));
+        }
+        // Only cancel a run THIS broker is actually executing. Lineage alone is
+        // not enough: a descendant that settled and was later resumed by a human
+        // (or another resident) still passes `is_descendant`, but its latest
+        // session/box is no longer ours — tearing it down would kill someone
+        // else's run (#1611). A live handle also guarantees the latest recorded
+        // session is this broker's, since a second run cannot start while the
+        // task is `running`.
+        if !self.state.has_live_handle(id) {
+            return Err(format!(
+                "cancel_subtask: task '{id}' has no in-flight run in this broker; it may have \
+                 already settled or be running outside this session (cancel only stops runs \
+                 this broker launched)"
             ));
         }
         let run_aborted = self.state.abort_handle(id);
@@ -4656,10 +4673,16 @@ deny_sandboxes = ["local"]
         assert!(host.cancelled.lock().unwrap().is_empty(), "denials never reach the host");
     }
 
-    #[test]
-    fn rpc_cancel_and_status_require_their_arguments() {
-        let broker = host_broker("1", StubSubtaskHost::default());
+    #[tokio::test]
+    async fn rpc_cancel_and_status_require_their_arguments() {
+        let state = SharedSpawnState::new();
+        let broker = SpawnBroker::with_shared_state(base_policy(), "1", 0, state.clone(), MockLauncher::new())
+            .with_task_control_plane(StubControlPlane::new(), PathBuf::from("/proj/a"))
+            .with_subtask_host(StubSubtaskHost::default());
         let worker = broker.run_subtask("1", "10").unwrap();
+        // cancel only stops a live in-process run, so register one (MockLauncher
+        // does not).
+        state.insert_handle(worker.clone(), tokio::spawn(std::future::pending::<()>()));
         let call = |name: &str, args: Value| {
             broker.handle_rpc(
                 "1",
@@ -4675,5 +4698,17 @@ deny_sandboxes = ["local"]
         let status: Value =
             serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(status["box_state"], json!("running"));
+    }
+
+    #[test]
+    fn cancel_subtask_refuses_a_descendant_with_no_live_in_process_run() {
+        // A descendant the broker already finished (no live handle) may since have
+        // been resumed by a human; cancel must not tear that session down (#1611).
+        let host = StubSubtaskHost::default();
+        let broker = host_broker("1", host.clone());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        let err = broker.cancel_subtask("1", &worker, "superseded").unwrap_err();
+        assert!(err.contains("no in-flight run"), "{err}");
+        assert!(host.cancelled.lock().unwrap().is_empty(), "denials never reach the host");
     }
 }

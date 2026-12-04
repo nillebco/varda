@@ -2829,6 +2829,16 @@ impl orchestration::SubtaskHost for VardaSubtaskHost {
             previous.as_str()
         );
         task::update_task_fields(&self.config, &doc.path, None, |state| {
+            // Re-check under the task lock: the run may have settled on its own
+            // while the box was being torn down (teardown is bounded but not
+            // instant). Never clobber a real terminal status with `Failed`, and
+            // never append a second "Cancelled" recap over a genuine one (#1611).
+            if state.frontmatter.status.is_terminal() {
+                anyhow::bail!(
+                    "task already settled as '{}' during cancel; left unchanged",
+                    state.frontmatter.status.as_str()
+                );
+            }
             let recap_path = runner::write_recap(&self.config, &state.path, &recap)?;
             state.set_status(task::TaskStatus::Failed);
             state.set_recap(recap_path.display().to_string());
@@ -4001,6 +4011,19 @@ const SPAWNED_SUBTASK_HARD_CEILING: Duration = Duration::from_secs(60 * 60);
 /// the status is still non-terminal (never clobbering a real Done/Review/NeedsUser).
 /// Observed live: spawned reviews/checks whose agent had already exited (box `stopped`)
 /// yet stayed `running`, wedging the resident's `await_subtask` until hand-reconciled.
+/// Aborts the inner run when the settling task is itself aborted (e.g. by
+/// `cancel_subtask`). Dropping a `JoinHandle` only DETACHES the inner task, so
+/// without this guard an external abort of the registered handle would leave the
+/// real run executing — driving an agent against a box being torn down and then
+/// writing its own terminal status over the cancel's `Failed` (task #1611).
+struct AbortInnerOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortInnerOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn run_spawned_subtask_settling(
     config: config::Config,
     path: PathBuf,
@@ -4014,6 +4037,10 @@ async fn run_spawned_subtask_settling(
         Some(lineage),
     ));
     let abort = run.abort_handle();
+    // Propagate an external abort of THIS task to the inner run. On a normal
+    // finish (or the hard-ceiling abort below) the inner task is already done, so
+    // the guard's abort is a harmless no-op.
+    let _abort_inner = AbortInnerOnDrop(abort.clone());
     let settled_ok = match tokio::time::timeout(SPAWNED_SUBTASK_HARD_CEILING, run).await {
         Ok(Ok(Ok(_report))) => true, // run_task wrote a terminal status on a clean finish
         Ok(Ok(Err(error))) => {
@@ -7893,6 +7920,55 @@ mod tests {
         let summary = VardaTaskControlPlane::new(config).find(&project, 7).unwrap();
         assert_eq!(task::load_task(&summary.path).unwrap().frontmatter.status, task::TaskStatus::Failed);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cancel_subtask_does_not_clobber_a_task_that_settled_during_teardown() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("cancel-race");
+        let definition = project.join(".varda/tasks/7-update.md");
+        // A teardown command during which the real runner settles the task Done —
+        // the race the locked re-check must catch (#1611).
+        struct SettlingCommands {
+            config: config::Config,
+            definition: PathBuf,
+        }
+        impl HostCommands for SettlingCommands {
+            fn run(&self, argv: &[String], _timeout: Duration) -> Result<HostCommandOutput, String> {
+                if argv.iter().map(String::as_str).any(|part| part == "rm") {
+                    task::update_task_fields(&self.config, &self.definition, None, |doc| {
+                        doc.set_status(task::TaskStatus::Done);
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                Ok(HostCommandOutput { success: true, stdout: String::new(), stderr: String::new() })
+            }
+        }
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(SettlingCommands {
+            config: config.clone(),
+            definition: definition.clone(),
+        });
+        let err = host.cancel(&project, "7", "wedged").unwrap_err();
+        assert!(err.contains("already settled"), "{err}");
+        let summary = VardaTaskControlPlane::new(config).find(&project, 7).unwrap();
+        let state = task::load_task(&summary.path).unwrap();
+        assert_eq!(state.frontmatter.status, task::TaskStatus::Done, "a real Done must survive cancel");
+        assert!(state.frontmatter.recaps.is_empty(), "no Cancelled recap over a genuine outcome");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn abort_inner_on_drop_stops_the_detached_inner_run() {
+        // Dropping a JoinHandle only detaches the inner task; the guard must abort
+        // it so an external abort of the settling task cannot leave the runner
+        // alive to overwrite the cancel (#1611).
+        let inner = tokio::spawn(std::future::pending::<()>());
+        {
+            let _guard = AbortInnerOnDrop(inner.abort_handle());
+        }
+        let joined = tokio::time::timeout(Duration::from_secs(5), inner).await.unwrap();
+        assert!(joined.unwrap_err().is_cancelled());
     }
 
     #[cfg(unix)]
