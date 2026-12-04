@@ -5,8 +5,9 @@
 //!
 //! It is pattern-based: the host does not hold the values of the secrets a run
 //! used (they are resolved lazily and never stored), so it removes what LOOKS
-//! like a credential — well-known token prefixes, URL userinfo, bearer tokens,
-//! PEM private keys, and the value of any `KEY=value` / `key: value` pair whose
+//! like a credential — well-known token prefixes, bare JWTs, URL userinfo,
+//! bearer tokens, PEM private keys (including a block whose BEGIN line was cut
+//! off by a tail), and the value of any `KEY=value` / `key: value` pair whose
 //! key names a secret. It reduces accidental leaks; it is not a guarantee.
 
 /// Replacement for a redacted value.
@@ -57,10 +58,32 @@ const SECRET_KEY_WORDS: &[&str] = &[
 /// Redact everything in `text` that looks like a credential. Line structure is
 /// preserved, so a redacted log tail keeps its line count.
 pub fn redact_secrets(text: &str) -> String {
+    let orphan_keys = orphan_pem_ranges(text);
     let mut out = String::with_capacity(text.len());
     let mut in_private_key = false;
+    let mut pos = 0;
     for line in text.split_inclusive('\n') {
+        let line_start = pos;
+        pos += line.len();
         let (body, eol) = split_eol(line);
+        if let Some(&(start, end)) = orphan_keys
+            .iter()
+            .find(|(s, e)| line_start >= *s && line_start < *e)
+        {
+            // A private key block whose BEGIN line is missing (a tail cut
+            // inside the block): redact the body through the END marker,
+            // keeping the line count like a normal PEM block.
+            if line_start == start {
+                out.push_str("<redacted: private key>");
+            }
+            if line_start + line.len() == end {
+                // The range ends at an END marker; close any block the forward
+                // scan opened (e.g. an encrypted PEM with header lines).
+                in_private_key = false;
+            }
+            out.push_str(eol);
+            continue;
+        }
         if in_private_key {
             if is_pem_end(body) {
                 in_private_key = false;
@@ -79,10 +102,49 @@ pub fn redact_secrets(text: &str) -> String {
         let redacted = redact_url_userinfo(body);
         let redacted = redact_keyed_values(&redacted);
         let redacted = redact_bearer(&redacted);
+        let redacted = redact_jwts(&redacted);
         out.push_str(&redact_prefixed_tokens(&redacted));
         out.push_str(eol);
     }
     out
+}
+
+/// Byte ranges of private key bodies whose BEGIN line is missing: a tail cut
+/// inside a PEM block leaves base64 body lines and the END marker, which would
+/// otherwise pass as ordinary text. For each END marker, the run of pure
+/// key-body base64 lines immediately before it is an orphan block unless a
+/// BEGIN line precedes the run (a complete block, handled elsewhere). The
+/// base64 guard keeps prose that merely quotes an END marker intact.
+fn orphan_pem_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut lines: Vec<(usize, usize, &str)> = Vec::new();
+    let mut pos = 0;
+    for line in text.split_inclusive('\n') {
+        let (body, _) = split_eol(line);
+        lines.push((pos, pos + line.len(), body));
+        pos += line.len();
+    }
+    let mut ranges = Vec::new();
+    for (idx, &(_, end, body)) in lines.iter().enumerate() {
+        if !is_pem_end(body) {
+            continue;
+        }
+        let mut first = idx;
+        while first > 0 && is_pem_body_line(lines[first - 1].2) {
+            first -= 1;
+        }
+        let complete_block = first > 0 && is_pem_begin(lines[first - 1].2);
+        if first < idx && !complete_block {
+            ranges.push((lines[first].0, end));
+        }
+    }
+    ranges
+}
+
+fn is_pem_body_line(body: &str) -> bool {
+    !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
 fn split_eol(line: &str) -> (&str, &str) {
@@ -104,6 +166,10 @@ fn is_token_byte(byte: u8) -> bool {
 
 fn is_key_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+fn is_base64url_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
 }
 
 /// End (exclusive) of the run of token bytes starting at `start`.
@@ -195,6 +261,58 @@ fn redact_bearer(line: &str) -> String {
         i += next;
     }
     out
+}
+
+/// A bare JWT (`eyJ…`.`eyJ…`.`signature`) — e.g. an OIDC id_token echoed into
+/// a log without a `Bearer` prefix or a secret-named key (`{"value": "eyJ…"}`).
+/// Three base64url segments, the first starting `eyJ` (base64 of `{"`); the
+/// segment minimums keep short base64 blobs that merely start with `eyJ` intact.
+fn redact_jwts(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !is_key_byte(bytes[i - 1]);
+        let matched = at_boundary.then(|| jwt_end(bytes, i)).flatten();
+        match matched {
+            Some(end) => {
+                out.push_str(REDACTED);
+                i = end;
+            }
+            None => {
+                let next = line[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&line[i..i + next]);
+                i += next;
+            }
+        }
+    }
+    out
+}
+
+/// End (exclusive) of a JWT starting at `start`, or `None`. Header and payload
+/// segments need >= 10 base64url bytes, the signature >= 1.
+fn jwt_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if !bytes[start..].starts_with(b"eyJ") {
+        return None;
+    }
+    let mut pos = start;
+    for segment in 0..3 {
+        let seg_start = pos;
+        while pos < bytes.len() && is_base64url_byte(bytes[pos]) {
+            pos += 1;
+        }
+        let min = if segment == 2 { 1 } else { 10 };
+        if pos - seg_start < min {
+            return None;
+        }
+        if segment < 2 {
+            if bytes.get(pos) != Some(&b'.') {
+                return None;
+            }
+            pos += 1;
+        }
+    }
+    Some(pos)
 }
 
 /// The value of `KEY=value`, `key: value`, `"key": "value"`, `--key value`-free
@@ -327,5 +445,61 @@ mod tests {
     fn leaves_ordinary_text_and_non_ascii_untouched() {
         let text = "test result: ok. 864 passed; 0 failed — café ✓\nToken budget reached\n";
         assert_eq!(redact_secrets(text), text);
+    }
+
+    #[test]
+    fn redacts_a_pem_block_whose_begin_line_was_cut_off_by_a_tail() {
+        // A 1 MiB log tail (or a verify output tail) can start INSIDE a private
+        // key block: the BEGIN line is gone, the base64 body and END remain.
+        let text = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDdGp0Kq7vN\n\
+                    kJ8mR2xYzQwErT5uI0oP1aS3dF6gH9jK2lZ4xC7vB0nM5qW8eR1tY\n\
+                    -----END RSA PRIVATE KEY-----\n\
+                    after the key\n";
+        let out = redact_secrets(text);
+        assert!(!out.contains("MIIEvQIBADAN"), "key body leaked: {out}");
+        assert!(!out.contains("kJ8mR2xYzQw"), "key body leaked: {out}");
+        assert!(out.contains("after the key"), "{out}");
+        assert_eq!(out.lines().count(), text.lines().count(), "{out}");
+    }
+
+    #[test]
+    fn orphan_pem_guard_spares_prose_and_handles_a_second_cut_block() {
+        // Prose quoting an END marker (no key body before it) is left intact.
+        let prose = "the recap says -----END RSA PRIVATE KEY----- was handled\nkept\n";
+        assert_eq!(redact_secrets(prose), prose);
+        // A complete block followed by a second, cut block: both redacted.
+        let text = "-----BEGIN RSA PRIVATE KEY-----\nAAAAB3Nza\n-----END RSA PRIVATE KEY-----\n\
+                    MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDdGp0\n\
+                    -----END RSA PRIVATE KEY-----\nafter\n";
+        let out = redact_secrets(text);
+        assert!(!out.contains("AAAAB3Nza"), "{out}");
+        assert!(!out.contains("MIIEvQIBADAN"), "{out}");
+        assert!(out.contains("after"), "{out}");
+        assert_eq!(out.lines().count(), text.lines().count(), "{out}");
+    }
+
+    #[test]
+    fn encrypted_pem_headers_do_not_leave_the_block_open() {
+        let text = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\
+                    DEK-Info: AES-128-CBC,0123456789ABCDEF\n\n\
+                    MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDdGp0\n\
+                    -----END RSA PRIVATE KEY-----\nafter the block\n";
+        let out = redact_secrets(text);
+        assert!(!out.contains("MIIEvQIBADAN"), "{out}");
+        assert!(out.contains("after the block"), "rest of text swallowed: {out}");
+        assert_eq!(out.lines().count(), text.lines().count());
+    }
+
+    #[test]
+    fn redacts_bare_jwts_but_not_prose_or_short_eyj_blobs() {
+        let jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let text = format!("{{\"value\": \"{jwt}\"}}\nprinted {jwt} verbatim\n");
+        let out = redact_secrets(&text);
+        assert!(!out.contains("eyJhbGciOiJSUzI1"), "jwt leaked: {out}");
+        assert!(!out.contains("dozjgNryP4J3"), "jwt signature leaked: {out}");
+        assert_eq!(out.lines().count(), 2);
+        // Not a JWT: no three-segment structure.
+        let prose = "eyJuot a token\nbase64 eyJhbGciOiJIUzI1NiJ9 blob\n";
+        assert_eq!(redact_secrets(prose), prose);
     }
 }

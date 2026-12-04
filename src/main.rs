@@ -7553,6 +7553,17 @@ mod tests {
         set_logs(vec![outside.display().to_string()]);
         let err = host.log_tail(&project, "7", 3).unwrap_err();
         assert!(err.contains("outside"), "{err}");
+        // Nor is one smuggled out via `..` or a symlink inside runs (#1610).
+        let dotdot = runs.join("../elsewhere.log");
+        std::fs::write(&dotdot, "secret\n").unwrap();
+        set_logs(vec![dotdot.display().to_string()]);
+        let err = host.log_tail(&project, "7", 3).unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+        let link = runs.join("s-link.log");
+        create_symlink(&outside, &link).unwrap();
+        set_logs(vec![link.display().to_string()]);
+        let err = host.log_tail(&project, "7", 3).unwrap_err();
+        assert!(err.contains("outside"), "{err}");
         let err = host.log_tail(&root.join("other"), "7", 3).unwrap_err();
         assert!(err.contains("not found"), "{err}");
         std::fs::remove_dir_all(&root).ok();
@@ -7570,6 +7581,28 @@ mod tests {
         let (tail, truncated) = read_file_tail(&path, 10, 1024).unwrap();
         assert_eq!(tail, "aaaaaaaaaa\nbbbb\ncccc");
         assert!(!truncated);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn log_tail_cut_inside_a_pem_block_redacts_the_orphan_body() {
+        let dir = std::env::temp_dir().join(format!("varda-tail-pem-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key.log");
+        let body1 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDdGp0Kq7vNkJ8m";
+        let body2 = "R2xYzQwErT5uI0oP1aS3dF6gH9jK2lZ4xC7vB0nM5qW8eR1tYabcdefghABCDEFGH";
+        let text = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{body1}\n{body2}\n-----END RSA PRIVATE KEY-----\nafter\n"
+        );
+        std::fs::write(&path, &text).unwrap();
+        // The read window starts inside body1: the partial line is dropped and
+        // the tail begins at body2, whose BEGIN line is gone (task #1610).
+        let max_bytes = text.len() as u64 - 42;
+        let (tail, truncated) = read_file_tail(&path, 10, max_bytes).unwrap();
+        assert!(truncated);
+        let redacted = redact::redact_secrets(&tail);
+        assert!(!redacted.contains(&body2[..20]), "key body leaked: {redacted}");
+        assert!(redacted.contains("after"), "{redacted}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
