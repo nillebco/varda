@@ -87,7 +87,7 @@ agents = ["codex"]
 # radius = the local, un-pushed workspace + the capped worker budget. This supersedes
 # the old un-sandboxed `local` resident example — the four load-bearing gates are
 # asserted in code before launch and a violation FAILS LOUDLY:
-#   G1  dedicated rw workspace mount (never $HOME / a home-ancestor / ~/dev)
+#   G1  dedicated rw workspace mount (never $HOME / a home-ancestor / ~/dev / ~/.varda)
 #   G2  isolating sandbox (never `local`), net-restricted to the selected resident
 #       agent's exact LLM-endpoint allowlist ONLY (github.com etc. stay denied — no
 #       push, no exfil), and NO push credential
@@ -2728,11 +2728,24 @@ fn url_embeds_credential(url: &str) -> bool {
     }
 }
 
-/// Refuse a workspace mount of `$HOME` itself or any ancestor of `$HOME` (e.g.
-/// `/`, `/Users`, `/home`). The orchestration workspace must be a DEDICATED
-/// directory so the blast radius stays bounded to un-pushed work — mounting a
-/// home-ancestor rw would expose credential stores and the whole dev tree.
+/// Refuse an orchestration workspace that is not a DEDICATED directory, so the
+/// blast radius of the rw mount stays bounded to un-pushed work. Refused:
+/// `$HOME` itself or any ancestor of `$HOME` (e.g. `/`, `/Users`, `/home`), the
+/// dev tree `$HOME/dev`, and the Varda home (`$VARDA_HOME`, else `$HOME/.varda` —
+/// the control plane) or any ancestor of it. A dedicated directory BELOW the
+/// Varda home (the default `<varda_home>/orchestrate/workspace`) is allowed.
 pub fn enforce_dedicated_workspace(workspace: &Path) -> Result<()> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    enforce_dedicated_workspace_with(workspace, home.as_deref(), varda_home().ok().as_deref())
+}
+
+/// [`enforce_dedicated_workspace`] over explicit `home` / `varda_home` (pure for
+/// tests; the public wrapper reads `$HOME` / `$VARDA_HOME`).
+pub fn enforce_dedicated_workspace_with(
+    workspace: &Path,
+    home: Option<&Path>,
+    varda_home: Option<&Path>,
+) -> Result<()> {
     if !workspace.is_absolute() {
         bail!(
             "orchestration workspace {} must be an absolute path",
@@ -2740,8 +2753,8 @@ pub fn enforce_dedicated_workspace(workspace: &Path) -> Result<()> {
         );
     }
     let ws = canonical_or_self(workspace);
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let home = canonical_or_self(&home);
+    if let Some(home) = home {
+        let home = canonical_or_self(home);
         if ws == home {
             bail!(
                 "orchestration workspace {} is $HOME; use a dedicated directory (never your home or dev tree)",
@@ -2753,6 +2766,28 @@ pub fn enforce_dedicated_workspace(workspace: &Path) -> Result<()> {
                 "orchestration workspace {} is an ancestor of $HOME ({}); use a dedicated directory",
                 workspace.display(),
                 home.display()
+            );
+        }
+        let dev = canonical_or_self(&home.join("dev"));
+        if ws == dev {
+            bail!(
+                "orchestration workspace {} is your dev tree ({}); use a dedicated directory",
+                workspace.display(),
+                dev.display()
+            );
+        }
+    }
+    let control_planes = [
+        varda_home.map(canonical_or_self),
+        home.map(|home| canonical_or_self(&home.join(".varda"))),
+    ];
+    for control_plane in control_planes.iter().flatten() {
+        if control_plane.starts_with(&ws) {
+            bail!(
+                "orchestration workspace {} is (or contains) the Varda control plane {}; \
+                 use a dedicated directory",
+                workspace.display(),
+                control_plane.display()
             );
         }
     }
@@ -5726,6 +5761,33 @@ mod resident_tests {
         );
         let dedicated = tmp("dedicated-ok");
         enforce_dedicated_workspace(&dedicated).expect("a dedicated dir must be accepted");
+    }
+
+    #[test]
+    fn dedicated_workspace_rejects_dev_tree_and_varda_home() {
+        // #1623: the docs/config template promise `~/dev` and the control plane
+        // are refused, not only `$HOME` and its ancestors.
+        let root = tmp("dedicated-dev-varda");
+        let home = root.join("home");
+        let varda = home.join(".varda");
+        fs::create_dir_all(home.join("dev").join("repo")).unwrap();
+        fs::create_dir_all(varda.join("orchestrate").join("workspace")).unwrap();
+        let check = |ws: &Path| enforce_dedicated_workspace_with(ws, Some(&home), Some(&varda));
+
+        let err = check(&home.join("dev")).expect_err("~/dev must be refused");
+        assert!(err.to_string().contains("dev tree"), "{err:#}");
+        let err = check(&varda).expect_err("the Varda home must be refused");
+        assert!(err.to_string().contains("control plane"), "{err:#}");
+        // `$HOME/.varda` stays refused even when VARDA_HOME points elsewhere.
+        let other = root.join("varda-elsewhere");
+        fs::create_dir_all(&other).unwrap();
+        assert!(enforce_dedicated_workspace_with(&varda, Some(&home), Some(&other)).is_err());
+        assert!(enforce_dedicated_workspace_with(&root, Some(&home), Some(&other)).is_err());
+
+        check(&home.join("dev").join("repo")).expect("a repo under ~/dev is a dedicated dir");
+        check(&varda.join("orchestrate").join("workspace"))
+            .expect("the default <varda_home>/orchestrate/workspace stays allowed");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

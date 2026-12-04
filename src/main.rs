@@ -4383,7 +4383,7 @@ async fn run_task_path_for_parallel(
     // picked up by `varda run`, or the resident re-running its own id via the
     // broker — must be validated, not launched straight from its frontmatter.
     let plan = plan_task_launch(&config, &task_document, &route, agent_config)?;
-    if let Some(workspace) = resident_workspace_for(&task_path, &task_document)? {
+    if let Some(workspace) = resident_workspace_for(&config, &task_path)? {
         enforce_resident_plan(&config, &route.agent, agent_config, &plan, &workspace).context(
             "resident dispatch refused: the resident task's effective launch violates resident policy",
         )?;
@@ -6440,30 +6440,87 @@ fn is_resident_task_path(path: &Path) -> bool {
         })
 }
 
+/// Host-owned record of each resident task's orchestration workspace, under the
+/// operations store (never mounted into a box, never written by the resident):
+/// `{ "<canonical resident task path>": "<canonical workspace>" }`.
+const RESIDENT_WORKSPACES_FILE: &str = "resident-workspaces.json";
+
+fn resident_workspaces_path(config: &config::Config) -> PathBuf {
+    Path::new(&config.defaults.operations_dir).join(RESIDENT_WORKSPACES_FILE)
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn load_resident_workspaces(
+    config: &config::Config,
+) -> Result<std::collections::BTreeMap<String, PathBuf>> {
+    let path = resident_workspaces_path(config);
+    match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .with_context(|| format!("invalid resident workspace record {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to read resident workspace record {}", path.display())),
+    }
+}
+
+/// Record `workspace` as the orchestration workspace of the resident task at
+/// `task_path`. Only `varda orchestrate` calls this — the operator names the
+/// workspace there — so every later dispatch of that task outside `orchestrate`
+/// is pinned to it ([`resident_workspace_for`]), not to the task's own
+/// `project` (#1623).
+fn record_resident_workspace(
+    config: &config::Config,
+    task_path: &Path,
+    workspace: &Path,
+) -> Result<()> {
+    let mut records = load_resident_workspaces(config)?;
+    records.insert(
+        canonical_or_self(task_path).display().to_string(),
+        canonical_or_self(workspace),
+    );
+    let path = resident_workspaces_path(config);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    fs::write(&tmp, serde_json::to_string_pretty(&records)?)
+        .with_context(|| format!("failed to write {}", tmp.display()))?;
+    fs::rename(&tmp, &path)
+        .with_context(|| format!("failed to write resident workspace record {}", path.display()))
+}
+
 /// The orchestration workspace a RESIDENT task's launch must be validated against
-/// ([`enforce_resident_plan`]): its `project`. `None` for any other task. A
-/// resident task without a project is refused rather than launched ungated.
+/// ([`enforce_resident_plan`]): the workspace of record `varda orchestrate`
+/// stored for it ([`record_resident_workspace`]). `None` for any other task.
+///
+/// The workspace is NOT read from the task: pinning the plan's `project` to the
+/// task's own `project` is tautological, so a resident task re-pointed at another
+/// gated tree would pass. A resident task with no record is refused rather than
+/// launched against a self-declared workspace.
 ///
 /// Every dispatch of a resident task goes through the resident gate, not only
 /// `varda orchestrate`: `varda task resume` (fresh or captured session),
 /// `varda task run`, `varda task plan`, and the parallel launcher behind
-/// `varda run` (ready-tasks / `--plan`) and the broker's `run_subtask` would
-/// otherwise relaunch it with frontmatter overrides (egress, sandbox, mounts,
-/// secrets) that widen policy (#1607).
-fn resident_workspace_for(
-    task_path: &Path,
-    task_document: &task::TaskDocument,
-) -> Result<Option<PathBuf>> {
+/// `varda run` (ready-tasks / `--plan`) would otherwise relaunch it with
+/// frontmatter overrides (egress, sandbox, mounts, secrets) that widen policy
+/// (#1607).
+fn resident_workspace_for(config: &config::Config, task_path: &Path) -> Result<Option<PathBuf>> {
     if !is_resident_task_path(task_path) {
         return Ok(None);
     }
-    let project = task_document.frontmatter.project.as_deref().with_context(|| {
+    let key = canonical_or_self(task_path).display().to_string();
+    let workspace = load_resident_workspaces(config)?.remove(&key).with_context(|| {
         format!(
-            "resident task {} has no `project`; refusing to launch it outside the resident gate",
+            "resident task {} has no workspace of record; launch it with \
+             `varda orchestrate --workspace <dir>` first (refusing to trust its own `project`)",
             task_path.display()
         )
     })?;
-    Ok(Some(PathBuf::from(project)))
+    Ok(Some(workspace))
 }
 
 /// Route a resumed task and resolve its effective launch plan; for a resident
@@ -6481,7 +6538,7 @@ fn plan_resume_launch(
         .get(&route.agent)
         .expect("routing ensures the selected agent exists");
     let plan = plan_task_launch(config, task_document, &route, agent_config)?;
-    if let Some(workspace) = resident_workspace_for(task_path, task_document)? {
+    if let Some(workspace) = resident_workspace_for(config, task_path)? {
         enforce_resident_plan(config, &route.agent, agent_config, &plan, &workspace).context(
             "resident resume refused: the resident task's effective launch violates resident policy",
         )?;
@@ -6611,6 +6668,9 @@ async fn orchestrate_command(
     );
 
     let task_path = resolve_or_scaffold_resident_task(&config, &workspace, &launch.agent)?;
+    // The operator named this workspace; record it host-side so any later dispatch
+    // of this resident task outside `orchestrate` is pinned to it (#1623).
+    record_resident_workspace(&config, &task_path, &workspace)?;
     ensure_resident_task_ready(&task_path)?;
     println!("orchestrate: resident task {}", task_path.display());
     println!();
@@ -6745,7 +6805,7 @@ async fn run_task_command_inner(
     // from the task file and gated the same way (#1607).
     let resident_workspace = match resident_workspace {
         Some(workspace) => Some(workspace.to_path_buf()),
-        None => resident_workspace_for(&task_path, &task_document)?,
+        None => resident_workspace_for(&config, &task_path)?,
     };
     if let Some(workspace) = resident_workspace.as_deref() {
         enforce_resident_plan(&config, &route.agent, agent_config, &plan, workspace)
@@ -7176,7 +7236,7 @@ async fn plan_task_command(task_path: &Path) -> Result<()> {
     // resident dispatch too (#1607): validate the effective plan, don't build the
     // client straight from the resident's frontmatter overrides.
     let plan = plan_task_launch(&config, &task_document, &route, agent_config)?;
-    if let Some(workspace) = resident_workspace_for(&task_path, &task_document)? {
+    if let Some(workspace) = resident_workspace_for(&config, &task_path)? {
         enforce_resident_plan(&config, &route.agent, agent_config, &plan, &workspace).context(
             "resident dispatch refused: the resident task's effective launch violates resident policy",
         )?;
@@ -10539,29 +10599,79 @@ deny_sandboxes = ["local"]
         Ok(plan)
     }
 
-    /// Write a task for `ws` named `<file_name>` with `extra` frontmatter, load
-    /// it, and run the resume planning path (`plan_resume_launch`) on it.
+    /// Write a task for `ws` named `<file_name>` with `extra` frontmatter, record
+    /// `ws` as its workspace of record (as `varda orchestrate` does), load it, and
+    /// run the resume planning path (`plan_resume_launch`) on it.
     fn resume_gate(
         config: &config::Config,
         ws: &Path,
         file_name: &str,
         extra: &str,
     ) -> Result<LaunchPlan> {
+        resume_gate_at(config, ws, Some(ws), file_name, extra)
+    }
+
+    /// [`resume_gate`] with the task's `project` and its workspace of record
+    /// (`None` = never recorded) set independently. The record lives in a
+    /// per-call operations dir, so tests never share it.
+    fn resume_gate_at(
+        config: &config::Config,
+        project: &Path,
+        recorded: Option<&Path>,
+        file_name: &str,
+        extra: &str,
+    ) -> Result<LaunchPlan> {
         let dir = std::env::temp_dir().join(format!("varda-resume-gate-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
+        let mut config = config.clone();
+        config.defaults.operations_dir = dir.join("operations").display().to_string();
         let path = dir.join(file_name);
         fs::write(
             &path,
             format!(
                 "---\nproject: {}\nstatus: ready\n{extra}---\n\n# Resident orchestrator\n",
-                ws.display()
+                project.display()
             ),
         )
         .unwrap();
+        if let Some(workspace) = recorded {
+            record_resident_workspace(&config, &path, workspace).unwrap();
+        }
         let task_document = task::load_task(&path).unwrap();
-        let result = plan_resume_launch(config, &path, &task_document).map(|(_, plan)| plan);
+        let result = plan_resume_launch(&config, &path, &task_document).map(|(_, plan)| plan);
         let _ = fs::remove_dir_all(&dir);
         result
+    }
+
+    #[test]
+    fn resident_gate_pins_to_the_workspace_of_record_not_the_task_project() {
+        // #1623: outside `orchestrate` the gate used workspace = the task's own
+        // `project`, so the "project must be the workspace" pin was tautological:
+        // a resident task re-pointed at ANOTHER tree that is itself a valid
+        // resident placement relaunched against that tree.
+        let ws = resident_tmp("record-ws");
+        let other = resident_tmp("record-other");
+        let mut config = resident_config(&ws, "microsandbox", "\"api.anthropic.com\"");
+        config.routes.extend(
+            resident_config(&other, "microsandbox", "\"api.anthropic.com\"").routes,
+        );
+        let resident = "12-resident-orchestrator.md";
+
+        resume_gate_at(&config, &ws, Some(&ws), resident, "")
+            .expect("a resident on its workspace of record resumes");
+
+        let err = resume_gate_at(&config, &other, Some(&ws), resident, "")
+            .expect_err("a resident re-pointed off its workspace of record must be refused");
+        let text = format!("{err:#}");
+        assert!(text.contains("orchestration workspace"), "{text}");
+
+        let err = resume_gate_at(&config, &ws, None, resident, "")
+            .expect_err("a resident with no workspace of record must be refused");
+        assert!(format!("{err:#}").contains("no workspace of record"), "{err:#}");
+
+        // Ordinary tasks need no record.
+        resume_gate_at(&config, &other, None, "13-ordinary.md", "")
+            .expect("a non-resident task is not subject to the record");
     }
 
     #[test]
@@ -10597,29 +10707,23 @@ deny_sandboxes = ["local"]
 
     #[test]
     fn resident_tasks_are_detected_by_their_scaffolded_filename() {
-        let doc = |project: Option<&str>| {
-            let frontmatter = match project {
-                Some(project) => format!("---\nproject: {project}\n---\n\n# R\n"),
-                None => "---\nstatus: ready\n---\n\n# R\n".to_owned(),
-            };
-            let path = std::env::temp_dir().join(format!("varda-r-{}.md", uuid::Uuid::new_v4()));
-            fs::write(&path, frontmatter).unwrap();
-            let doc = task::load_task_raw(&path).unwrap();
-            let _ = fs::remove_file(&path);
-            doc
-        };
-        let resident = Path::new("/ops/tasks/p/7-resident-orchestrator.md");
-        assert_eq!(
-            resident_workspace_for(resident, &doc(Some("/ws"))).unwrap(),
-            Some(PathBuf::from("/ws"))
-        );
+        let root = resident_tmp("detect-record");
+        let mut config = resident_config(&root, "docker", "");
+        config.defaults.operations_dir = root.join("operations").display().to_string();
+        let resident = root.join("7-resident-orchestrator.md");
+        fs::write(&resident, "---\nproject: /elsewhere\n---\n\n# R\n").unwrap();
         assert!(
-            resident_workspace_for(resident, &doc(None)).is_err(),
-            "a resident task without a project is refused, not launched ungated"
+            resident_workspace_for(&config, &resident).is_err(),
+            "a resident task with no workspace of record is refused, not launched ungated"
+        );
+        record_resident_workspace(&config, &resident, Path::new("/ws")).unwrap();
+        assert_eq!(
+            resident_workspace_for(&config, &resident).unwrap(),
+            Some(PathBuf::from("/ws")),
+            "the workspace comes from the host record, never the task's `project`"
         );
         assert_eq!(
-            resident_workspace_for(Path::new("/ops/tasks/p/8-fix-bug.md"), &doc(Some("/ws")))
-                .unwrap(),
+            resident_workspace_for(&config, Path::new("/ops/tasks/p/8-fix-bug.md")).unwrap(),
             None
         );
         // A dev task that merely MENTIONS the marker is not the resident: it must
@@ -10627,8 +10731,8 @@ deny_sandboxes = ["local"]
         // spawned as an isolated worker, mother_project != project).
         assert_eq!(
             resident_workspace_for(
+                &config,
                 Path::new("/ops/tasks/p/1650-fix-resident-orchestrator-egress.md"),
-                &doc(Some("/ws"))
             )
             .unwrap(),
             None
