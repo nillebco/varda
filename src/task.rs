@@ -357,8 +357,8 @@ fn parse_task_raw(path: &Path) -> Result<TaskDocument> {
 }
 
 /// If `task` is a home STATE file (i.e. NOT itself sitting inside a repo-local
-/// DEFINITION store) whose project carries a `.varda/tasks/<id>-*.md` DEFINITION
-/// with a matching id, replace `task.body` with that definition's CURRENT body.
+/// DEFINITION store) whose project carries a definition named `<id>-*.md` or
+/// `<id>.md` with a matching id, replace `task.body` with its current body.
 /// This is what makes a post-creation edit to the repo file visible without a
 /// re-sync step: the home copy written at materialization time is treated as a
 /// one-shot seed, never the read authority for content, once a live definition
@@ -373,9 +373,9 @@ fn parse_task_raw(path: &Path) -> Result<TaskDocument> {
 /// with a matching id, or `task.path` is already inside the definition store
 /// (the doc being loaded IS the definition, so its body is already live).
 ///
-/// Returns `Err` if the store exists but can't be enumerated, a candidate
-/// definition file can't be parsed, or multiple definition files claim the
-/// same id (see [`find_definition_document`]) — never silently swallowed.
+/// Warns and skips stores that can't be located and definitions whose id
+/// doesn't match their filename. Returns `Err` if the store can't be
+/// enumerated, a candidate can't be parsed, or multiple definitions match.
 fn overlay_repo_definition_body(task: &mut TaskDocument) -> Result<()> {
     if let Some(doc) = definition_document_for_task(task)? {
         task.body = doc.body;
@@ -464,35 +464,37 @@ pub fn sync_definition_fields_from_repo(task: &mut TaskDocument) -> Result<()> {
 /// `.varda/` directory, no definition store yet, or `task.path` is already
 /// inside the definition store (the doc being loaded IS the definition, so
 /// there's nothing to overlay it with).
-fn definition_store_for(task: &TaskDocument) -> Result<Option<(PathBuf, u64)>> {
-    let Some(id) = task.frontmatter.id else {
-        return Ok(None);
-    };
-    let Some(project) = task.frontmatter.policy_project() else {
-        return Ok(None);
-    };
-    Ok(existing_repo_task_store(Path::new(project))?
+fn definition_store_for(task: &TaskDocument) -> Option<(PathBuf, u64)> {
+    let id = task.frontmatter.id?;
+    let project = task.frontmatter.policy_project()?;
+    existing_repo_task_store(Path::new(project))
         .filter(|store| !path_is_within(&task.path, store))
-        .map(|store| (store, id)))
+        .map(|store| (store, id))
 }
 
-fn existing_repo_task_store(project: &Path) -> Result<Option<PathBuf>> {
+fn existing_repo_task_store(project: &Path) -> Option<PathBuf> {
     let varda_dir = project.join(REPO_VARDA_DIRNAME);
-    match fs::metadata(&varda_dir) {
-        Ok(metadata) if !metadata.is_dir() => return Ok(None),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to inspect {}", varda_dir.display()));
+    let store = varda_dir.join(REPO_TASKS_DIRNAME);
+    for path in [&varda_dir, &store] {
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) if path == &varda_dir => return None,
+            Ok(_) => {
+                eprintln!("warning: task store {} is not a directory", path.display());
+                return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                eprintln!("warning: failed to inspect {}: {error}", path.display());
+                return None;
+            }
         }
     }
-    let store = varda_dir.join(REPO_TASKS_DIRNAME);
-    Ok(store.try_exists()?.then_some(store))
+    Some(store)
 }
 
 fn definition_document_for_task(task: &TaskDocument) -> Result<Option<TaskDocument>> {
-    let Some((store, id)) = definition_store_for(task)? else {
+    let Some((store, id)) = definition_store_for(task) else {
         return Ok(None);
     };
     find_definition_document(&store, id)
@@ -507,30 +509,24 @@ fn path_is_within(path: &Path, ancestor: &Path) -> bool {
     path.starts_with(&ancestor)
 }
 
-/// Find the definition in the repo store. Standard filenames narrow the
-/// parse to one file. Legacy filenames are matched by frontmatter.
+/// Find the definition in the repo store by its numeric filename prefix.
 fn find_definition_document(store: &Path, id: u64) -> Result<Option<TaskDocument>> {
     let mut candidates = Vec::new();
-    let mut legacy = Vec::new();
-    collect_definition_candidates(store, id, &mut candidates, &mut legacy)?;
+    collect_definition_candidates(store, id, &mut candidates)?;
     let mut documents = Vec::new();
     for path in candidates {
         let doc = parse_task_raw(&path)
             .with_context(|| format!("failed to parse task definition {}", path.display()))?;
         if doc.frontmatter.id != Some(id) {
-            bail!(
-                "task definition {} has a different id from its filename",
-                path.display()
+            eprintln!(
+                "warning: skipped task definition {}: expected id {id}, found {:?}",
+                path.display(),
+                doc.frontmatter.id
             );
+            continue;
         }
         documents.push(doc);
     }
-    documents.extend(
-        legacy
-            .iter()
-            .filter_map(|path| parse_task_raw(path).ok())
-            .filter(|doc| doc.frontmatter.id == Some(id)),
-    );
     match documents.len() {
         0 | 1 => Ok(documents.pop()),
         _ => bail!(
@@ -544,7 +540,6 @@ fn collect_definition_candidates(
     path: &Path,
     id: u64,
     candidates: &mut Vec<PathBuf>,
-    legacy: &mut Vec<PathBuf>,
 ) -> Result<()> {
     for entry in fs::read_dir(path)
         .with_context(|| format!("failed to read task directory {}", path.display()))?
@@ -557,7 +552,7 @@ fn collect_definition_candidates(
             .with_context(|| format!("failed to inspect {}", entry_path.display()))?;
 
         if file_type.is_dir() {
-            collect_definition_candidates(&entry_path, id, candidates, legacy)?;
+            collect_definition_candidates(&entry_path, id, candidates)?;
             continue;
         }
 
@@ -573,10 +568,8 @@ fn collect_definition_candidates(
             .and_then(|name| name.to_str())
             .unwrap_or("");
         let prefix = stem.split_once('-').map_or(stem, |(prefix, _)| prefix);
-        match prefix.parse::<u64>() {
-            Ok(candidate_id) if candidate_id == id => candidates.push(entry_path),
-            Ok(_) => {}
-            Err(_) => legacy.push(entry_path),
+        if prefix.bytes().all(|byte| byte.is_ascii_digit()) && prefix.parse::<u64>() == Ok(id) {
+            candidates.push(entry_path);
         }
     }
 
@@ -926,7 +919,7 @@ fn write_definition(store: &Path, slug: &str, task: &TaskDocument) -> Result<Pat
 /// Persist a validated CLI secret selection in the repo definition, since
 /// resume reloads definition-owned bounds before launching.
 pub fn write_definition_secret_selection(task: &TaskDocument) -> Result<()> {
-    if let Some((store, id)) = definition_store_for(task)?
+    if let Some((store, id)) = definition_store_for(task)
         && let Some(definition) = find_definition_document(&store, id)?
         && definition.frontmatter.bounds.secrets != task.frontmatter.bounds.secrets
     {
@@ -1727,7 +1720,7 @@ pub fn resolve_task_reference_without_materializing(
     task_ref: &Path,
 ) -> Result<PathBuf> {
     resolve_task_reference_with(config, task_ref, |_, id, root| {
-        let Some(store) = existing_repo_task_store(root)? else {
+        let Some(store) = existing_repo_task_store(root) else {
             return Ok(None);
         };
         Ok(find_definition_document(&store, id)?.map(|doc| doc.path))
@@ -1795,7 +1788,7 @@ fn materialize_from_repo_definition(
     id: u64,
     repo_root: &Path,
 ) -> Result<Option<PathBuf>> {
-    let Some(store) = existing_repo_task_store(repo_root)? else {
+    let Some(store) = existing_repo_task_store(repo_root) else {
         return Ok(None);
     };
     let Some(definition) = find_definition_document(&store, id)? else {
@@ -4970,35 +4963,73 @@ requires_user: false
     }
 
     #[test]
-    fn legacy_definition_edit_and_materialization_keep_the_saved_state() {
-        let text = "---\nid: 5\nassignee: old\n---\n\n# Brief\n";
-        let (root, _, definition) = definition_body_fixture("routing-legacy-name", text);
+    fn load_task_ignores_non_numeric_definition_filenames() {
+        let (root, doc, definition) =
+            definition_body_fixture("notes", "---\nid: 5\nassignee: stray\n---\n\n# Notes\n");
+        write_task(&doc).unwrap();
+        let notes = definition.with_file_name("notes.md");
+        fs::rename(&definition, &notes).unwrap();
+
+        let mut loaded = load_task(&doc.path).unwrap();
+        assert_eq!(loaded.body, load_task_raw(&doc.path).unwrap().body);
+        sync_definition_fields_from_repo(&mut loaded).unwrap();
+        assert_eq!(loaded.frontmatter.assignee, None);
         let config = test_config(&root.join("operations"));
-        let renamed = definition.with_file_name("brief.md");
-        fs::rename(definition, &renamed).unwrap();
-        let (paths, _) =
-            update_task_fields(&config, &renamed, Some(RoutingField::Assignee), |task| {
-                task.set_assignee("next");
-                task.set_status(TaskStatus::Review);
-                Ok(())
-            })
-            .unwrap();
         assert_eq!(
             materialize_from_repo_definition(&config, 5, &root.join("proj")).unwrap(),
-            Some(paths[0].clone()),
+            None
         );
-        let state = load_task_raw(&paths[0]).unwrap();
-        assert_eq!(state.frontmatter.status, TaskStatus::Review);
-        assert_eq!(state.frontmatter.assignee.as_deref(), Some("next"));
-        assert_eq!(
-            fs::read_to_string(&renamed).unwrap(),
-            text.replace("old", "next")
-        );
-        fs::write(&renamed, "---\ninvalid: [\n---\n").unwrap();
-        assert_eq!(
-            task_brief_path(&config, &renamed).unwrap(),
-            renamed.canonicalize().unwrap()
-        );
+
+        let numeric = definition.with_file_name("5.md");
+        fs::write(&numeric, "---\nid: 5\n---\n\n# Real brief\n").unwrap();
+        assert!(load_task(&doc.path).unwrap().body.contains("Real brief"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn load_task_skips_definitions_with_mismatched_or_missing_id() {
+        let (root, doc, definition) =
+            definition_body_fixture("invalid-id", "---\nid: 6\n---\n\n# Wrong id\n");
+        write_task(&doc).unwrap();
+        fs::write(
+            definition.with_file_name("5-missing.md"),
+            "---\nassignee: stray\n---\n\n# Missing id\n",
+        )
+        .unwrap();
+        let mut loaded = load_task(&doc.path).unwrap();
+        assert_eq!(loaded.body, load_task_raw(&doc.path).unwrap().body);
+        sync_definition_fields_from_repo(&mut loaded).unwrap();
+        assert_eq!(loaded.frontmatter.assignee, None);
+
+        fs::write(
+            definition.with_file_name("5-valid.md"),
+            "---\nid: 5\n---\n\n# Real brief\n",
+        )
+        .unwrap();
+        assert!(load_task(&doc.path).unwrap().body.contains("Real brief"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_task_falls_back_when_definition_store_probe_fails() {
+        use std::os::unix::fs::symlink;
+
+        let (root, doc, definition) =
+            definition_body_fixture("store-probe", "---\nid: 5\n---\n\n# Repo brief\n");
+        write_task(&doc).unwrap();
+        let store = definition.parent().unwrap();
+        let varda_dir = store.parent().unwrap();
+        let state_body = load_task_raw(&doc.path).unwrap().body;
+
+        // A self-referential symlink reliably causes a metadata error even as root.
+        for path in [store, varda_dir] {
+            fs::remove_dir_all(path).unwrap();
+            symlink(path, path).unwrap();
+            assert!(fs::metadata(path).is_err());
+            assert_eq!(load_task(&doc.path).unwrap().body, state_body);
+            fs::remove_file(path).unwrap();
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
