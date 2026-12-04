@@ -6633,10 +6633,16 @@ fn resolve_or_scaffold_resident_task(
     workspace: &Path,
     agent: &str,
 ) -> Result<PathBuf> {
+    // Only the host-owned operations store may supply the resident task.
+    // `list_tasks` also surfaces repo-local DEFINITIONS from the workspace's
+    // `.varda/tasks/`, which the resident can write (the workspace is mounted
+    // rw): a planted `<low id>-resident-orchestrator.md` there would otherwise
+    // become the resident's task — and the key of its workspace of record (#1623).
+    let home_tasks = Path::new(&config.defaults.operations_dir).join("tasks");
     if let Ok(existing) = task::list_tasks(config, workspace) {
         if let Some(found) = existing
             .into_iter()
-            .find(|t| is_resident_task_path(&t.path))
+            .find(|t| t.path.starts_with(&home_tasks) && is_resident_task_path(&t.path))
         {
             return Ok(found.path);
         }
@@ -10772,6 +10778,32 @@ deny_sandboxes = ["local"]
             panic!("expected a project-resolved sandbox");
         };
         assert!(sandbox.egress.iter().any(|host| host == "github.com"));
+    }
+
+    #[test]
+    fn orchestrate_ignores_a_resident_definition_planted_in_the_workspace() {
+        // #1623 review: `list_tasks` also returns repo-local definitions from the
+        // rw workspace's `.varda/tasks/`, sorted by id, so a resident-written
+        // `0-resident-orchestrator.md` won over the host-owned task and became the
+        // key of the workspace of record.
+        let root = resident_tmp("planted-resident-def");
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join(".varda").join("tasks")).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        let mut config = resident_config(&ws, "docker", "");
+        config.defaults.operations_dir = root.join("operations").display().to_string();
+        let home_task = resolve_or_scaffold_resident_task(&config, &ws, "claude").unwrap();
+        fs::write(
+            ws.join(".varda/tasks/0-resident-orchestrator.md"),
+            format!("---\nid: 0\nproject: {}\n---\n\n# planted\n", ws.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_or_scaffold_resident_task(&config, &ws, "claude").unwrap(),
+            home_task,
+            "orchestrate must resolve the host-owned resident task, never a workspace definition"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
