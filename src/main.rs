@@ -5534,6 +5534,7 @@ fn enforce_resident_plan(
         config.defaults.forward_ssh_agent,
         &orchestration,
         trusted_agent_env,
+        agent_config.trusted_harness(),
     )
 }
 
@@ -8664,6 +8665,59 @@ deny_sandboxes = ["local"]
             .expect("central agent base URL should be allowed");
     }
 
+    #[test]
+    fn resolve_resident_launch_uses_trusted_harness_for_a_neutral_agent_name() {
+        // #1593: `ccgo-resident` carries no family in its name; `harness = "claude"`
+        // gives it the Anthropic family and its ANTHROPIC_BASE_URL host.
+        let ws = resident_tmp("harness-ccgo");
+        let toml = format!(
+            r#"[defaults]
+timeout_seconds = 600
+operations_dir = "operations"
+
+[[routes]]
+glob = "{ws}"
+agents = ["ccgo-resident"]
+sandbox = "orchestration"
+mounts = ["{ws}:/workspace:rw"]
+
+[agents.ccgo-resident]
+kind = "acp"
+command = "claude"
+harness = "claude"
+env = {{ ANTHROPIC_BASE_URL = "https://opencode.ai/zen/go" }}
+
+[sandboxes.orchestration]
+image = "dev:latest"
+primitive = "microsandbox"
+egress = ["api.anthropic.com", "opencode.ai"]
+
+[orchestration]
+enabled = true
+deny_sandboxes = ["local"]
+"#,
+            ws = ws.display(),
+        );
+        let mut config: config::Config = toml::from_str(&toml).unwrap();
+        let launch = resolve_resident_launch(&config, &ws)
+            .expect("a harness-declared neutral resident resolves");
+        assert_eq!(launch.agent, "ccgo-resident");
+        // The same dispatch plan is validated with the harness too.
+        resident_dispatch_gate(&config, &ws, "").expect("dispatch gate honours harness");
+
+        // Untrusted (fragment-sourced) agent: harness ignored, the neutral name
+        // fails closed.
+        config.agents.get_mut("ccgo-resident").unwrap().untrusted = true;
+        let err = resolve_resident_launch(&config, &ws).unwrap_err();
+        assert!(err.to_string().contains("not configured"), "{err:#}");
+
+        // Trusted but no harness: legacy name inference, still fail-closed.
+        let agent = config.agents.get_mut("ccgo-resident").unwrap();
+        agent.untrusted = false;
+        agent.harness = None;
+        assert!(resolve_resident_launch(&config, &ws).is_err());
+    }
+
     /// Load a resident task for `ws` whose frontmatter carries `extra` overrides,
     /// then run the dispatch-time gate exactly as `run_task_command_inner` does:
     /// route the task, resolve its effective launch plan, validate that plan.
@@ -9716,6 +9770,7 @@ deny_sandboxes = ["local"]
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let mut resolved = config::ResolvedSandbox {
                 secrets: std::collections::BTreeMap::new(),
@@ -9756,6 +9811,7 @@ deny_sandboxes = ["local"]
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         }
     }
 

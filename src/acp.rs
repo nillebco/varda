@@ -2371,6 +2371,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("echo", &config);
 
@@ -2440,6 +2441,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("resume-test", &config);
         let mut request = docker_request("/tmp", "resume-session");
@@ -2477,6 +2479,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("resume-settings-test", &config);
         let log_dir = std::env::temp_dir().join(format!(
@@ -2540,6 +2543,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("resume-settings-space-test", &config);
         let log_dir = std::env::temp_dir().join(format!(
@@ -2593,6 +2597,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("resume-redact-test", &config);
         let log_dir = std::env::temp_dir().join(format!(
@@ -2696,6 +2701,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let sandbox_config = crate::config::SandboxConfig {
             image: Some("busybox:latest".to_owned()),
@@ -2738,6 +2744,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let sandbox_config = crate::config::SandboxConfig {
             image: Some(image.to_owned()),
@@ -2898,6 +2905,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let provider = std::sync::Arc::new(
             crate::sandbox::DockerProvider::from_config(
@@ -3056,6 +3064,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let sandbox_config = crate::config::SandboxConfig {
             image: Some("busybox:latest".to_owned()),
@@ -3108,6 +3117,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let sandbox_config = crate::config::SandboxConfig {
             image: Some(image.to_owned()),
@@ -3204,6 +3214,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("shell", &config);
 
@@ -3286,6 +3297,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("shell", &config);
 
@@ -3364,6 +3376,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("shell", &config);
 
@@ -3442,6 +3455,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("shell", &config);
 
@@ -3677,6 +3691,7 @@ mod tests {
             ),
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("claude", &config);
         let request = sample_request("claude", "/work/project");
@@ -3716,6 +3731,7 @@ mod tests {
             ),
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("claude", &config);
         let request = sample_request("claude", "/Users/John Doe/project");
@@ -3773,6 +3789,7 @@ mod tests {
             ),
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("claude", &config);
         let request = sample_request("claude", "/work/project");
@@ -3819,6 +3836,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         };
         let client = AcpSubprocessClient::new("claude", &config);
         let request = sample_request("claude", "/work/project");
@@ -4056,6 +4074,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         }
     }
 
