@@ -1369,6 +1369,12 @@ pub enum RoutingField {
     MaxSeconds,
     MaxContinuations,
     MaxToolCalls,
+    /// `bounds.egress` — the per-task extra hosts (`varda task update
+    /// --set-egress`, task #1628). The whole list is the definition's value.
+    Egress,
+    /// `bounds.secrets` — the credential-injector selection (`varda task update
+    /// --set-secrets`, task #1628). Names only, never a value.
+    Secrets,
 }
 
 impl RoutingField {
@@ -1380,6 +1386,8 @@ impl RoutingField {
             Self::MaxSeconds => "max_seconds",
             Self::MaxContinuations => "max_continuations",
             Self::MaxToolCalls => "max_tool_calls",
+            Self::Egress => "egress",
+            Self::Secrets => "secrets",
         }
     }
 
@@ -1393,9 +1401,13 @@ impl RoutingField {
             Self::MaxSeconds => serde_yaml::to_value(&bounds.max_seconds),
             Self::MaxContinuations => serde_yaml::to_value(bounds.max_continuations),
             Self::MaxToolCalls => serde_yaml::to_value(bounds.max_tool_calls),
+            Self::Egress => serde_yaml::to_value(&bounds.egress),
+            Self::Secrets => serde_yaml::to_value(&bounds.secrets),
         }
         .ok()?;
-        (!value.is_null()).then_some(value)
+        // An empty list is "unset": the key is dropped, as serde skips it.
+        let empty_list = value.as_sequence().is_some_and(Vec::is_empty);
+        (!value.is_null() && !empty_list).then_some(value)
     }
 
     /// The field's value as display text (strings unquoted), `None` when unset.
@@ -1403,6 +1415,11 @@ impl RoutingField {
         self.value(frontmatter).map(|value| match value {
             serde_yaml::Value::String(text) => text,
             serde_yaml::Value::Number(number) => number.to_string(),
+            serde_yaml::Value::Sequence(items) => items
+                .iter()
+                .filter_map(serde_yaml::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(","),
             other => serde_yaml::to_string(&other)
                 .map(|text| text.trim_end().to_owned())
                 .unwrap_or_default(),
@@ -1418,6 +1435,8 @@ impl RoutingField {
             Self::MaxSeconds => to.bounds.max_seconds = from.bounds.max_seconds.clone(),
             Self::MaxContinuations => to.bounds.max_continuations = from.bounds.max_continuations,
             Self::MaxToolCalls => to.bounds.max_tool_calls = from.bounds.max_tool_calls,
+            Self::Egress => to.bounds.egress = from.bounds.egress.clone(),
+            Self::Secrets => to.bounds.secrets = from.bounds.secrets.clone(),
         }
     }
 }
@@ -1776,7 +1795,11 @@ fn set_definition_field(
                 continue;
             }
             let depth = next.len() - next.trim_start_matches(' ').len();
-            if depth <= indent {
+            // A block sequence may sit at the key's own indent (`egress:` then
+            // `- host`): those items still belong to this key's value.
+            let item = next.trim_start();
+            let sequence_item = item.starts_with("- ") || item.trim_end() == "-";
+            if depth < indent || (depth == indent && !sequence_item) {
                 break;
             }
             if next.trim_start().starts_with('#') && block_indent.is_none_or(|block| depth < block)
@@ -1818,6 +1841,23 @@ fn render_routing_line(
     value: &serde_yaml::Value,
     eol: &str,
 ) -> Result<String> {
+    // A list of scalars renders as a block sequence at the key's indent, the
+    // layout operators (and vsh) write by hand.
+    if let Some(items) = value.as_sequence()
+        && !items.is_empty()
+        && items.iter().all(|item| item.is_string() || item.is_number())
+    {
+        let mut out = format!("{:indent$}{key}:{eol}", "");
+        for item in items {
+            let text = serde_yaml::to_string(item).context("failed to serialize list item")?;
+            let text = text.strip_suffix('\n').unwrap_or(&text);
+            if text.contains(['\n', '\r']) {
+                bail!("list item for `{key}` does not fit on one line");
+            }
+            out.push_str(&format!("{:indent$}- {text}{eol}", ""));
+        }
+        return Ok(out);
+    }
     let yaml = serde_yaml::to_string(value).context("failed to serialize routing field value")?;
     let scalar = yaml.strip_suffix('\n').unwrap_or(&yaml);
     let scalar = if scalar.contains(['\n', '\r']) {
@@ -5038,6 +5078,31 @@ requires_user: false
         );
 
         fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[test]
+    fn set_definition_field_rewrites_block_lists_at_any_indent() {
+        let list = |items: &[&str]| {
+            Some(serde_yaml::Value::Sequence(
+                items.iter().map(|item| serde_yaml::Value::from(*item)).collect(),
+            ))
+        };
+        for content in [
+            "---\nid: 7\negress:\n- a.example.com\n- b.example.com\nsandbox: w\n---\n\nBody\n",
+            "---\nid: 7\negress:\n  - a.example.com\n  - b.example.com\nsandbox: w\n---\n\nBody\n",
+            "---\nid: 7\negress: [a.example.com, b.example.com]\nsandbox: w\n---\n\nBody\n",
+        ] {
+            let updated = set_definition_field(content, "egress", list(&["c.example.com"])).unwrap();
+            assert_eq!(
+                updated,
+                "---\nid: 7\negress:\n- c.example.com\nsandbox: w\n---\n\nBody\n"
+            );
+            let removed = set_definition_field(content, "egress", None).unwrap();
+            assert_eq!(removed, "---\nid: 7\nsandbox: w\n---\n\nBody\n");
+        }
+        let inserted = set_definition_field("---\nid: 7\n---\nBody\n", "secrets", list(&["GH", "NPM"]))
+            .unwrap();
+        assert_eq!(inserted, "---\nid: 7\nsecrets:\n- GH\n- NPM\n---\nBody\n");
     }
 
     #[test]
