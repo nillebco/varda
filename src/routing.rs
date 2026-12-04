@@ -266,6 +266,32 @@ fn resolve_selection(config: &Config, name: &str) -> (String, Option<String>, Op
     }
 }
 
+/// Validate an explicit pin for a headless run. ACP launches the configured
+/// command as a subprocess, so a standalone stdin-driven command can use zero
+/// arguments, even if it has a separate interactive command. Bare shells
+/// and supported interactive CLIs require arguments for headless use.
+pub fn ensure_headless_agent(config: &Config, name: &str) -> Result<()> {
+    let backend = resolve_backend(config, name);
+    let Some(agent) = config.agents.get(backend) else {
+        bail!(
+            "agent or role '{name}' does not resolve to a configured agent; \
+             add an `[agents.{name}]` entry (or a role pointing at one) before pinning it"
+        );
+    };
+    if agent.args.is_empty()
+        && (crate::config::is_shell_command(&agent.command)
+            || crate::config::agent_cli_kind(&agent.command, &agent.args).is_some())
+    {
+        bail!(
+            "agent '{name}' is interactive-only: [agents.{backend}] has no headless `args`, \
+             so a headless dispatch would pipe the task brief into `{}`. \
+             Add headless `args` to `[agents.{backend}]` or pin an agent that has them",
+            agent.command
+        );
+    }
+    Ok(())
+}
+
 fn agent_fits_prompt_budget(
     config: &Config,
     backend: &str,
@@ -361,9 +387,133 @@ fn project_instructions_len(project: &str) -> usize {
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::config::{AgentConfig, AgentKind, Defaults, GitConfig};
+    use crate::config::{AgentConfig, AgentKind, Defaults, GitConfig, RoleConfig};
 
     use super::*;
+
+    fn pin_test_agent(
+        command: &str,
+        args: Vec<String>,
+        interactive_args: Option<Vec<String>>,
+    ) -> AgentConfig {
+        AgentConfig {
+            untrusted: false,
+            kind: AgentKind::Acp,
+            command: command.to_owned(),
+            args,
+            max_prompt_tokens: None,
+            working_dir: None,
+            env: BTreeMap::new(),
+            interactive_command: None,
+            interactive_args,
+            auth_token_env: None,
+            auth_token_target: None,
+            credentials: Vec::new(),
+            streams_output: None,
+            resume_command_template: None,
+            interpreter_agent: None,
+            skip_recap: false,
+            secrets: BTreeMap::new(),
+        }
+    }
+
+    fn pin_test_config() -> Config {
+        Config {
+            defaults: Defaults {
+                timeout_seconds: 600,
+                operations_dir: ".varda/operations".to_owned(),
+                sandbox: None,
+                ..Default::default()
+            },
+            routes: vec![],
+            agents: BTreeMap::from([
+                (
+                    "claude-worker".to_owned(),
+                    pin_test_agent("claude", vec!["-p".to_owned()], None),
+                ),
+                (
+                    // The #1576 shape: `command = "sh"`, no headless args,
+                    // only an interactive invocation.
+                    "varda-dev".to_owned(),
+                    pin_test_agent("sh", vec![], Some(vec!["-i".to_owned()])),
+                ),
+            ]),
+            roles: BTreeMap::from([
+                (
+                    "worker-lead".to_owned(),
+                    RoleConfig {
+                        backend: "claude-worker".to_owned(),
+                        instructions: None,
+                    },
+                ),
+                (
+                    "dev-lead".to_owned(),
+                    RoleConfig {
+                        backend: "varda-dev".to_owned(),
+                        instructions: None,
+                    },
+                ),
+            ]),
+            git: GitConfig { auto_commit: true },
+            sandboxes: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            orchestration: crate::orchestration::OrchestrationPolicy::default(),
+            include: Vec::new(),
+            requires_commands: Vec::new(),
+            requires_secrets: Vec::new(),
+            trackers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ensure_headless_agent_accepts_headless_and_refuses_interactive_only() {
+        let config = pin_test_config();
+        ensure_headless_agent(&config, "claude-worker")
+            .expect("an agent with headless args must be accepted");
+
+        let error = ensure_headless_agent(&config, "varda-dev")
+            .expect_err("an interactive-only agent must be refused at set time");
+        let message = error.to_string();
+        assert!(message.contains("interactive-only"), "{message}");
+        assert!(message.contains("headless"), "{message}");
+
+        let error = ensure_headless_agent(&config, "ghost")
+            .expect_err("an unknown agent must be refused at set time");
+        assert!(
+            error.to_string().contains("does not resolve to a configured agent"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn ensure_headless_agent_resolves_roles_to_their_backend() {
+        let config = pin_test_config();
+        ensure_headless_agent(&config, "worker-lead")
+            .expect("a role with a headless backend must be accepted");
+        let error = ensure_headless_agent(&config, "dev-lead")
+            .expect_err("a role with an interactive-only backend must be refused");
+        assert!(error.to_string().contains("interactive-only"), "{error}");
+    }
+
+    #[test]
+    fn ensure_headless_agent_accepts_a_zero_argument_subprocess_from_an_include() {
+        let root = std::env::temp_dir().join(format!("varda-agent-pin-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            "include = [\"agents.toml\"]\nrequires_commands = [\"varda-pr20-missing-runtime-tool\"]\n[defaults]\ntimeout_seconds = 600\noperations_dir = \"operations\"\n[roles.reader]\nbackend = \"stdin-agent\"\n",
+        ).unwrap();
+        fs::write(
+            root.join("agents.toml"),
+            "[agents.stdin-agent]\nkind = \"acp\"\ncommand = \"/bin/cat\"\ninteractive_command = \"/bin/sh\"\n",
+        ).unwrap();
+        let config = crate::config::resolve_config_for_task_update(&config_path).unwrap();
+        assert!(crate::config::resolve_config(&config_path).is_err());
+        ensure_headless_agent(&config, "stdin-agent").unwrap();
+        ensure_headless_agent(&config, "reader").unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn matches_first_configured_route() {

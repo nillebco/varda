@@ -377,11 +377,7 @@ fn parse_task_raw(path: &Path) -> Result<TaskDocument> {
 /// definition file can't be parsed, or multiple definition files claim the
 /// same id (see [`find_definition_document`]) — never silently swallowed.
 fn overlay_repo_definition_body(task: &mut TaskDocument) -> Result<()> {
-    let Some((store, id)) = definition_store_for(task) else {
-        return Ok(());
-    };
-
-    if let Some(doc) = find_definition_document(&store, id)? {
+    if let Some(doc) = definition_document_for_task(task)? {
         task.body = doc.body;
     }
     Ok(())
@@ -427,11 +423,7 @@ fn overlay_repo_definition_body(task: &mut TaskDocument) -> Result<()> {
 /// no store yet, no definition with a matching id, or `task.path` is already
 /// inside the definition store.
 pub fn sync_definition_fields_from_repo(task: &mut TaskDocument) -> Result<()> {
-    let Some((store, id)) = definition_store_for(task) else {
-        return Ok(());
-    };
-
-    if let Some(doc) = find_definition_document(&store, id)? {
+    if let Some(doc) = definition_document_for_task(task)? {
         // `assignee`/`sandbox` have no safe "absent" meaning for dispatch: a
         // repo-local DEFINITION written before the worker-pinning convention
         // (task #1087) may omit either field entirely, and an absent field
@@ -472,14 +464,38 @@ pub fn sync_definition_fields_from_repo(task: &mut TaskDocument) -> Result<()> {
 /// `.varda/` directory, no definition store yet, or `task.path` is already
 /// inside the definition store (the doc being loaded IS the definition, so
 /// there's nothing to overlay it with).
-fn definition_store_for(task: &TaskDocument) -> Option<(PathBuf, u64)> {
-    let id = task.frontmatter.id?;
-    let project = task.frontmatter.policy_project()?;
-    let store = repo_task_store(Path::new(project))?;
-    if !store.exists() || path_is_within(&task.path, &store) {
-        return None;
+fn definition_store_for(task: &TaskDocument) -> Result<Option<(PathBuf, u64)>> {
+    let Some(id) = task.frontmatter.id else {
+        return Ok(None);
+    };
+    let Some(project) = task.frontmatter.policy_project() else {
+        return Ok(None);
+    };
+    Ok(existing_repo_task_store(Path::new(project))?
+        .filter(|store| !path_is_within(&task.path, store))
+        .map(|store| (store, id)))
+}
+
+fn existing_repo_task_store(project: &Path) -> Result<Option<PathBuf>> {
+    let varda_dir = project.join(REPO_VARDA_DIRNAME);
+    match fs::metadata(&varda_dir) {
+        Ok(metadata) if !metadata.is_dir() => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect {}", varda_dir.display()));
+        }
     }
-    Some((store, id))
+    let store = varda_dir.join(REPO_TASKS_DIRNAME);
+    Ok(store.try_exists()?.then_some(store))
+}
+
+fn definition_document_for_task(task: &TaskDocument) -> Result<Option<TaskDocument>> {
+    let Some((store, id)) = definition_store_for(task)? else {
+        return Ok(None);
+    };
+    find_definition_document(&store, id)
 }
 
 /// Whether `path` lives inside `ancestor`, comparing canonicalized paths when
@@ -491,37 +507,32 @@ fn path_is_within(path: &Path, ancestor: &Path) -> bool {
     path.starts_with(&ancestor)
 }
 
-/// Find the single DEFINITION under `store` (recursively) whose id is `id` and
-/// return its parsed document (frontmatter + body). Filenames follow
-/// `<id>-<slug>.md` (see [`materialize_from_repo_definition`]), so candidates
-/// are first narrowed by filename prefix before the expensive parse — this
-/// keeps the common case to "parse the one matching file" rather than "parse
-/// every file in the store". The store is still walked and every id-prefixed
-/// candidate is still parsed on every call (no cache/index), so this remains
-/// O(matching files) per `load_task` call and the containing store is O(store
-/// size) to enumerate; callers on hot paths (`list_tasks`, `find_task_by_id`)
-/// pay that cost per task. Full elimination would need a cache or index and is
-/// out of scope here.
-///
-/// Returns `Ok(None)` when no candidate matches. Returns `Err` if the
-/// directory walk fails, a candidate fails to parse, or more than one
-/// candidate claims `id` — mirrors the duplicate rejection
-/// `materialize_from_repo_definition` already applies at materialization
-/// time, so a duplicate is never resolved by nondeterministic filesystem
-/// iteration order.
+/// Find the definition in the repo store. Standard filenames narrow the
+/// parse to one file. Legacy filenames are matched by frontmatter.
 fn find_definition_document(store: &Path, id: u64) -> Result<Option<TaskDocument>> {
     let mut candidates = Vec::new();
-    collect_definition_candidates(store, id, &mut candidates)?;
-
-    match candidates.len() {
-        0 => Ok(None),
-        1 => {
-            let path = candidates.remove(0);
-            let doc = parse_task_raw(&path).with_context(|| {
-                format!("failed to parse task definition {}", path.display())
-            })?;
-            Ok(Some(doc))
+    let mut legacy = Vec::new();
+    collect_definition_candidates(store, id, &mut candidates, &mut legacy)?;
+    let mut documents = Vec::new();
+    for path in candidates {
+        let doc = parse_task_raw(&path)
+            .with_context(|| format!("failed to parse task definition {}", path.display()))?;
+        if doc.frontmatter.id != Some(id) {
+            bail!(
+                "task definition {} has a different id from its filename",
+                path.display()
+            );
         }
+        documents.push(doc);
+    }
+    documents.extend(
+        legacy
+            .iter()
+            .filter_map(|path| parse_task_raw(path).ok())
+            .filter(|doc| doc.frontmatter.id == Some(id)),
+    );
+    match documents.len() {
+        0 | 1 => Ok(documents.pop()),
         _ => bail!(
             "multiple task definitions found with id {id} in {}",
             store.display()
@@ -529,17 +540,12 @@ fn find_definition_document(store: &Path, id: u64) -> Result<Option<TaskDocument
     }
 }
 
-/// Recursively collect paths under `path` whose filename plausibly names
-/// definition `id` (`<id>-<slug>.md`, or the bare `<id>.md`), without parsing
-/// them. Narrows the set of files [`find_definition_document`] has to parse.
 fn collect_definition_candidates(
     path: &Path,
     id: u64,
     candidates: &mut Vec<PathBuf>,
+    legacy: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    let prefix = format!("{id}-");
-    let exact = format!("{id}.md");
-
     for entry in fs::read_dir(path)
         .with_context(|| format!("failed to read task directory {}", path.display()))?
     {
@@ -551,7 +557,7 @@ fn collect_definition_candidates(
             .with_context(|| format!("failed to inspect {}", entry_path.display()))?;
 
         if file_type.is_dir() {
-            collect_definition_candidates(&entry_path, id, candidates)?;
+            collect_definition_candidates(&entry_path, id, candidates, legacy)?;
             continue;
         }
 
@@ -562,12 +568,15 @@ fn collect_definition_candidates(
             continue;
         }
 
-        let file_name = entry_path.file_name().map(|name| name.to_string_lossy().into_owned());
-        let Some(file_name) = file_name else {
-            continue;
-        };
-        if file_name == exact || file_name.starts_with(&prefix) {
-            candidates.push(entry_path);
+        let stem = entry_path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let prefix = stem.split_once('-').map_or(stem, |(prefix, _)| prefix);
+        match prefix.parse::<u64>() {
+            Ok(candidate_id) if candidate_id == id => candidates.push(entry_path),
+            Ok(_) => {}
+            Err(_) => legacy.push(entry_path),
         }
     }
 
@@ -617,6 +626,30 @@ fn update_task_locked_within(
     timeout: std::time::Duration,
     f: impl FnOnce(&mut TaskDocument) -> Result<bool>,
 ) -> Result<bool> {
+    with_locked_task_within(path, timeout, |mut doc| {
+        if f(&mut doc)? {
+            write_task(&doc)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+}
+
+/// Read a fresh task under the writer lock for operations that publish their
+/// own output, such as a tracker pull that also updates the definition.
+pub(crate) fn with_locked_task<T>(
+    path: &Path,
+    f: impl FnOnce(TaskDocument) -> Result<T>,
+) -> Result<T> {
+    with_locked_task_within(path, TASK_LOCK_TIMEOUT, f)
+}
+
+fn with_locked_task_within<T>(
+    path: &Path,
+    timeout: std::time::Duration,
+    f: impl FnOnce(TaskDocument) -> Result<T>,
+) -> Result<T> {
     if !path.exists() {
         bail!("task {} no longer exists; not updating it", path.display());
     }
@@ -624,13 +657,21 @@ fn update_task_locked_within(
     if !path.exists() {
         bail!("task {} was removed; not recreating it", path.display());
     }
-    let mut doc = parse_task_raw(path)?;
-    if f(&mut doc)? {
+    f(parse_task_raw(path)?)
+}
+
+/// Refresh a dispatch snapshot and persist it under the task writer lock.
+pub(crate) fn prepare_task_dispatch(
+    path: &Path,
+    edit: impl FnOnce(&mut TaskDocument),
+) -> Result<TaskDocument> {
+    with_locked_task(path, |mut doc| {
+        overlay_repo_definition_body(&mut doc)?;
+        sync_definition_fields_from_repo(&mut doc)?;
+        edit(&mut doc);
         write_task(&doc)?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+        Ok(doc)
+    })
 }
 
 /// Held for the duration of a locked update; the lock drops with the file.
@@ -670,50 +711,52 @@ impl TaskLock {
     }
 }
 
-/// Atomically (tmp file + rename, preserving existing permissions) replace the
-/// task file at `path` with already-rendered `content`.
+/// Atomically replace the task file, preserving existing permissions.
 fn write_task_text(path: &Path, content: &str) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_path = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("task"),
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
+    StagedTaskWrite::new(path, content)?.publish(path)
+}
 
-    let result = (|| -> Result<()> {
-        fs::write(&tmp_path, content)
-            .with_context(|| format!("failed to write task tmp file at {}", tmp_path.display()))?;
+/// Prepare an atomic replacement without changing the live file.
+struct StagedTaskWrite(PathBuf);
 
-        if let Ok(metadata) = fs::metadata(&path) {
-            fs::set_permissions(&tmp_path, metadata.permissions()).with_context(|| {
+impl StagedTaskWrite {
+    fn new(path: &Path, content: &str) -> Result<Self> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let staged = Self(parent.join(format!(
+            ".{}.tmp-{}-{}",
+            path.file_name().and_then(|name| name.to_str()).unwrap_or("task"),
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        )));
+        fs::write(&staged.0, content)
+            .with_context(|| format!("failed to write task tmp file at {}", staged.0.display()))?;
+        if let Ok(metadata) = fs::metadata(path) {
+            fs::set_permissions(&staged.0, metadata.permissions()).with_context(|| {
                 format!(
-                    "failed to apply permissions from {} to tmp file {}",
+                    "failed to apply permissions from {} to {}",
                     path.display(),
-                    tmp_path.display()
+                    staged.0.display()
                 )
             })?;
         }
+        Ok(staged)
+    }
 
-        fs::rename(&tmp_path, &path).with_context(|| {
+    fn publish(self, path: &Path) -> Result<()> {
+        fs::rename(&self.0, path).with_context(|| {
             format!(
                 "failed to atomically replace task at {} (tmp file: {})",
                 path.display(),
-                tmp_path.display()
+                self.0.display()
             )
-        })?;
-
-        Ok(())
-    })();
-
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        })
     }
+}
 
-    result
+impl Drop for StagedTaskWrite {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 /// Outcome of [`fold_project`].
@@ -883,7 +926,7 @@ fn write_definition(store: &Path, slug: &str, task: &TaskDocument) -> Result<Pat
 /// Persist a validated CLI secret selection in the repo definition, since
 /// resume reloads definition-owned bounds before launching.
 pub fn write_definition_secret_selection(task: &TaskDocument) -> Result<()> {
-    if let Some((store, id)) = definition_store_for(task)
+    if let Some((store, id)) = definition_store_for(task)?
         && let Some(definition) = find_definition_document(&store, id)?
         && definition.frontmatter.bounds.secrets != task.frontmatter.bounds.secrets
     {
@@ -1210,9 +1253,7 @@ fn write_task_and_definition_body_with(
     // succeeded. A render failure therefore leaves every file untouched.
     let home_text = render(task)?;
     let mut definition_update = None;
-    if let Some((store, id)) = definition_store_for(task)
-        && let Some(definition) = find_definition_document(&store, id)?
-    {
+    if let Some(definition) = definition_document_for_task(task)? {
         let content = fs::read_to_string(&definition.path).with_context(|| {
             format!("failed to read task definition {}", definition.path.display())
         })?;
@@ -1236,21 +1277,360 @@ fn write_task_and_definition_body_with(
         };
         definition_update = Some((definition.path, updated));
     }
-    let mut written = vec![task.path.clone()];
-    if let Some((path, updated)) = definition_update {
-        fs::write(&path, updated)
-            .with_context(|| format!("failed to write task definition {}", path.display()))?;
-        written.push(path);
+    publish_task_update(&task.path, &home_text, definition_update)
+}
+
+/// A DEFINITION-owned routing field a setter commits through
+/// [`write_task_and_definition_routing`]. These are exactly the fields
+/// [`sync_definition_fields_from_repo`] lets the DEFINITION win at dispatch,
+/// so a setter that wrote only the operations copy would be silently reverted
+/// on the next run (task #1576).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingField {
+    Assignee,
+    Sandbox,
+}
+
+impl RoutingField {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Assignee => "assignee",
+            Self::Sandbox => "sandbox",
+        }
     }
-    write_task_text(&task.path, &home_text)?;
-    Ok(written)
+
+    fn value<'a>(self, frontmatter: &'a TaskFrontmatter) -> Option<&'a str> {
+        match self {
+            Self::Assignee => frontmatter.assignee.as_deref(),
+            Self::Sandbox => frontmatter.sandbox.as_deref(),
+        }
+    }
+}
+
+/// Apply an operator edit under the lock used by runtime writers. Repo-only
+/// tasks seed state after the definition update succeeds.
+pub fn update_task_fields(
+    config: &Config,
+    path: &Path,
+    field: Option<RoutingField>,
+    update: impl FnOnce(&mut TaskDocument) -> Result<()>,
+) -> Result<(Vec<PathBuf>, Option<String>)> {
+    let seed = if let Some((definition, repo_root)) = repo_definition_location(config, path)? {
+        let doc = parse_task_raw(&definition)?;
+        let id = doc
+            .frontmatter
+            .id
+            .context("repo task definition is missing its id")?;
+        let store = repo_root.join(REPO_VARDA_DIRNAME).join(REPO_TASKS_DIRNAME);
+        let matching = find_definition_document(&store, id)?;
+        if matching.is_none_or(|matched| matched.path != definition) {
+            bail!(
+                "task definition {} does not match the definition resolved for id {id}",
+                definition.display()
+            );
+        }
+        let mut seed = state_from_definition(config, doc, &repo_root)?;
+        let parent = seed.path.parent().context("missing task state directory")?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create task directory {}", parent.display()))?;
+        if !seed.path.try_exists()? {
+            let mut candidates = Vec::new();
+            collect_task_id_matches(parent, id, &mut candidates)?;
+            match candidates.as_slice() {
+                [] => {}
+                [existing] => seed.path = existing.clone(),
+                _ => bail!(
+                    "multiple state files for task {id} under {}",
+                    parent.display()
+                ),
+            }
+        }
+        Some(seed)
+    } else {
+        None
+    };
+    let home = seed.as_ref().map_or(path, |doc| doc.path.as_path());
+    let _lock = TaskLock::acquire(home, TASK_LOCK_TIMEOUT)?;
+    let mut doc = if seed.is_some() && !home.try_exists()? {
+        seed.context("missing task state seed")?
+    } else {
+        let doc = parse_task_raw(home)?;
+        if let Some(seed) = &seed {
+            let state_project = doc
+                .frontmatter
+                .policy_project()
+                .map(|project| normalize_project_path(Path::new(project)))
+                .transpose()?;
+            let seed_project = seed.frontmatter.policy_project().map(PathBuf::from);
+            if doc.frontmatter.id != seed.frontmatter.id || state_project != seed_project {
+                bail!(
+                    "task state {} belongs to a different task or project",
+                    home.display()
+                );
+            }
+        }
+        doc
+    };
+
+    let Some(field) = field else {
+        update(&mut doc)?;
+        write_task(&doc)?;
+        return Ok((vec![doc.path], None));
+    };
+    let mut effective = doc.clone();
+    sync_definition_fields_from_repo(&mut effective)?;
+    let previous = field.value(&effective.frontmatter).map(str::to_owned);
+    update(&mut effective)?;
+    doc.frontmatter.status = effective.frontmatter.status;
+    match field {
+        RoutingField::Assignee => doc.frontmatter.assignee = effective.frontmatter.assignee,
+        RoutingField::Sandbox => doc.frontmatter.sandbox = effective.frontmatter.sandbox,
+    }
+    let paths = write_task_and_definition_routing(&doc, &[field])?;
+    Ok((paths, previous))
+}
+
+fn repo_definition_location(config: &Config, path: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("failed to locate task {}", path.display()))?;
+    let operations_tasks = Path::new(&config.defaults.operations_dir).join("tasks");
+    if path_is_within(&canonical, &operations_tasks) {
+        return Ok(None);
+    }
+    for ancestor in canonical.ancestors().skip(1) {
+        if ancestor.ends_with(Path::new(".varda/tasks"))
+            && let Some(root) = ancestor.parent().and_then(Path::parent)
+        {
+            return Ok(Some((canonical.clone(), root.to_path_buf())));
+        }
+    }
+    Ok(None)
+}
+
+/// Where task briefs are read from, including when the caller supplied a home path.
+pub fn task_brief_path(config: &Config, path: &Path) -> Result<PathBuf> {
+    if let Some((definition, _)) = repo_definition_location(config, path)? {
+        return Ok(definition);
+    }
+    // An explicitly named malformed file must remain editable for repair.
+    let Ok(doc) = parse_task_raw(path) else {
+        return Ok(path.to_path_buf());
+    };
+    if let Some(definition) = definition_document_for_task(&doc)? {
+        return Ok(definition.path);
+    }
+    Ok(doc.path)
+}
+
+/// Write `task` to its home STATE file AND commit the listed routing `fields`
+/// (already set on `task.frontmatter`) into the repo-local DEFINITION's
+/// frontmatter, when one exists for the same id. The definition's BODY and
+/// every other frontmatter byte are preserved; only the named keys' lines are
+/// rewritten (or inserted when absent). This is the write-through that keeps
+/// `varda task update --set-agent` / `varda task set-sandbox` from being
+/// silently reverted by [`sync_definition_fields_from_repo`] at the next
+/// dispatch (#1576).
+///
+/// Ordering mirrors [`write_task_and_definition_body`]: both texts are computed
+/// first, the DEFINITION is written first and the home file last, so a
+/// definition failure (read-only mount, parse error) leaves the operations copy
+/// untouched and the caller gets a loud error — never a "success" dispatch will
+/// revert. Returns every path written (home file first).
+fn write_task_and_definition_routing(
+    task: &TaskDocument,
+    fields: &[RoutingField],
+) -> Result<Vec<PathBuf>> {
+    let home_text = render_task_document(task)?;
+    let mut definition_update = None;
+    if let Some(definition) = definition_document_for_task(task)? {
+        let content = fs::read_to_string(&definition.path).with_context(|| {
+            format!("failed to read task definition {}", definition.path.display())
+        })?;
+        let mut updated = content;
+        for field in fields {
+            updated = set_definition_routing_field(
+                &updated,
+                field.key(),
+                field.value(&task.frontmatter),
+            )
+            .with_context(|| {
+                format!(
+                    "failed to rewrite `{}` in task definition {}",
+                    field.key(),
+                    definition.path.display()
+                )
+            })?;
+        }
+        // Safety net: the rewritten text must parse AND carry exactly the
+        // intended values, so a pathological definition (quoted keys, exotic
+        // YAML) fails loudly here instead of landing a corrupt write.
+        let reparsed = parse_task(&definition.path, &updated).with_context(|| {
+            format!(
+                "rewritten task definition {} failed to parse",
+                definition.path.display()
+            )
+        })?;
+        for field in fields {
+            if field.value(&reparsed.frontmatter) != field.value(&task.frontmatter) {
+                bail!(
+                    "rewrite of `{}` did not take in task definition {}",
+                    field.key(),
+                    definition.path.display()
+                );
+            }
+        }
+        definition_update = Some((definition.path.clone(), updated));
+    }
+    publish_task_update(&task.path, &home_text, definition_update)
+}
+
+/// Stage both replacements before publishing either. If the second rename
+/// itself fails, the definition remains authoritative and a retry is safe.
+fn publish_task_update(
+    path: &Path,
+    home_text: &str,
+    definition_update: Option<(PathBuf, String)>,
+) -> Result<Vec<PathBuf>> {
+    let home = StagedTaskWrite::new(path, home_text)?;
+    if let Some((definition, updated)) = definition_update {
+        write_task_text(&definition, &updated)
+            .with_context(|| format!("failed to write task definition {}", definition.display()))?;
+        home.publish(path).with_context(|| {
+            format!(
+                "task definition {} was updated, but task state was not saved; retry the command",
+                definition.display()
+            )
+        })?;
+        Ok(vec![path.to_path_buf(), definition])
+    } else {
+        home.publish(path)?;
+        Ok(vec![path.to_path_buf()])
+    }
+}
+
+/// Rewrite a scalar in a block mapping. Check the entire mapping afterwards so
+/// unsupported YAML layouts and edits that affect aliases fail before publication.
+fn set_definition_routing_field(content: &str, key: &str, value: Option<&str>) -> Result<String> {
+    let head_end = frontmatter_block_end(content).context("missing or unterminated frontmatter")?;
+    let head_start = content
+        .find('\n')
+        .context("missing opening fence terminator")?
+        + 1;
+    let fence_start = content[..head_end]
+        .trim_end_matches(['\r', '\n'])
+        .rfind('\n')
+        .context("missing closing fence")?
+        + 1;
+    let yaml = &content[head_start..fence_start];
+    let mut expected: serde_yaml::Mapping =
+        serde_yaml::from_str(yaml).context("expected a YAML frontmatter mapping")?;
+    let yaml_key = serde_yaml::Value::String(key.to_owned());
+    let present = expected.remove(&yaml_key).is_some();
+    if let Some(value) = value {
+        expected.insert(yaml_key, serde_yaml::Value::String(value.to_owned()));
+    }
+
+    let indent = yaml
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .map(|line| line.len() - line.trim_start_matches(' ').len())
+        .min()
+        .unwrap_or(0);
+    let indent_text = " ".repeat(indent);
+    let single_quoted = format!("'{key}'");
+    let double_quoted = format!("\"{key}\"");
+    let mut lines = yaml.split_inclusive('\n').peekable();
+    let mut rewritten = String::new();
+    let mut found = false;
+    while let Some(line) = lines.next() {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        let matched = bare
+            .strip_prefix(&indent_text)
+            .and_then(|line| line.split_once(':'))
+            .filter(|(name, rest)| {
+                [key, &single_quoted, &double_quoted].contains(&name.trim_end())
+                    && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            });
+        let Some((_, old_value)) = matched else {
+            rewritten.push_str(line);
+            continue;
+        };
+        found = true;
+        let eol = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+        if let Some(value) = value {
+            rewritten.push_str(&render_routing_line(indent, key, value, eol)?);
+        }
+        let block_indent = old_value
+            .trim_start()
+            .strip_prefix(['|', '>'])
+            .and_then(|header| {
+                let modifiers = header.split(char::is_whitespace).next().unwrap_or("");
+                let explicit = modifiers.chars().find_map(|ch| ch.to_digit(10));
+                explicit.map(|depth| indent + depth as usize).or_else(|| {
+                    let first = lines.clone().find(|line| !line.trim().is_empty())?;
+                    let depth = first.len() - first.trim_start_matches(' ').len();
+                    (depth > indent).then_some(depth)
+                })
+            });
+        while let Some(next) = lines.peek() {
+            if next.trim().is_empty() {
+                rewritten.push_str(lines.next().expect("peeked line"));
+                continue;
+            }
+            let depth = next.len() - next.trim_start_matches(' ').len();
+            if depth <= indent {
+                break;
+            }
+            if next.trim_start().starts_with('#') && block_indent.is_none_or(|block| depth < block)
+            {
+                rewritten.push_str(next);
+            }
+            lines.next();
+        }
+    }
+    if present && !found {
+        bail!("unsupported YAML syntax for routing key `{key}`");
+    }
+    if !found && let Some(value) = value {
+        let fence = &content[fence_start..head_end];
+        let eol = if fence.ends_with("\r\n")
+            || (!fence.ends_with('\n') && content[..fence_start].ends_with("\r\n"))
+        {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        rewritten.push_str(&render_routing_line(indent, key, value, eol)?);
+    }
+    let actual: serde_yaml::Mapping =
+        serde_yaml::from_str(&rewritten).context("rewritten frontmatter is not a YAML mapping")?;
+    if actual != expected {
+        bail!("rewrite of `{key}` would change other frontmatter values");
+    }
+    Ok(format!(
+        "{}{rewritten}{}",
+        &content[..head_start],
+        &content[fence_start..]
+    ))
+}
+
+fn render_routing_line(indent: usize, key: &str, value: &str, eol: &str) -> Result<String> {
+    let yaml = serde_yaml::to_string(value).context("failed to serialize routing field value")?;
+    let scalar = yaml.strip_suffix('\n').unwrap_or(&yaml);
+    let scalar = if scalar.contains(['\n', '\r']) {
+        serde_json::to_string(value)?
+    } else {
+        scalar.to_owned()
+    };
+    Ok(format!("{:indent$}{key}: {scalar}{eol}", ""))
 }
 
 /// Byte offset just past the closing `---` fence line (including its line
 /// terminator, if any) of the frontmatter block in `content`. Fences are
-/// recognised the same way as in [`rewrite_legacy_pending_status`]: the first
-/// line must be `---` and the first later `---` line closes the block, with
-/// CRLF endings and a closing fence at EOF accepted. `None` when there is no
+/// recognized like gray_matter's delimiters: the first line must be `---`,
+/// and a later `---` line closes the block. Trailing whitespace, CRLF and a
+/// closing fence at EOF are accepted. `None` when there is no
 /// complete block.
 fn frontmatter_block_end(content: &str) -> Option<usize> {
     let mut start = 0usize;
@@ -1260,7 +1640,7 @@ fn frontmatter_block_end(content: &str) -> Option<usize> {
             Some(i) => (start + i, start + i + 1),
             None => (content.len(), content.len() + 1),
         };
-        let is_fence = content[start..line_end].trim() == "---";
+        let is_fence = content[start..line_end].trim_end() == "---";
         if first {
             if !is_fence {
                 return None;
@@ -1331,6 +1711,26 @@ pub fn list_all_tasks(config: &Config) -> Result<Vec<TaskSummary>> {
 }
 
 pub fn resolve_task_reference(config: &Config, task_ref: &Path) -> Result<PathBuf> {
+    resolve_task_reference_with(config, task_ref, materialize_from_repo_definition)
+}
+
+pub fn resolve_task_reference_without_materializing(
+    config: &Config,
+    task_ref: &Path,
+) -> Result<PathBuf> {
+    resolve_task_reference_with(config, task_ref, |_, id, root| {
+        let Some(store) = existing_repo_task_store(root)? else {
+            return Ok(None);
+        };
+        Ok(find_definition_document(&store, id)?.map(|doc| doc.path))
+    })
+}
+
+fn resolve_task_reference_with(
+    config: &Config,
+    task_ref: &Path,
+    resolve_repo: impl FnOnce(&Config, u64, &Path) -> Result<Option<PathBuf>>,
+) -> Result<PathBuf> {
     if task_ref.exists() {
         return Ok(task_ref.to_path_buf());
     }
@@ -1361,7 +1761,7 @@ pub fn resolve_task_reference(config: &Config, task_ref: &Path) -> Result<PathBu
     // root first so a `run` issued from a SUBDIRECTORY still finds `.varda/tasks`.
     let cwd = std::env::current_dir().context("failed to determine current directory")?;
     let repo_root = find_repo_root(&cwd).unwrap_or(cwd);
-    if let Some(path) = materialize_from_repo_definition(config, id, &repo_root)? {
+    if let Some(path) = resolve_repo(config, id, &repo_root)? {
         return Ok(path);
     }
 
@@ -1387,25 +1787,32 @@ fn materialize_from_repo_definition(
     id: u64,
     repo_root: &Path,
 ) -> Result<Option<PathBuf>> {
-    let Some(store) = repo_task_store(repo_root) else {
+    let Some(store) = existing_repo_task_store(repo_root)? else {
         return Ok(None);
     };
-    if !store.exists() {
+    let Some(definition) = find_definition_document(&store, id)? else {
         return Ok(None);
+    };
+
+    let state = state_from_definition(config, definition, repo_root)?;
+    let parent = state
+        .path
+        .parent()
+        .context("missing task state directory")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create task directory {}", parent.display()))?;
+    let _lock = TaskLock::acquire(&state.path, TASK_LOCK_TIMEOUT)?;
+    if !state.path.try_exists()? {
+        write_task(&state)?;
     }
+    Ok(Some(state.path))
+}
 
-    let mut matches = Vec::new();
-    collect_task_id_matches(&store, id, &mut matches)?;
-    let definition_path = match matches.len() {
-        0 => return Ok(None),
-        1 => matches.remove(0),
-        _ => bail!(
-            "multiple task definitions found with id {id} in {}",
-            store.display()
-        ),
-    };
-
-    let definition = load_task(&definition_path)?;
+fn state_from_definition(
+    config: &Config,
+    definition: TaskDocument,
+    repo_root: &Path,
+) -> Result<TaskDocument> {
     // Bind the materialized STATE to the CURRENT checkout, never the (possibly
     // stale) absolute `project` the definition was committed with. A clone or
     // worktree lives at a different path than the author's machine, so routing
@@ -1414,13 +1821,10 @@ fn materialize_from_repo_definition(
 
     let task_root = Path::new(&config.defaults.operations_dir).join("tasks");
     let task_dir = task_root.join(project_task_folder(Path::new(&project))?);
-    fs::create_dir_all(&task_dir)
-        .with_context(|| format!("failed to create task directory {}", task_dir.display()))?;
-
-    let filename = definition_path
+    let filename = definition
+        .path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| format!("{id}.md"));
+        .context("missing task definition filename")?;
     let state_path = task_dir.join(filename);
 
     let mut frontmatter = TaskFrontmatter {
@@ -1439,14 +1843,11 @@ fn materialize_from_repo_definition(
         frontmatter.status = TaskStatus::Ready;
     }
 
-    let state = TaskDocument {
-        path: state_path.clone(),
+    Ok(TaskDocument {
+        path: state_path,
         frontmatter,
         body: definition.body,
-    };
-    write_task(&state)?;
-
-    Ok(Some(state_path))
+    })
 }
 
 /// Resolve a numeric task id to its current STATE: the terminal-or-in-flight
@@ -1881,7 +2282,7 @@ fn collect_task_id_matches(path: &Path, id: u64, matches: &mut Vec<PathBuf>) -> 
             continue;
         }
 
-        let task = match load_task(&entry_path) {
+        let task = match parse_task_raw(&entry_path) {
             Ok(task) => task,
             Err(error) => {
                 eprintln!("warning: skipped {}: {error:#}", entry_path.display());
@@ -4166,6 +4567,511 @@ requires_user: false
         assert!(!reread.frontmatter.requires_user);
 
         fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[test]
+    fn write_through_routing_rewrites_definition_and_operations_copy() {
+        // #1576: `task update --set-agent` must land the pin in BOTH files, or
+        // the next dispatch's `sync_definition_fields_from_repo` silently
+        // reverts it to the definition's stale value.
+        let root =
+            std::env::temp_dir().join(format!("varda-routing-wt-agent-{}", std::process::id()));
+        let operations_dir = root.join("operations");
+        let project = root.join("repo");
+        let store = project.join(".varda/tasks");
+        fs::create_dir_all(&store).expect("repo store should be created");
+        let definition_path = store.join("80-write-through.md");
+        let definition_text = "---\nid: 80\nassignee: claude\nsandbox: resident\nallow_commands:\n  - cargo\n---\n\n# Write Through\n\nDefinition body stays.\n";
+        fs::write(&definition_path, definition_text).expect("repo definition should write");
+
+        let task_dir = operations_dir
+            .join("tasks")
+            .join(project_task_folder(&project).expect("project should slugify"));
+        fs::create_dir_all(&task_dir).expect("home task dir should be created");
+        let state_path = task_dir.join("80-write-through.md");
+        fs::write(
+            &state_path,
+            format!(
+                "---\nid: 80\nstatus: ready\nproject: {}\nassignee: claude\nsandbox: resident\n---\n\n# Write Through\n",
+                project.display()
+            ),
+        )
+        .expect("operations copy should write");
+
+        let mut doc = load_task(&state_path).expect("state should load");
+        doc.set_assignee("claude-worker");
+        let written = write_task_and_definition_routing(&doc, &[RoutingField::Assignee])
+            .expect("write-through should succeed");
+        assert_eq!(written, vec![state_path.clone(), definition_path.clone()]);
+
+        // Only the assignee line changed in the definition: sandbox,
+        // allow_commands, and the body are byte-identical.
+        let definition_after = fs::read_to_string(&definition_path).expect("definition should read");
+        assert_eq!(
+            definition_after,
+            definition_text.replace("assignee: claude\n", "assignee: claude-worker\n")
+        );
+        let state_after = fs::read_to_string(&state_path).expect("state should read");
+        assert!(state_after.contains("assignee: claude-worker"));
+
+        // The dispatch sync must no longer revert the fresh pin.
+        let mut reloaded = load_task(&state_path).expect("state should reload");
+        sync_definition_fields_from_repo(&mut reloaded).expect("sync should not fail");
+        assert_eq!(reloaded.frontmatter.assignee.as_deref(), Some("claude-worker"));
+
+        fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[test]
+    fn write_through_routing_inserts_absent_sandbox_key_in_definition() {
+        let root =
+            std::env::temp_dir().join(format!("varda-routing-wt-sandbox-{}", std::process::id()));
+        let operations_dir = root.join("operations");
+        let project = root.join("repo");
+        let store = project.join(".varda/tasks");
+        fs::create_dir_all(&store).expect("repo store should be created");
+        let definition_path = store.join("81-sandbox-pin.md");
+        // A definition with NO sandbox key (the #1087 "no opinion" shape).
+        let definition_text = "---\nid: 81\nassignee: claude-worker\n---\n\n# Sandbox Pin\n";
+        fs::write(&definition_path, definition_text).expect("repo definition should write");
+
+        let task_dir = operations_dir
+            .join("tasks")
+            .join(project_task_folder(&project).expect("project should slugify"));
+        fs::create_dir_all(&task_dir).expect("home task dir should be created");
+        let state_path = task_dir.join("81-sandbox-pin.md");
+        fs::write(
+            &state_path,
+            format!(
+                "---\nid: 81\nstatus: ready\nproject: {}\nassignee: claude-worker\nsandbox: resident\n---\n\n# Sandbox Pin\n",
+                project.display()
+            ),
+        )
+        .expect("operations copy should write");
+
+        let mut doc = load_task(&state_path).expect("state should load");
+        doc.frontmatter.sandbox = Some("worker".to_owned());
+        let written = write_task_and_definition_routing(&doc, &[RoutingField::Sandbox])
+            .expect("write-through should succeed");
+        assert_eq!(written, vec![state_path.clone(), definition_path.clone()]);
+
+        let definition_after = fs::read_to_string(&definition_path).expect("definition should read");
+        assert_eq!(
+            definition_after,
+            "---\nid: 81\nassignee: claude-worker\nsandbox: worker\n---\n\n# Sandbox Pin\n"
+        );
+        let state_after = fs::read_to_string(&state_path).expect("state should read");
+        assert!(state_after.contains("sandbox: worker"));
+
+        fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[test]
+    fn write_through_routing_without_definition_writes_operations_only() {
+        let root =
+            std::env::temp_dir().join(format!("varda-routing-wt-nodef-{}", std::process::id()));
+        let operations_dir = root.join("operations");
+        let project = root.join("repo");
+        fs::create_dir_all(&project).expect("project should be created");
+
+        let task_dir = operations_dir
+            .join("tasks")
+            .join(project_task_folder(&project).expect("project should slugify"));
+        fs::create_dir_all(&task_dir).expect("home task dir should be created");
+        let state_path = task_dir.join("82-adhoc.md");
+        fs::write(
+            &state_path,
+            format!(
+                "---\nid: 82\nstatus: ready\nproject: {}\nassignee: claude\n---\n\n# Adhoc\n",
+                project.display()
+            ),
+        )
+        .expect("operations copy should write");
+
+        let mut doc = load_task(&state_path).expect("state should load");
+        doc.set_assignee("claude-worker");
+        let written = write_task_and_definition_routing(&doc, &[RoutingField::Assignee])
+            .expect("write-through should succeed");
+        assert_eq!(written, vec![state_path.clone()]);
+        let state_after = fs::read_to_string(&state_path).expect("state should read");
+        assert!(state_after.contains("assignee: claude-worker"));
+
+        fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[test]
+    fn write_through_routing_definition_parse_error_leaves_operations_untouched() {
+        let root =
+            std::env::temp_dir().join(format!("varda-routing-wt-broken-{}", std::process::id()));
+        let operations_dir = root.join("operations");
+        let project = root.join("repo");
+        let store = project.join(".varda/tasks");
+        fs::create_dir_all(&store).expect("repo store should be created");
+        let definition_path = store.join("83-broken.md");
+        fs::write(
+            &definition_path,
+            "---\nid: 83\nassignee: [unclosed\n---\n\n# Broken\n",
+        )
+        .expect("broken definition should write");
+
+        let task_dir = operations_dir
+            .join("tasks")
+            .join(project_task_folder(&project).expect("project should slugify"));
+        fs::create_dir_all(&task_dir).expect("home task dir should be created");
+        let state_path = task_dir.join("83-broken.md");
+        let state_text = format!(
+            "---\nid: 83\nstatus: ready\nproject: {}\nassignee: claude\n---\n\n# Broken\n",
+            project.display()
+        );
+        fs::write(&state_path, &state_text).expect("operations copy should write");
+
+        // load_task itself surfaces the broken definition; either way the
+        // write-through must fail loudly and leave the operations copy alone.
+        let mut doc = load_task(&state_path).unwrap_or_else(|_| {
+            parse_task_raw(&state_path).expect("raw state should parse")
+        });
+        doc.set_assignee("claude-worker");
+        write_task_and_definition_routing(&doc, &[RoutingField::Assignee])
+            .expect_err("a definition that cannot be parsed must fail the write-through");
+        assert_eq!(
+            fs::read_to_string(&state_path).expect("state should read"),
+            state_text
+        );
+
+        fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_through_routing_readonly_definition_leaves_operations_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses directory permissions, so the failure cannot be
+        // injected there; the parse-error test above covers the loud-failure
+        // contract on every platform.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("varda-routing-wt-readonly-{}", std::process::id()));
+        let operations_dir = root.join("operations");
+        let project = root.join("repo");
+        let store = project.join(".varda/tasks");
+        fs::create_dir_all(&store).expect("repo store should be created");
+        let definition_path = store.join("84-readonly.md");
+        fs::write(
+            &definition_path,
+            "---\nid: 84\nassignee: claude\n---\n\n# Read Only\n",
+        )
+        .expect("repo definition should write");
+
+        let task_dir = operations_dir
+            .join("tasks")
+            .join(project_task_folder(&project).expect("project should slugify"));
+        fs::create_dir_all(&task_dir).expect("home task dir should be created");
+        let state_path = task_dir.join("84-readonly.md");
+        let state_text = format!(
+            "---\nid: 84\nstatus: ready\nproject: {}\nassignee: claude\n---\n\n# Read Only\n",
+            project.display()
+        );
+        fs::write(&state_path, &state_text).expect("operations copy should write");
+
+        let mut doc = load_task(&state_path).expect("state should load");
+        doc.set_assignee("claude-worker");
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o555))
+            .expect("store should become read-only");
+        let result = write_task_and_definition_routing(&doc, &[RoutingField::Assignee]);
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755))
+            .expect("store permissions should restore for cleanup");
+        result.expect_err("a read-only definition store must fail the write-through");
+        assert_eq!(
+            fs::read_to_string(&state_path).expect("state should read"),
+            state_text
+        );
+
+        fs::remove_dir_all(root).expect("test directory should be removable");
+    }
+
+    #[test]
+    fn set_definition_routing_field_replaces_inserts_and_removes() {
+        let content =
+            "---\nid: 7\n# keep me\nassignee: old  # stale comment\nsandbox: resident\n---\n\n# Body\n";
+        // Replacement rewrites only the key's line (the stale inline comment
+        // goes with the old value); every other byte survives.
+        let replaced = set_definition_routing_field(content, "assignee", Some("new"))
+            .expect("replacement should succeed");
+        assert_eq!(
+            replaced,
+            "---\nid: 7\n# keep me\nassignee: new\nsandbox: resident\n---\n\n# Body\n"
+        );
+        let removed = set_definition_routing_field(content, "assignee", None)
+            .expect("removal should succeed");
+        assert_eq!(
+            removed,
+            "---\nid: 7\n# keep me\nsandbox: resident\n---\n\n# Body\n"
+        );
+        let inserted = set_definition_routing_field(
+            "---\nid: 7\n---\n\n# Body\n",
+            "sandbox",
+            Some("worker"),
+        )
+        .expect("insertion should succeed");
+        assert_eq!(inserted, "---\nid: 7\nsandbox: worker\n---\n\n# Body\n");
+        let absent_remove = set_definition_routing_field("---\nid: 7\n---\n", "sandbox", None)
+            .expect("absent removal should no-op");
+        assert_eq!(absent_remove, "---\nid: 7\n---\n");
+    }
+
+    #[test]
+    fn set_definition_routing_field_handles_crlf_continuations_and_prefixes() {
+        let crlf = "---\r\nid: 7\r\nassignee: old\r\n---\r\n\r\n# Body\r\n";
+        let replaced = set_definition_routing_field(crlf, "assignee", Some("new"))
+            .expect("CRLF replacement should succeed");
+        assert_eq!(
+            replaced,
+            "---\r\nid: 7\r\nassignee: new\r\n---\r\n\r\n# Body\r\n"
+        );
+
+        // A multi-line (block scalar) value's indented continuation lines are
+        // consumed with the key line, never orphaned.
+        let multiline =
+            "---\nid: 7\nassignee: |\n  old\n  lines\nsandbox: resident\n---\n\n# Body\n";
+        let replaced = set_definition_routing_field(multiline, "assignee", Some("new"))
+            .expect("multiline replacement should succeed");
+        assert_eq!(
+            replaced,
+            "---\nid: 7\nassignee: new\nsandbox: resident\n---\n\n# Body\n"
+        );
+
+        // A key that merely shares the prefix is NOT the target key.
+        let prefixed = "---\nassignee_extra: keep\n---\n";
+        let inserted = set_definition_routing_field(prefixed, "assignee", Some("new"))
+            .expect("prefix-safe insertion should succeed");
+        assert_eq!(inserted, "---\nassignee_extra: keep\nassignee: new\n---\n");
+
+        assert!(
+            set_definition_routing_field("# no frontmatter\n", "assignee", Some("x")).is_err(),
+            "a file without frontmatter must fail loudly"
+        );
+    }
+
+    #[test]
+    fn routing_rewrite_preserves_mixed_newlines_comments_and_quoted_keys() {
+        let content = "---\r\n  id: 5\n  'assignee' : |-\r\n    first\r\n\r\n    # part of the old value\r\n    last\r\n   # keep this comment\n  assignee_extra: retain\n---\r\n\r\n# Body\n---\r\n";
+        let expected = "---\r\n  id: 5\n  assignee: new\r\n\r\n   # keep this comment\n  assignee_extra: retain\n---\r\n\r\n# Body\n---\r\n";
+        assert_eq!(
+            set_definition_routing_field(content, "assignee", Some("new")).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn routing_rewrite_round_trips_special_names_and_rejects_duplicate_or_aliased_keys() {
+        let content = "---\nid: 5\nassignee: old\n---\n\n# Body\r\n";
+        for value in [
+            "true",
+            "null",
+            "0o77",
+            "a: b # c",
+            "#ops",
+            "line\n---\nlast",
+            " a ",
+        ] {
+            let rewritten = set_definition_routing_field(content, "assignee", Some(value)).unwrap();
+            let doc = parse_task(Path::new("5-x.md"), &rewritten).unwrap();
+            assert_eq!(doc.frontmatter.assignee.as_deref(), Some(value));
+            assert!(rewritten.ends_with("---\n\n# Body\r\n"));
+        }
+        let duplicate = "---\nid: 5\nassignee: old\n'assignee': duplicate\n---\n";
+        assert!(set_definition_routing_field(duplicate, "assignee", Some("new")).is_err());
+        let aliased = "---\nid: 5\nassignee: &pin old\nother: *pin\n---\n";
+        assert!(set_definition_routing_field(aliased, "assignee", Some("new")).is_err());
+    }
+
+    #[test]
+    fn routing_update_via_definition_keeps_state_out_of_definition_and_edits_live_brief() {
+        let text = "---\nid: 5\nassignee: old\n---\n\n# Brief\n";
+        let (root, _, definition) = definition_body_fixture("routing", text);
+        let config = test_config(&root.join("operations"));
+        let (paths, previous) =
+            update_task_fields(&config, &definition, Some(RoutingField::Assignee), |doc| {
+                doc.set_status(TaskStatus::Review);
+                doc.set_assignee("new");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(previous.as_deref(), Some("old"));
+        assert_eq!(paths[1], definition.canonicalize().unwrap());
+        assert_eq!(
+            fs::read_to_string(&definition).unwrap(),
+            text.replace("old", "new")
+        );
+        let state = load_task_raw(&paths[0]).unwrap();
+        assert_eq!(state.frontmatter.status, TaskStatus::Review);
+        assert_eq!(state.frontmatter.assignee.as_deref(), Some("new"));
+        assert_eq!(task_brief_path(&config, &state.path).unwrap(), paths[1]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn renamed_definition_updates_existing_state_for_the_same_id() {
+        let (root, _, definition) = definition_body_fixture("routing-rename", "---\nid: 5\n---\n");
+        let config = test_config(&root.join("operations"));
+        let (paths, _) = update_task_fields(&config, &definition, None, |task| {
+            task.set_status(TaskStatus::Running);
+            Ok(())
+        })
+        .unwrap();
+        let renamed = definition.with_file_name("5-renamed.md");
+        fs::rename(&definition, &renamed).unwrap();
+        let (updated, _) =
+            update_task_fields(&config, &renamed, Some(RoutingField::Assignee), |task| {
+                assert_eq!(task.frontmatter.status, TaskStatus::Running);
+                task.set_assignee("next");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(updated[0], paths[0]);
+        assert!(!paths[0].with_file_name("5-renamed.md").exists());
+        assert_eq!(
+            load_task_raw(&paths[0])
+                .unwrap()
+                .frontmatter
+                .assignee
+                .as_deref(),
+            Some("next")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn routing_rewrite_ignores_nested_fences_and_colons_in_other_keys() {
+        let content = "---\nid: 5\nnotes: |\n  a\n  ---\n  b\nassignee:extra: keep\nassignee: | #1\n    old\n # keep this comment\n---\nbody\n";
+        let expected = content.replace("assignee: | #1\n    old", "assignee: new");
+        assert_eq!(
+            set_definition_routing_field(content, "assignee", Some("new")).unwrap(),
+            expected,
+        );
+    }
+
+    #[test]
+    fn legacy_definition_edit_and_materialization_keep_the_saved_state() {
+        let text = "---\nid: 5\nassignee: old\n---\n\n# Brief\n";
+        let (root, _, definition) = definition_body_fixture("routing-legacy-name", text);
+        let config = test_config(&root.join("operations"));
+        let renamed = definition.with_file_name("brief.md");
+        fs::rename(definition, &renamed).unwrap();
+        let (paths, _) =
+            update_task_fields(&config, &renamed, Some(RoutingField::Assignee), |task| {
+                task.set_assignee("next");
+                task.set_status(TaskStatus::Review);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            materialize_from_repo_definition(&config, 5, &root.join("proj")).unwrap(),
+            Some(paths[0].clone()),
+        );
+        let state = load_task_raw(&paths[0]).unwrap();
+        assert_eq!(state.frontmatter.status, TaskStatus::Review);
+        assert_eq!(state.frontmatter.assignee.as_deref(), Some("next"));
+        assert_eq!(
+            fs::read_to_string(&renamed).unwrap(),
+            text.replace("old", "next")
+        );
+        fs::write(&renamed, "---\ninvalid: [\n---\n").unwrap();
+        assert_eq!(
+            task_brief_path(&config, &renamed).unwrap(),
+            renamed.canonicalize().unwrap()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn routing_update_waits_for_runtime_writer_before_reading_state() {
+        let (root, doc, _) = definition_body_fixture("routing-lock", "---\nid: 5\n---\n");
+        write_task(&doc).unwrap();
+        let config = test_config(&root.join("operations"));
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut routing = None;
+            update_task_locked(&doc.path, |fresh| {
+                routing = Some(scope.spawn(|| {
+                    update_task_fields(&config, &doc.path, Some(RoutingField::Assignee), |task| {
+                        send.send(()).unwrap();
+                        task.set_assignee("new");
+                        Ok(())
+                    })
+                    .unwrap();
+                }));
+                assert!(
+                    receive
+                        .recv_timeout(std::time::Duration::from_millis(100))
+                        .is_err()
+                );
+                fresh.frontmatter.recaps.push("runtime recap".to_owned());
+                Ok(true)
+            })
+            .unwrap();
+            routing.unwrap().join().unwrap();
+        });
+        let saved = load_task_raw(&doc.path).unwrap();
+        assert_eq!(saved.frontmatter.recaps, ["runtime recap"]);
+        assert_eq!(saved.frontmatter.assignee.as_deref(), Some("new"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_home_staging_leaves_definition_unchanged() {
+        let text = "---\nid: 5\nassignee: old\n---\n";
+        let (root, mut doc, definition) = definition_body_fixture("routing-staging", text);
+        doc.path = root.join("missing/5-x.md");
+        doc.set_assignee("new");
+        let error = write_task_and_definition_routing(&doc, &[RoutingField::Assignee]).unwrap_err();
+        assert!(format!("{error:#}").contains("failed to write task tmp file"));
+        assert_eq!(fs::read_to_string(definition).unwrap(), text);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn late_state_publish_error_reports_the_saved_definition() {
+        let (root, mut doc, definition) =
+            definition_body_fixture("routing-late-error", "---\nid: 5\nassignee: old\n---\n");
+        fs::create_dir(&doc.path).unwrap();
+        doc.set_assignee("new");
+        let error = write_task_and_definition_routing(&doc, &[RoutingField::Assignee]).unwrap_err();
+        assert!(format!("{error:#}").contains("task state was not saved"));
+        assert_eq!(
+            load_task(&definition)
+                .unwrap()
+                .frontmatter
+                .assignee
+                .as_deref(),
+            Some("new")
+        );
+        assert!(doc.path.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn routing_update_accepts_a_legacy_varda_file() {
+        let (root, doc, definition) =
+            definition_body_fixture("routing-legacy", "---\nid: 5\n---\n");
+        let varda = definition.parent().unwrap().parent().unwrap();
+        fs::remove_dir_all(varda).unwrap();
+        fs::write(varda, "sandbox = \"local\"\n").unwrap();
+        write_task(&doc).unwrap();
+        let config = test_config(&root.join("operations"));
+        let (paths, _) =
+            update_task_fields(&config, &doc.path, Some(RoutingField::Sandbox), |task| {
+                task.frontmatter.sandbox = Some("local".to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(paths, [doc.path.clone()]);
+        assert_eq!(task_brief_path(&config, &doc.path).unwrap(), doc.path);
+        fs::remove_dir_all(root).unwrap();
     }
 
     const EXTERNAL_TASK: &str = r#"---

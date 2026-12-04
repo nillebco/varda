@@ -240,8 +240,8 @@ two:
 
 - **Definition** (committed, travels with the code) —
   `.varda/tasks/<id>-<slug>.md` holds the frontmatter spec (`id`, `project`,
-  `assignee`, `allow_commands`, cooperative bounds, `requires_user`) plus the
-  brief. It NEVER carries runtime state.
+  `assignee`, `sandbox`, `allow_commands`, cooperative bounds, `requires_user`)
+  plus the brief. It NEVER carries runtime state.
 - **State** (control plane, not committed to the code repo) — status
   transitions, recaps, session logs, and notifications stay under `~/.varda`,
   linked to the definition by `{repo, task_id}`.
@@ -250,6 +250,17 @@ Behavior:
 
 - `varda task add` in a repo that has a `.varda/` directory writes the definition
   to `.varda/tasks/` and registers state in `~/.varda`.
+- `varda task update --set-agent <AGENT>` and
+  `varda task set-sandbox <NAME> <TASK>` save the pin in the repo definition
+  first, then in operations state, and print both paths when a definition
+  exists. The definition wins at dispatch. The edit preserves the brief and
+  other keys, and a definition write or parse error leaves operations state
+  untouched. If publishing operations state fails after the definition was
+  saved, the error identifies the saved definition and the command can be
+  retried.
+- `--set-agent` and `task add --agent` without `--interactive` reject bare
+  shells and supported interactive CLIs without headless `args`. An ACP
+  subprocess that accepts the brief on stdin can run with zero arguments.
 - `varda task run <id>` reads the definition from the repo and writes state to
   `~/.varda`. A fresh clone/worktree that carries only the definition
   materializes its home state on first run — state is never committed back into
@@ -472,7 +483,7 @@ Five `varda task` subcommands exist for looking at a run after the fact; they ar
 | `varda task inspect <TASK>` | Runtime diagnostics for a task: resolved agent config, the matched route, session logs, and any live processes. Start here when a run is behaving unexpectedly. |
 | `varda task doctor <TASK>` | Probes the **latest** run by cross-checking independent authorities — the sandbox provider's own view of the box and the session log — and reports whether it booted, produced output, and reached a terminal state. Use it when a task looks stuck: it distinguishes "still working", "finished but the recap is late", and "the box died". |
 | `varda task show <TASK>` | The task body (with any repo-local `.varda/` definition overlaid) plus its recap. |
-| `varda task edit <TASK>` | Opens the markdown task in `$EDITOR`. |
+| `varda task edit <TASK>` | Opens the live task brief in `$EDITOR`, using the repo definition when present. |
 | `varda task resolve <TASK>` | Prints the resolved file path for a task id or path — useful in scripts and when an id is ambiguous. |
 | `varda task delete <TASK>` | Deletes the task's runtime **state** file and its recaps from the home store. The repo-local `.varda/tasks/` definition, if any, is not touched. |
 

@@ -257,19 +257,20 @@ fn import_new_issue(
             },
         )?
     };
-    let mut doc = task::load_task(&path)?;
-    doc.frontmatter.status = status;
-    doc.frontmatter.external = Some(ExternalRef {
-        backend: tracker.name.clone(),
-        id: issue.id.clone(),
-        url: issue.url.clone(),
-        rev: Some(issue.rev),
-        synced_status: None,
-        remote_state: Some(issue.remote_state.clone()),
-        sync_error: None,
-    });
-    doc.body = task_body(issue);
-    write(&doc)
+    task::with_locked_task(&path, |mut doc| {
+        doc.frontmatter.status = status;
+        doc.frontmatter.external = Some(ExternalRef {
+            backend: tracker.name.clone(),
+            id: issue.id.clone(),
+            url: issue.url.clone(),
+            rev: Some(issue.rev),
+            synced_status: None,
+            remote_state: Some(issue.remote_state.clone()),
+            sync_error: None,
+        });
+        doc.body = task_body(issue);
+        write(&doc)
+    })
 }
 
 fn apply_issue_with(
@@ -294,37 +295,45 @@ fn apply_issue_with(
             let paths = import_new_issue(config, tracker, issue, status, &LocalTaskOptions::default(), write_new)?;
             Ok((PullAction::Created, paths))
         }
+        Some(path) if dry_run => refresh_issue(tracker, issue, task::load_task_raw(path)?, true),
         Some(path) => {
-            let mut doc = task::load_task(&path)?;
-            if doc.frontmatter.status == TaskStatus::Running {
-                return Ok((PullAction::SkippedRunning, Vec::new()));
-            }
-            let seen_rev = doc.frontmatter.external.as_ref().and_then(|e| e.rev);
-            if seen_rev == Some(issue.rev) {
-                return Ok((PullAction::Unchanged, Vec::new()));
-            }
-            let close = is_done(tracker, issue) && doc.frontmatter.status != TaskStatus::Done;
-            let mut paths = Vec::new();
-            if !dry_run {
-                if let Some(ext) = doc.frontmatter.external.as_mut() {
-                    ext.rev = Some(issue.rev);
-                    ext.remote_state = Some(issue.remote_state.clone());
-                    ext.url = issue.url.clone();
-                }
-                doc.body = task_body(issue);
-                if close {
-                    doc.frontmatter.status = TaskStatus::Done;
-                }
-                paths = task::write_task_and_definition_body(&doc)?;
-            }
-            let action = if close {
-                PullAction::MarkedDone
-            } else {
-                PullAction::Updated
-            };
-            Ok((action, paths))
+            task::with_locked_task(&path, |doc| refresh_issue(tracker, issue, doc, false))
         }
     }
+}
+
+fn refresh_issue(
+    tracker: &TrackerConfig,
+    issue: &RemoteIssue,
+    mut doc: task::TaskDocument,
+    dry_run: bool,
+) -> Result<(PullAction, Vec<PathBuf>)> {
+    if doc.frontmatter.status == TaskStatus::Running {
+        return Ok((PullAction::SkippedRunning, Vec::new()));
+    }
+    let seen_rev = doc.frontmatter.external.as_ref().and_then(|e| e.rev);
+    if seen_rev == Some(issue.rev) {
+        return Ok((PullAction::Unchanged, Vec::new()));
+    }
+    let close = is_done(tracker, issue) && doc.frontmatter.status != TaskStatus::Done;
+    let action = if close {
+        PullAction::MarkedDone
+    } else {
+        PullAction::Updated
+    };
+    if dry_run {
+        return Ok((action, Vec::new()));
+    }
+    if let Some(ext) = doc.frontmatter.external.as_mut() {
+        ext.rev = Some(issue.rev);
+        ext.remote_state = Some(issue.remote_state.clone());
+        ext.url = issue.url.clone();
+    }
+    doc.body = task_body(issue);
+    if close {
+        doc.frontmatter.status = TaskStatus::Done;
+    }
+    Ok((action, task::write_task_and_definition_body(&doc)?))
 }
 
 /// `varda tracker list`: print the table and an auth check per tracker.
