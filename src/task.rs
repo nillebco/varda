@@ -555,16 +555,43 @@ fn find_definition_document_reporting(
 /// per process, naming the rename to make (#1601). Unparsable legacy files are
 /// skipped: they never matched and must not break the lookup.
 fn warn_legacy_definitions(legacy: &[PathBuf], id: u64, used: Option<&PathBuf>) -> Vec<String> {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Mutex, OnceLock};
     static WARNED: OnceLock<Mutex<HashSet<(PathBuf, u64)>>> = OnceLock::new();
+    // Each legacy file's frontmatter id is read+parsed at most once per process.
+    // `warn_legacy_definitions` runs on EVERY definition lookup, including the
+    // per-entry `load_task` overlay behind `task list`/the dashboard. Without
+    // this cache, every list entry re-read and re-YAML-parses EVERY non-numeric
+    // store file (id-less `<slug>.md` definitions written by `write_definition`,
+    // READMEs, and the legacy files themselves) only to discard the ones whose
+    // id doesn't match — O(tasks × legacy files) file reads per list. The
+    // `WARNED` set below only de-duplicates emission, not parsing. Renaming a
+    // file (the suggested fix) changes its path, so it is naturally re-examined.
+    static LEGACY_IDS: OnceLock<Mutex<HashMap<PathBuf, Option<u64>>>> = OnceLock::new();
 
     let mut emitted = Vec::new();
     for path in legacy {
-        let Ok(doc) = parse_task_raw(path) else {
-            continue;
+        let cached = LEGACY_IDS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(path)
+            .copied();
+        let doc_id = match cached {
+            Some(doc_id) => doc_id,
+            None => {
+                // Parse outside the lock; a concurrent first miss may parse the
+                // same file twice, which is benign (both insert the same id).
+                let doc_id = parse_task_raw(path).ok().and_then(|doc| doc.frontmatter.id);
+                LEGACY_IDS
+                    .get_or_init(Default::default)
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(path.clone(), doc_id);
+                doc_id
+            }
         };
-        if doc.frontmatter.id != Some(id) {
+        if doc_id != Some(id) {
             continue;
         }
         let first = WARNED
