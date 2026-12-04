@@ -501,7 +501,7 @@ fn definition_document_for_task(task: &TaskDocument) -> Result<Option<TaskDocume
 /// Whether `path` lives inside `ancestor`, comparing canonicalized paths when
 /// possible (falling back to the raw paths if either cannot be canonicalized,
 /// e.g. because `path` does not exist).
-fn path_is_within(path: &Path, ancestor: &Path) -> bool {
+pub(crate) fn path_is_within(path: &Path, ancestor: &Path) -> bool {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let ancestor = ancestor.canonicalize().unwrap_or_else(|_| ancestor.to_path_buf());
     path.starts_with(&ancestor)

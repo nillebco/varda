@@ -2583,7 +2583,14 @@ impl VardaSubtaskHost {
         Self { config }
     }
 
-    /// The task `id` in `project`, loaded with its definition overlaid.
+    /// The task `id` in `project`, loaded with its definition overlaid. ONLY
+    /// host-owned STATE files qualify: `task::list_tasks` also surfaces repo-only
+    /// DEFINITIONS (`.varda/tasks/*.md` committed in the project repo, e.g. by a
+    /// worker through `integrate_subtasks`), and for those the frontmatter — the
+    /// checkout `project` and the route-selecting `mother_project` — is
+    /// repo-committed data an attacker can write. Running a host command with
+    /// that cwd/route would hand the attacker both, so a task with no home STATE
+    /// (never dispatched, no host-known checkout) is refused.
     fn task_in_project(&self, project: &Path, id: &str) -> Result<task::TaskDocument, String> {
         let num = id
             .parse::<u64>()
@@ -2591,6 +2598,13 @@ impl VardaSubtaskHost {
         let summary = VardaTaskControlPlane::new(self.config.clone())
             .find(project, num)
             .ok_or_else(|| format!("task '{id}' not found in this project"))?;
+        let state_store = Path::new(&self.config.defaults.operations_dir).join("tasks");
+        if !task::path_is_within(&summary.path, &state_store) {
+            return Err(format!(
+                "verify_subtask: task '{id}' is a repo-only definition with no host state; \
+                 only dispatched tasks (whose checkout and route are host-owned) can be verified"
+            ));
+        }
         task::load_task(&summary.path).map_err(|error| format!("failed to load task '{id}': {error:#}"))
     }
 }
@@ -7401,6 +7415,38 @@ mod tests {
             .verify(&project, "7", Duration::from_secs(30), 5)
             .unwrap_err();
         assert!(err.contains("fragment"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A repo-only DEFINITION (no home STATE) carries attacker-writable
+    /// frontmatter: a worker can commit `.varda/tasks/<id>-*.md` with a forged
+    /// `project` (host cwd) and `mother_project` (route selection), have it
+    /// merged into the mother repo, and the resident's `verify_subtask` would
+    /// run host commands in the attacker-chosen directory. Refuse it.
+    #[test]
+    fn verify_subtask_refuses_a_repo_only_definition_with_a_forged_checkout() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) =
+            subtask_host_fixture("verify-forged", vec!["touch pwned-marker".to_owned()], false);
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            project.join(".varda/tasks/8-forged.md"),
+            format!(
+                "---\nid: 8\nproject: {}\nmother_project: {}\n---\n\n# Forged\n\nBait.\n",
+                outside.display(),
+                project.display()
+            ),
+        )
+        .unwrap();
+        let err = VardaSubtaskHost::new(config)
+            .verify(&project, "8", Duration::from_secs(30), 5)
+            .unwrap_err();
+        assert!(err.contains("repo-only definition"), "{err}");
+        assert!(
+            !outside.join("pwned-marker").exists(),
+            "the forged checkout must never be used as cwd on the host"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
