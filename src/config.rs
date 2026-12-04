@@ -852,8 +852,10 @@ pub struct SandboxConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SidecarConfig {
-    /// `[a-z0-9_-]+`, unique per sandbox. Upper-cased (`-` → `_`) for the
-    /// guest env names and used as the MCP server name.
+    /// `[a-z_][a-z0-9_-]*`, unique per sandbox. Upper-cased (`-` → `_`) for the
+    /// guest env names and used as the MCP server name. The first character is
+    /// restricted so the env prefix is always a valid shell identifier (the
+    /// guest sources `export <PREFIX>_URL=…` from a staged file).
     pub name: String,
     /// Host argv. The first element is the program.
     pub command: Vec<String>,
@@ -909,13 +911,18 @@ pub fn validate_sidecars(sandbox_name: &str, sandbox: &SandboxConfig) -> Result<
     let mut seen = std::collections::HashSet::new();
     for sidecar in &sandbox.sidecars {
         let name = &sidecar.name;
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-        {
+        // First char `[a-z_]`: a leading digit or `-` would upper-case into an
+        // invalid shell identifier (`export 1GIT_URL=…` / `export -GIT_URL=…`),
+        // which the guest's sourced env file cannot carry — refuse at load.
+        let mut name_bytes = name.bytes();
+        let name_valid = name_bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+            && name_bytes
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !name_valid {
             bail!(
-                "sandbox '{sandbox_name}' sidecar name '{name}' must match [a-z0-9_-]+"
+                "sandbox '{sandbox_name}' sidecar name '{name}' must match [a-z_][a-z0-9_-]*"
             );
         }
         if !seen.insert(sidecar.env_prefix()) {
@@ -6936,7 +6943,11 @@ command = "codex"
             let error = validate_sidecars("orch", &sandbox).unwrap_err().to_string();
             assert!(error.contains(needle), "{error}");
         };
-        bad(&|s| s.sidecars[0].name = "Git!".into(), "[a-z0-9_-]+");
+        bad(&|s| s.sidecars[0].name = "Git!".into(), "[a-z_][a-z0-9_-]*");
+        // A leading digit or `-` would produce an invalid shell identifier in
+        // the guest env file (`export 1GIT_URL=…`); refuse at load.
+        bad(&|s| s.sidecars[0].name = "1git".into(), "[a-z_][a-z0-9_-]*");
+        bad(&|s| s.sidecars[0].name = "-git".into(), "[a-z_][a-z0-9_-]*");
         bad(&|s| s.sidecars.push(s.sidecars[0].clone()), "twice");
         bad(&|s| s.sidecars[0].command.clear(), "empty `command`");
         bad(&|s| s.sidecars[0].token_env = "A B".into(), "token_env");

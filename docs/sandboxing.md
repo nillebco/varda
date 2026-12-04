@@ -304,7 +304,7 @@ A sandbox can declare **sidecars**: host processes Varda starts for each session
 primitive = "microsandbox"
 
 [[sandboxes.orchestrate.sidecars]]
-name = "git"                                   # [a-z0-9_-]+; guest env prefix GIT_
+name = "git"                                   # [a-z_][a-z0-9_-]*; guest env prefix GIT_
 command = ["gcp-broker", "serve", "--git-only", "--repo", "{mother_project}", "--port", "{port}"]
 token_env = "GCP_BROKER_BEARER_TOKEN"          # how the sidecar receives the bearer token
 url_path = "/mcp"                              # appended to GIT_URL (optional)
