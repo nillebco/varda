@@ -8679,6 +8679,9 @@ mod tests {
             ),
         )
         .unwrap();
+        // Give the resident its host-recorded workspace (#1623) so the update
+        // reaches the secrets refusal rather than the missing-record one.
+        record_resident_workspace(&config, &state, &project).unwrap();
         let before = std::fs::read_to_string(&state).unwrap();
         let edits = lists(ListEdit::from_args(None, &["GH".to_owned()], &[]), ListEdit::default());
         let error = update_one_task(&config, &state, None, None, &edits).unwrap_err();
