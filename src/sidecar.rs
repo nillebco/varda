@@ -366,6 +366,20 @@ fn env_script(env: &BTreeMap<String, String>) -> String {
     script
 }
 
+/// Register `path` with a Claude agent's `--mcp-config <configs...>`. When the
+/// agent args already pass one (e.g. the resident's `{project}/.mcp.json` for
+/// the varda broker), append to that variadic list so both load; otherwise
+/// prepend a new flag, so a trailing positional is never swallowed.
+fn add_mcp_config_arg(args: &mut Vec<String>, path: &str) {
+    if let Some(index) = args.iter().position(|arg| arg == "--mcp-config")
+        && index + 1 < args.len()
+    {
+        args.insert(index + 2, path.to_owned());
+    } else {
+        args.splice(0..0, ["--mcp-config".to_owned(), path.to_owned()]);
+    }
+}
+
 /// Wraps a provider so each session starts its sidecars before the sandbox and
 /// stops them with it.
 pub struct SidecarProvider {
@@ -526,10 +540,7 @@ impl SidecarSession {
             spec.env
                 .insert(SIDECAR_MCP_CONFIG_ENV.to_owned(), path.clone());
             if crate::capability::is_claude_backend(&spec.program) {
-                // Leading, so a trailing positional is never swallowed by the
-                // variadic `--mcp-config <configs...>`.
-                spec.args
-                    .splice(0..0, ["--mcp-config".to_owned(), path.clone()]);
+                add_mcp_config_arg(&mut spec.args, path);
             }
         }
         if let Some(file) = &self.env_file {
@@ -791,6 +802,28 @@ while True:
             cwd: None,
         });
         assert_eq!(&spec.args[2..], ["codex", "exec"]);
+    }
+
+    #[test]
+    fn mcp_config_joins_an_existing_mcp_config_list() {
+        let mut args: Vec<String> = ["-p", "--mcp-config", "/w/.mcp.json", "--add-dir", "/w"]
+            .map(str::to_owned)
+            .to_vec();
+        add_mcp_config_arg(&mut args, "/opt/varda/sidecar-mcp.json");
+        assert_eq!(
+            args,
+            [
+                "-p",
+                "--mcp-config",
+                "/w/.mcp.json",
+                "/opt/varda/sidecar-mcp.json",
+                "--add-dir",
+                "/w"
+            ]
+        );
+        let mut args = vec!["-p".to_owned()];
+        add_mcp_config_arg(&mut args, "/x.json");
+        assert_eq!(args, ["--mcp-config", "/x.json", "-p"]);
     }
 
     #[tokio::test]

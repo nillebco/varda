@@ -93,12 +93,23 @@ agents = ["codex"]
 #       push, no exfil), and NO push credential
 #       (nothing that lets the box authenticate `git push` to a remote)
 #   G7  broker caps bound the worker fan-out (see [routes.orchestration] below)
-# Pushing back out is a separate, human-gated step performed on the HOST.
+# Pushing back out happens on the HOST: by hand, or through the optional `git`
+# sidecar below (gcp-broker runs on the host with your git/gh credentials; the box
+# only gets a per-session bearer token and the git_push / gh_pr_* MCP tools;
+# protected branches are refused and merges are approved on the host).
 #
 # [sandboxes.orchestration]
 # image = "your-dev-image:latest"
 # primitive = "microsandbox"    # strict egress enforcement — NEVER "local"; docker may only be used with egress = []
 # egress = ["api.anthropic.com", "platform.claude.com"]  # resident agent's exact LLM endpoints ONLY — no wildcard/github.com
+#
+# [[sandboxes.orchestration.sidecars]]   # optional: resident GitHub access (docs/orchestration.md)
+# name = "git"
+# command = ["gcp-broker", "serve", "--git-only", "--repo", "{mother_project}", "--port", "{port}"]
+# token_env = "GCP_BROKER_BEARER_TOKEN"
+# url_path = "/mcp"
+# mcp = true                    # registered with a Claude resident via --mcp-config
+# ready_timeout_secs = 30
 #
 # [[routes]]
 # glob = "/path/to/orchestration/workspace/**"

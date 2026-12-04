@@ -5272,6 +5272,9 @@ struct ResidentLaunch {
     /// (461d interactive path) — always true after enforcement, since a disabled
     /// policy is rejected.
     broker_wired: bool,
+    /// Per-session host sidecars the resident's sandbox starts (e.g. `git`, a
+    /// gcp-broker that pushes and opens PRs with host-held credentials).
+    sidecars: Vec<String>,
 }
 
 /// Resolve the resident's placement for `workspace` and assert every load-bearing
@@ -5342,6 +5345,12 @@ fn resolve_resident_launch(config: &config::Config, workspace: &Path) -> Result<
         sandbox: resolved.name,
         workspace: workspace.to_path_buf(),
         broker_wired: orchestration.enabled,
+        sidecars: resolved
+            .config
+            .sidecars
+            .iter()
+            .map(|sidecar| sidecar.name.clone())
+            .collect(),
     })
 }
 
@@ -5359,8 +5368,10 @@ defined in `.varda/WORKFLOW.md` in this workspace. Read it and follow it.
 Launch workers through the Varda spawn broker: file new work with `create_task`, then \
 start it with `run_subtask` (an existing task runs directly by id); merge their branches \
 in-box against the mounted workspace. You can reach ONLY your LLM API and have NO push \
-credential and NO route to a remote: pushing back out is a separate, human-gated step \
-performed on the host. \
+credential in the box. If the host wired the `git` sidecar (you have `git_push` and \
+`gh_pr_create` tools), publish merged work as a feature branch and open a PR as \
+WORKFLOW.md step 5b says; otherwise pushing back out is a separate, human-gated step \
+performed on the host. Merging into `main` is always a human decision. \
 Stop and signal `needs_user` when the workflow calls for a human decision.
 ";
 
@@ -5471,7 +5482,14 @@ async fn orchestrate_command(
     println!("  workspace:  {} (mounted rw)", launch.workspace.display());
     println!("  sandbox:    {} (isolating, net-denied)", launch.sandbox);
     println!("  agent:      {}", launch.agent);
-    println!("  push creds: none (push is a separate, human-gated host step)");
+    if launch.sidecars.is_empty() {
+        println!("  push creds: none (push is a separate, human-gated host step)");
+    } else {
+        println!(
+            "  push creds: none in the box; host sidecars: {} (git push / PRs run on the host)",
+            launch.sidecars.join(", ")
+        );
+    }
     println!(
         "  broker:     {}",
         if launch.broker_wired {
@@ -8385,6 +8403,31 @@ deny_sandboxes = ["local"]
         assert_eq!(launch.agent, "claude");
         assert!(launch.broker_wired, "the spawn broker must be wired");
         assert_eq!(launch.workspace, ws);
+    }
+
+    #[test]
+    fn resolve_resident_launch_reports_host_sidecars() {
+        let ws = resident_tmp("sidecars");
+        let mut config = resident_config(&ws, "microsandbox", "\"api.anthropic.com\"");
+        let launch = resolve_resident_launch(&config, &ws).unwrap();
+        assert!(launch.sidecars.is_empty());
+        config
+            .sandboxes
+            .get_mut("orchestration")
+            .unwrap()
+            .sidecars
+            .push(config::SidecarConfig {
+                name: "git".to_owned(),
+                command: vec!["gcp-broker".to_owned(), "serve".to_owned()],
+                token_env: "GCP_BROKER_BEARER_TOKEN".to_owned(),
+                url_path: "/mcp".to_owned(),
+                mcp: true,
+                ready_timeout_secs: None,
+            });
+        // A sidecar is a host process: the in-box gates (no push credential,
+        // LLM-only egress) still pass, and the launch names it.
+        let launch = resolve_resident_launch(&config, &ws).unwrap();
+        assert_eq!(launch.sidecars, ["git"]);
     }
 
     #[test]
