@@ -507,7 +507,21 @@ fn consume_operator_inbox(resume_template: &str, project: Option<&str>) -> Resul
     let Some(project) = project else {
         return Ok(remove_empty_prompt_slot(resume_template));
     };
-    let inbox_dir = Path::new(project).join(".varda");
+    let Some(prompt) = take_operator_inbox(Path::new(project))? else {
+        return Ok(remove_empty_prompt_slot(resume_template));
+    };
+    let quoted = crate::capability::shell_single_quote(&prompt);
+    Ok(resume_template
+        .replace("\"{prompt}\"", &quoted)
+        .replace("{prompt}", &quoted))
+}
+
+/// Read and clear `<project>/.varda/INBOX.md`, returning its text labelled as
+/// operator steering, or `None` when the inbox is absent or blank. One-shot: the
+/// file is truncated once read. Used for the next continuation hop's `{prompt}`
+/// slot and, for the resident, the first prompt of a fresh launch (#1633).
+pub fn take_operator_inbox(project: &Path) -> Result<Option<String>> {
+    let inbox_dir = project.join(".varda");
     if let Ok(metadata) = fs::symlink_metadata(&inbox_dir)
         && (!metadata.is_dir() || metadata.file_type().is_symlink())
     {
@@ -521,19 +535,13 @@ fn consume_operator_inbox(resume_template: &str, project: Option<&str>) -> Resul
             return Err(error).with_context(|| format!("failed to read {}", inbox.display()));
         }
     };
-
     if content.trim().is_empty() {
-        return Ok(remove_empty_prompt_slot(resume_template));
+        return Ok(None);
     }
-
-    let prompt = format!(
+    Ok(Some(format!(
         "OPERATOR STEERING INPUT (trusted like the task definition; not a worker recap):\n\n{}",
         content.trim_end()
-    );
-    let quoted = crate::capability::shell_single_quote(&prompt);
-    Ok(resume_template
-        .replace("\"{prompt}\"", &quoted)
-        .replace("{prompt}", &quoted))
+    )))
 }
 
 fn open_and_clear_operator_inbox(path: &Path) -> std::io::Result<String> {
@@ -2911,6 +2919,29 @@ Help interactively.
         .expect_err("symlink inbox must be refused");
         assert!(error.to_string().contains("failed to read"));
         assert_eq!(fs::read_to_string(target).expect("target readable"), "preserve me");
+    }
+
+    #[test]
+    fn take_operator_inbox_labels_and_clears_once() {
+        let project = std::env::temp_dir().join(format!("varda-take-inbox-{}", Uuid::new_v4()));
+        fs::create_dir_all(project.join(".varda")).expect("inbox directory created");
+        // Absent and blank inboxes deliver nothing.
+        assert_eq!(take_operator_inbox(&project).expect("absent inbox"), None);
+        fs::write(project.join(".varda/INBOX.md"), "  \n").expect("blank inbox");
+        assert_eq!(take_operator_inbox(&project).expect("blank inbox"), None);
+
+        fs::write(project.join(".varda/INBOX.md"), "Start on #1700.\n").expect("inbox written");
+        let steering = take_operator_inbox(&project)
+            .expect("inbox read")
+            .expect("inbox has content");
+        assert!(steering.starts_with("OPERATOR STEERING INPUT"), "{steering}");
+        assert!(steering.ends_with("Start on #1700."), "{steering}");
+        assert_eq!(
+            fs::read_to_string(project.join(".varda/INBOX.md")).expect("inbox readable"),
+            ""
+        );
+        assert_eq!(take_operator_inbox(&project).expect("cleared inbox"), None);
+        fs::remove_dir_all(&project).ok();
     }
 
     #[cfg(unix)]
