@@ -58,7 +58,7 @@ enabled = false
 These must hold for the broker **and** the base sandbox; violating any makes the sandbox theatre:
 
 1. **Never mount the docker socket** (`/var/run/docker.sock`, `docker.sock`/`podman.sock` by any path) into any agent container — it is equivalent to host root. Enforced by `DOCKER_SOCKET_BASENAMES` / `DOCKER_SOCKET_PATHS` in `check_control_plane_denylist`, across all mount origins.
-2. **Never mount `~/.varda`** (or install the `varda` binary) into an agent container — it hands the agent the control plane. Enforced by `CONTROL_PLANE_DENYLIST` in `check_control_plane_denylist`, across all mount origins.
+2. **Never mount `~/.varda`** (or install the `varda` binary) into an agent container — it hands the agent the control plane. Enforced by `check_control_plane_denylist` across all mount origins, for both `~/.varda` (`CONTROL_PLANE_DENYLIST`) and the active Varda home when `$VARDA_HOME` relocates it.
 3. **No `--privileged` / no docker-in-docker** for agent containers. Sub-sandboxes are **siblings spawned by the host**, never nested inside the master.
 4. Spawning is reachable **only** through the gated `run_subtask` MCP tool mediated by host-side Varda — never via host process access, the docker socket, or a mounted control plane.
 5. Every spawn is bounded by **depth + fan-out + global child budget**; exceeding a bound is a hard error, not a silent cap.
@@ -103,7 +103,8 @@ cd /path/to/orchestration/workspace && fnox exec -- varda orchestrate
 # Interactive: attach your terminal (M13b), operator in the conversation, broker available.
 fnox exec -- varda orchestrate --interactive
 
-# Point it at a specific dedicated workspace (default: <varda_home>/orchestrate/workspace).
+# Point it at a specific dedicated workspace (default outside a repo: <varda_home>-orchestrate/workspace,
+# i.e. ~/.varda-orchestrate/workspace — a sibling of the control plane, never inside it).
 fnox exec -- varda orchestrate --workspace /path/to/orchestration/workspace
 ```
 
@@ -113,7 +114,7 @@ The command resolves (or scaffolds) a `resident-orchestrator` task under the wor
 
 | Gate | Requirement | Rejected when… |
 |---|---|---|
-| **G1** workspace | a **dedicated** directory mounted **rw** | the workspace is `$HOME` or a home-ancestor, the dev tree `~/dev`, the Varda home (`$VARDA_HOME` / `~/.varda`) or an ancestor of it, or it is not mounted read-write (a dedicated directory *below* the Varda home, such as the default `<varda_home>/orchestrate/workspace`, is allowed) |
+| **G1** workspace | a **dedicated** directory mounted **rw** | the workspace is `$HOME` or a home-ancestor, the dev tree `~/dev`, anything overlapping the Varda control plane (`$VARDA_HOME`, `~/.varda`, the operations store or the resident workspace record — an ancestor, the directory itself, or anything inside it), or it is not mounted read-write |
 | **G2** isolation | an **isolating** sandbox (`primitive != "local"`) | the route resolves to `local`/un-sandboxed |
 | **G2** network | **strict, firewall-enforced egress to the resident agent's exact LLM endpoints only** — the endpoint family comes from the agent's trusted `harness` (`claude` → Anthropic, `codex` → OpenAI; `opencode`/`pi` fail closed until an endpoint set exists), falling back to the agent name (`claude*`, `codex*`/`openai*`) when `harness` is unset; Claude may use `api.anthropic.com` and `platform.claude.com` (the latter is a hard startup-connectivity requirement from Claude Code v2.x on); Codex/OpenAI may use `api.openai.com`, `chatgpt.com`, and `auth.openai.com`; an empty `egress` ⇒ `--network none` also passes for supported agents. A non-empty resident allow-list requires an enforced-egress provider: `microsandbox` (in-guest IP firewalling) or docker under `strict`/`proxy` (the allow-listing forward-proxy sidecar). Docker DNS-pin mode is refused for residents. Copilot resident mode currently fails closed until exact non-push Copilot auth/API endpoints are known. `github.com` and every other general host stay denied. Match is case-insensitive EXACT host (no wildcard/suffix, so `api.openai.com.evil.com` is denied). | the sandbox declares any egress host outside the selected resident agent's allowlist, uses `egress_mode = "dns-pin"`, or selects Copilot as resident before exact non-push endpoints are configured |
 | **G2** no push cred | the resident identity carries **no `git push` credential**, across *every* channel one can reach the box through | `forward_ssh_agent = true`; a credential targets a push channel (env `GITHUB_TOKEN`/`SSH_AUTH_SOCK`/… or a file `.ssh/` key, `*credential*` store, `.config/gh/hosts.yml`, `.netrc`, askpass script); a push-enabling key in the resident's **effective env** (agent + sandbox + route `env` maps — `GITHUB_TOKEN`, `GIT_ASKPASS`, `SSH_AUTH_SOCK`, `GIT_SSH_COMMAND`, `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`, `GIT_CONFIG_GLOBAL`/`SYSTEM`, `GIT_TERMINAL_PROMPT`, …); or the workspace's `.git/config` (incl. submodules) carries a token-embedded remote URL or a `credential.helper` |

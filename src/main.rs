@@ -121,8 +121,9 @@ enum Command {
         interactive: bool,
         /// Dedicated workspace directory mounted rw into the resident sandbox.
         /// Defaults to the current git repo's root when an orchestration-enabled
-        /// route covers it, else `<varda_home>/orchestrate/workspace`. Never
-        /// `$HOME`/`~/dev`.
+        /// route covers it, else `<varda_home>-orchestrate/workspace` (a sibling of
+        /// the Varda home, e.g. `~/.varda-orchestrate/workspace`). Never
+        /// `$HOME`/`~/dev`, and never inside the Varda control plane.
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Pull the issue trackers whose project_path the workspace covers every
@@ -6330,6 +6331,16 @@ fn enforce_resident_plan(
             plan.policy_path
         );
     }
+    // The workspace is mounted rw: it must not overlap the operations store or
+    // the resident workspace record, or the resident could forge its own
+    // workspace of record (#1623). The Varda home itself is covered by G1.
+    config::enforce_workspace_outside(
+        workspace,
+        &[
+            PathBuf::from(&config.defaults.operations_dir),
+            resident_workspaces_path(config),
+        ],
+    )?;
     let ProviderSource::Config {
         config: sandbox_config,
         mounts,
@@ -6590,20 +6601,21 @@ fn resolve_or_scaffold_resident_task(
 /// Workspace `varda orchestrate` uses when `--workspace` is omitted: the git
 /// repo root containing `cwd` if a route matches it AND that route's
 /// orchestration policy is enabled — so running from a checkout orchestrates
-/// that checkout — else the dedicated `<varda_home>/orchestrate/workspace`.
+/// that checkout — else `fallback`, the dedicated
+/// [`config::default_orchestrate_workspace_dir`] (outside the control plane).
 /// The chosen path still goes through `resolve_resident_launch`'s gates, which
-/// refuse `$HOME`/`~/dev` and any non-isolating placement.
+/// refuse `$HOME`/`~/dev`, the control plane and any non-isolating placement.
 fn default_orchestrate_workspace(
     config: &config::Config,
     cwd: Option<&Path>,
-    varda_home: &Path,
+    fallback: &Path,
 ) -> PathBuf {
     cwd.and_then(|cwd| git::repo_root_for_path(cwd).ok())
         .filter(|root| {
             routing::find_route_public(config, root).is_ok()
                 && config.resolve_orchestration_for(root).enabled
         })
-        .unwrap_or_else(|| varda_home.join("orchestrate").join("workspace"))
+        .unwrap_or_else(|| fallback.to_path_buf())
 }
 
 async fn orchestrate_command(
@@ -6620,7 +6632,7 @@ async fn orchestrate_command(
         None => default_orchestrate_workspace(
             &config,
             std::env::current_dir().ok().as_deref(),
-            &config::varda_home()?,
+            &config::default_orchestrate_workspace_dir()?,
         ),
     };
     fs::create_dir_all(&workspace).with_context(|| {
@@ -10403,8 +10415,8 @@ deny_sandboxes = ["local"]
 
     #[test]
     fn default_orchestrate_workspace_falls_back_outside_an_orchestrated_repo() {
-        let home = Path::new("/varda-home");
-        let fallback = home.join("orchestrate").join("workspace");
+        let fallback = PathBuf::from("/varda-home-orchestrate/workspace");
+        let home = fallback.as_path();
 
         // Not a git repo (even though a route covers it).
         let plain = resident_tmp("default-ws-plain").canonicalize().unwrap();
