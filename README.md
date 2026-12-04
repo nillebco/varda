@@ -75,6 +75,8 @@ Providers: **docker** (or podman, via `engine = "podman"`), **microsandbox** (mi
 
 Credentials are named, not embedded: config references a host env var or a secret-store key, and the value is resolved at launch. A repo-committed `.varda` is treated as untrusted and clamped to a hardening floor.
 
+A sandbox can also start per-session **sidecars** from the central config: host processes (e.g. a git/GitHub broker) the box reaches on a loopback port with a per-session bearer token, killed when the session ends.
+
 ### Windows without admin rights
 
 `primitive = "processcontainer"` runs the agent in a Windows MXC BaseContainer, built on `mxc-sdk` 1.0.1. It needs no administrator rights, no Hyper-V, no Docker and no WSL, so it works on managed corporate laptops and Cloud PCs. Egress goes through a host-side proxy that enforces the same hostname allowlist as the other providers. A host service such as a local MCP broker can be allowed by naming it, e.g. `"127.0.0.1:8765"`.

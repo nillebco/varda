@@ -23,6 +23,7 @@ mod orchestration;
 mod routing;
 mod runner;
 mod sandbox;
+mod sidecar;
 mod secrets;
 mod task;
 mod tracker;
@@ -2740,6 +2741,20 @@ struct LaunchPlan {
     varda_file: Option<PathBuf>,
 }
 
+impl LaunchPlan {
+    /// Per-session host sidecars this launch starts. They travel in the plan's
+    /// effective sandbox config, so a gate inspecting the plan sees exactly what
+    /// [`client_from_plan`] will start. Only a trusted selection keeps them
+    /// (`resolve_sandbox_for_task` clears them otherwise), and a launch without
+    /// project context starts none.
+    fn sidecars(&self) -> &[config::SidecarConfig] {
+        match &self.provider {
+            ProviderSource::Config { config, .. } => &config.sidecars,
+            ProviderSource::ByName { .. } => &[],
+        }
+    }
+}
+
 /// Resolve the effective launch request (see [`LaunchPlan`]). Pure over config,
 /// the task overrides and the project's `.varda`; no credential is resolved here.
 #[allow(clippy::too_many_arguments)]
@@ -2844,6 +2859,11 @@ fn plan_launch(
             let mut static_env = std::collections::BTreeMap::new();
             let mut sandbox_untrusted_keys = Vec::new();
             if let Some(sandbox_config) = config.sandboxes.get(sandbox_name) {
+                if !sandbox_config.sidecars.is_empty() {
+                    eprintln!(
+                        "sandbox: '{sandbox_name}' sidecars not started: the task has no project"
+                    );
+                }
                 static_env.extend(sandbox_config.env.clone());
                 sandbox_untrusted_keys =
                     config::untrusted_env_keys_if(&sandbox_config.env, sandbox_config.untrusted);
@@ -2868,6 +2888,8 @@ fn plan_launch(
                         .with_context(|| format!("sandbox '{sandbox_name}' is not configured"))?
                 };
                 apply_egress_override(&mut sandbox_config, egress_override)?;
+                // No project context ⇒ no sidecars (reported above).
+                sandbox_config.sidecars.clear();
                 let mounts =
                     sandbox::merge_mount_origins(&sandbox_config.mounts, route_mounts, &[]);
                 ProviderSource::Config {
@@ -2918,7 +2940,20 @@ fn client_from_plan(
         ProviderSource::Config {
             config: sandbox_config,
             mounts,
-        } => sandbox::provider_from_config(&plan.sandbox_name, &sandbox_config, mounts, &identity)?,
+        } => {
+            let provider = sandbox::provider_from_config(
+                &plan.sandbox_name,
+                &sandbox_config,
+                mounts,
+                &identity,
+            )?;
+            sidecar::SidecarProvider::wrap_if_any(
+                provider,
+                &sandbox_config.sidecars,
+                &sandbox_config.primitive,
+                sidecar::runs_dir(&config.defaults.operations_dir),
+            )
+        }
         ProviderSource::ByName { route_mounts } => {
             sandbox::provider_for(&plan.sandbox_name, &config.sandboxes, &route_mounts, &identity)?
         }
@@ -5406,6 +5441,9 @@ struct ResidentLaunch {
     /// (461d interactive path) — always true after enforcement, since a disabled
     /// policy is rejected.
     broker_wired: bool,
+    /// Per-session host sidecars the resident's sandbox starts (e.g. `git`, a
+    /// gcp-broker that pushes and opens PRs with host-held credentials).
+    sidecars: Vec<String>,
 }
 
 /// Resolve the resident's placement for `workspace` and assert every load-bearing
@@ -5449,11 +5487,17 @@ fn resolve_resident_launch(config: &config::Config, workspace: &Path) -> Result<
     )?;
     enforce_resident_plan(config, &route.agent, agent_config, &plan, workspace)?;
 
+    let sidecars = plan
+        .sidecars()
+        .iter()
+        .map(|sidecar| sidecar.name.clone())
+        .collect();
     Ok(ResidentLaunch {
         agent: route.display_name().to_owned(),
         sandbox: plan.sandbox_name,
         workspace: workspace.to_path_buf(),
         broker_wired: config.resolve_orchestration_for(workspace).enabled,
+        sidecars,
     })
 }
 
@@ -5580,8 +5624,10 @@ defined in `.varda/WORKFLOW.md` in this workspace. Read it and follow it.
 Launch workers through the Varda spawn broker: file new work with `create_task`, then \
 start it with `run_subtask` (an existing task runs directly by id); merge their branches \
 in-box against the mounted workspace. You can reach ONLY your LLM API and have NO push \
-credential and NO route to a remote: pushing back out is a separate, human-gated step \
-performed on the host. \
+credential in the box. If the host wired the `git` sidecar (you have `git_push` and \
+`gh_pr_create` tools), publish merged work as a feature branch and open a PR as \
+WORKFLOW.md step 5b says; otherwise pushing back out is a separate, human-gated step \
+performed on the host. Merging into `main` is always a human decision. \
 Stop and signal `needs_user` when the workflow calls for a human decision.
 ";
 
@@ -5692,7 +5738,14 @@ async fn orchestrate_command(
     println!("  workspace:  {} (mounted rw)", launch.workspace.display());
     println!("  sandbox:    {} (isolating, net-denied)", launch.sandbox);
     println!("  agent:      {}", launch.agent);
-    println!("  push creds: none (push is a separate, human-gated host step)");
+    if launch.sidecars.is_empty() {
+        println!("  push creds: none (push is a separate, human-gated host step)");
+    } else {
+        println!(
+            "  push creds: none in the box; host sidecars: {} (git push / PRs run on the host)",
+            launch.sidecars.join(", ")
+        );
+    }
     println!(
         "  broker:     {}",
         if launch.broker_wired {
@@ -8642,6 +8695,31 @@ deny_sandboxes = ["local"]
         assert_eq!(launch.agent, "claude");
         assert!(launch.broker_wired, "the spawn broker must be wired");
         assert_eq!(launch.workspace, ws);
+    }
+
+    #[test]
+    fn resolve_resident_launch_reports_host_sidecars() {
+        let ws = resident_tmp("sidecars");
+        let mut config = resident_config(&ws, "microsandbox", "\"api.anthropic.com\"");
+        let launch = resolve_resident_launch(&config, &ws).unwrap();
+        assert!(launch.sidecars.is_empty());
+        config
+            .sandboxes
+            .get_mut("orchestration")
+            .unwrap()
+            .sidecars
+            .push(config::SidecarConfig {
+                name: "git".to_owned(),
+                command: vec!["gcp-broker".to_owned(), "serve".to_owned()],
+                token_env: "GCP_BROKER_BEARER_TOKEN".to_owned(),
+                url_path: "/mcp".to_owned(),
+                mcp: true,
+                ready_timeout_secs: None,
+            });
+        // A sidecar is a host process: the in-box gates (no push credential,
+        // LLM-only egress) still pass, and the launch names it.
+        let launch = resolve_resident_launch(&config, &ws).unwrap();
+        assert_eq!(launch.sidecars, ["git"]);
     }
 
     #[test]
