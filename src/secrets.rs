@@ -582,8 +582,9 @@ fn run_secret_command(
     command: &mut Command,
     timeout: Duration,
 ) -> Result<SecretValue> {
+    // Give the noninteractive resolver a group so its descendants can be killed on timeout.
     let output =
-        crate::capture_bounded_host_credential_command(command, timeout).map_err(|error| {
+        crate::capture_bounded_host_credential_command(command, timeout, true).map_err(|error| {
             if error.kind() == std::io::ErrorKind::TimedOut {
                 anyhow::anyhow!("{source} timed out for secret '{name}'")
             } else {

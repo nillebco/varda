@@ -1160,6 +1160,9 @@ impl Config {
             .or_else(|| self.defaults.sandbox.clone())
             .unwrap_or_else(|| DEFAULT_SANDBOX_PROVIDER.to_owned());
 
+        let central_sandbox_authorized =
+            !route.is_some_and(|route| route.untrusted && route.sandbox.is_some());
+
         // A task pin controls placement. Sandbox secret grants require an
         // operator pin, and repo restrictions still apply to a repo pin.
         if let Some((name, operator_selected)) = pinned {
@@ -1198,7 +1201,7 @@ impl Config {
 
         let Some(varda_path) = find_nearest_varda(project_path, routing_root) else {
             let mut config = self.sandbox_config_by_name(&central_name);
-            if route.is_some_and(|route| route.untrusted && route.sandbox.is_some()) {
+            if !central_sandbox_authorized {
                 config.restrict_sandbox_secrets()?;
             }
             let secrets = self.trusted_secrets_for(&config, agent)?;
@@ -1220,25 +1223,27 @@ impl Config {
         };
 
         let parsed = read_varda_policy(&varda_path)?;
-        let baseline = self.trusted_secrets_for(&SandboxConfig::default(), agent)?;
-        let secrets = narrow_varda_secrets(&baseline, &parsed, &varda_path)?;
         let varda_dir = varda_path
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
 
-        match parsed.sandbox {
+        match &parsed.sandbox {
             VardaSandbox::Reference(name) => {
-                let mut config = self.sandbox_config_by_name(&name);
+                let mut config = self.sandbox_config_by_name(name);
                 self.enforce_varda_primitive_floor(&config.primitive, &varda_path)?;
-                config.restrict_sandbox_secrets()?;
+                if name != &central_name || !central_sandbox_authorized {
+                    config.restrict_sandbox_secrets()?;
+                }
+                let baseline = self.trusted_secrets_for(&config, agent)?;
+                let secrets = narrow_varda_secrets(&baseline, &parsed, &varda_path)?;
                 let env = merge_static_env(&config.env, &route_env, &BTreeMap::new());
                 let varda_env_keys = union_keys(
                     untrusted_env_keys_if(&config.env, config.untrusted),
                     route_untrusted_keys.clone(),
                 );
                 Ok(ResolvedSandbox {
-                    name,
+                    name: name.clone(),
                     config,
                     route_mounts,
                     varda_mounts: Vec::new(),
@@ -1249,6 +1254,8 @@ impl Config {
                 })
             }
             VardaSandbox::Inline(config) => {
+                let baseline = self.trusted_secrets_for(&SandboxConfig::default(), agent)?;
+                let secrets = narrow_varda_secrets(&baseline, &parsed, &varda_path)?;
                 self.enforce_varda_primitive_floor(&config.primitive, &varda_path)?;
                 if !config.task_mounts.is_empty() {
                     bail!(
@@ -1274,7 +1281,7 @@ impl Config {
                     mounts: Vec::new(),
                     env: BTreeMap::new(),
                     secrets: BTreeMap::new(),
-                    ..config
+                    ..config.clone()
                 };
                 Ok(ResolvedSandbox {
                     name: "inline".to_owned(),
@@ -6659,7 +6666,23 @@ command = "codex"
         assert!(!routed.config.secrets_scope.is_empty());
 
         fs::write(root.join(VARDA_FILE), "sandbox = 'worker'\n").unwrap();
-        for pin in [None, Some(("worker", false))] {
+        let restated = config.resolve_sandbox_for(&root, &root, None).unwrap();
+        assert_eq!(restated.secrets, routed.secrets);
+        assert_eq!(restated.config.secrets_scope, routed.config.secrets_scope);
+
+        fs::write(root.join(VARDA_FILE), "sandbox = 'worker'\n[secrets.EXTRA]\n").unwrap();
+        let narrowed = config.resolve_sandbox_for(&root, &root, None).unwrap();
+        assert_eq!(narrowed.secrets.len(), 1);
+        assert_eq!(narrowed.secrets["EXTRA"], routed.secrets["EXTRA"]);
+
+        fs::write(root.join(VARDA_FILE), "sandbox = 'worker'\n").unwrap();
+        for (route_sandbox, untrusted, pin) in [
+            (None, false, None),
+            (Some("worker"), true, None),
+            (Some("worker"), false, Some(("worker", false))),
+        ] {
+            config.routes[0].sandbox = route_sandbox.map(str::to_owned);
+            config.routes[0].untrusted = untrusted;
             let resolved = config
                 .resolve_sandbox_for_task(&root, &root, pin, None)
                 .unwrap();
@@ -6675,7 +6698,8 @@ command = "codex"
             "sandbox = 'worker'\n[secrets.EXTRA]\n",
         )
         .unwrap();
-        for pin in [None, Some(("worker", false))] {
+        for (untrusted, pin) in [(true, None), (false, Some(("worker", false)))] {
+            config.routes[0].untrusted = untrusted;
             let error = config
                 .resolve_sandbox_for_task(&root, &root, pin, None)
                 .unwrap_err();
