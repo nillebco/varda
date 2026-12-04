@@ -2656,6 +2656,7 @@ impl orchestration::SubtaskHost for VardaSubtaskHost {
             passed: result.passed(),
             exit_code: result.exit_code,
             timed_out: result.timed_out,
+            output_capped: result.output_capped,
             commands_run: result.commands_run,
             output_tail: result.output_tail,
         })

@@ -79,18 +79,32 @@ pub fn run_verification(project_path: &Path, commands: &[String]) -> Result<Veri
     })
 }
 
+/// Hard cap on one verification command's log file. The code under test is
+/// untrusted and can print without bound; past this the command's process
+/// group is killed so a runaway cannot fill the host disk. Checked every poll
+/// (~50 ms), so the file may overshoot by one poll interval of writes.
+const MAX_VERIFY_LOG_BYTES: u64 = 16 * 1024 * 1024;
+/// How much of the log's tail is read back into host memory. `output_tail` is
+/// the last `tail_lines` lines of AT MOST this many bytes — a huge log is never
+/// read whole.
+const MAX_VERIFY_TAIL_BYTES: u64 = 1024 * 1024;
+
 /// Result of [`run_verification_bounded`]: how the sequence ended, with the
 /// tail of the combined output of the command that ended it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundedVerification {
     /// Commands started, in order (the last one is the one that ended the run).
     pub commands_run: Vec<String>,
-    /// Exit code of the last command run. `None` when it timed out or was
-    /// killed by a signal.
+    /// Exit code of the last command run. `None` when it timed out, was killed
+    /// for exceeding the output cap, or was killed by a signal.
     pub exit_code: Option<i32>,
     /// The shared deadline passed and the last command was killed.
     pub timed_out: bool,
-    /// Last `tail_lines` lines of the last command's combined stdout+stderr.
+    /// The last command's log exceeded [`MAX_VERIFY_LOG_BYTES`] and it was
+    /// killed (with its process group) to bound host disk use.
+    pub output_capped: bool,
+    /// Last `tail_lines` lines of the last command's combined stdout+stderr,
+    /// read from at most the last [`MAX_VERIFY_TAIL_BYTES`] of the log.
     pub output_tail: String,
 }
 
@@ -103,8 +117,11 @@ impl BoundedVerification {
 /// [`run_verification`] under one shared `timeout` (task #1580): a hung build
 /// or test is killed (its whole process group on Unix) instead of wedging the
 /// caller. Output goes to a temp file rather than pipes, so a grandchild that
-/// keeps a pipe open cannot outlive the deadline either. Stops at the first
-/// failing command; `commands` must be non-empty.
+/// keeps a pipe open cannot outlive the deadline either. The log is capped at
+/// [`MAX_VERIFY_LOG_BYTES`] (a flooding command is killed like a hung one) and
+/// only its last [`MAX_VERIFY_TAIL_BYTES`] are read back, so untrusted output
+/// can exhaust neither host disk nor host memory. Stops at the first failing
+/// command; `commands` must be non-empty.
 pub fn run_verification_bounded(
     project_path: &Path,
     commands: &[String],
@@ -124,11 +141,18 @@ pub fn run_verification_bounded(
         ));
         let log = fs::File::create(&log_path)
             .with_context(|| format!("failed to create {}", log_path.display()))?;
+        let stdout = match log.try_clone() {
+            Ok(clone) => clone,
+            Err(error) => {
+                let _ = fs::remove_file(&log_path);
+                return Err(error).context("failed to clone the verification log handle");
+            }
+        };
         let mut command = shell_command(command_line);
         command
             .current_dir(project_path)
             .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
+            .stdout(stdout)
             .stderr(log);
         #[cfg(unix)]
         {
@@ -148,30 +172,36 @@ pub fn run_verification_bounded(
                 return Err(error);
             }
         };
-        let (exit_code, timed_out) = loop {
-            if let Some(status) = child.try_wait()? {
-                break (status.code(), false);
-            }
-            if Instant::now() >= deadline {
-                #[cfg(unix)]
-                // SAFETY: the child leads its own process group (`process_group(0)`)
-                // and is not yet reaped, so the id cannot name another group.
-                unsafe {
-                    libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        let (exit_code, timed_out, output_capped) = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break (status.code(), false, false),
+                Ok(None) => {}
+                Err(error) => {
+                    // An early return must not leave the child (or its group)
+                    // running behind it.
+                    kill_process_group(&mut child);
+                    let _ = fs::remove_file(&log_path);
+                    return Err(error).context("failed to poll the verification command");
                 }
-                let _ = child.kill();
-                let _ = child.wait();
-                break (None, true);
+            }
+            let expired = Instant::now() >= deadline;
+            let oversized = fs::metadata(&log_path)
+                .map(|meta| meta.len() > MAX_VERIFY_LOG_BYTES)
+                .unwrap_or(false);
+            if expired || oversized {
+                kill_process_group(&mut child);
+                break (None, expired, oversized);
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        let output = fs::read(&log_path).unwrap_or_default();
+        let output = read_log_tail(&log_path, MAX_VERIFY_TAIL_BYTES);
         let _ = fs::remove_file(&log_path);
         let result = BoundedVerification {
             commands_run: commands_run.clone(),
             exit_code,
             timed_out,
-            output_tail: tail_lines_of(&String::from_utf8_lossy(&output), tail_lines),
+            output_capped,
+            output_tail: tail_lines_of(&output, tail_lines),
         };
         let passed = result.passed();
         last = Some(result);
@@ -180,6 +210,49 @@ pub fn run_verification_bounded(
         }
     }
     Ok(last.expect("commands is non-empty"))
+}
+
+/// SIGKILL the child's whole process group (Unix) and reap the child, so no
+/// group member outlives the call. On non-Unix only the child itself is killed.
+fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    // SAFETY: the child leads its own process group (`process_group(0)`) and is
+    // not yet reaped, so the id cannot name another group.
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Read at most the last `max_bytes` of `path` into memory, dropping the
+/// leading partial line when the read started mid-line. A missing or
+/// unreadable file reads as empty. The read is hard-bounded (`take`) even if
+/// the file grows between the size check and the read.
+fn read_log_tail(path: &Path, max_bytes: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let truncated = len > max_bytes;
+    if truncated && file.seek(SeekFrom::End(-(max_bytes as i64))).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    let _ = file.take(max_bytes).read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes);
+    if truncated {
+        // The chunk starts mid-line: drop that partial first line. A chunk
+        // with no newline at all is one giant line — keep it (bounded) rather
+        // than report nothing.
+        match text.find('\n') {
+            Some(newline) => text[newline + 1..].to_owned(),
+            None => text.into_owned(),
+        }
+    } else {
+        text.into_owned()
+    }
 }
 
 /// The last `lines` lines of `text`.
@@ -347,6 +420,79 @@ mod tests {
         assert_eq!(result.exit_code, None);
         assert!(!result.passed());
         assert_eq!(result.output_tail, "started");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_run_kills_a_command_that_floods_output() {
+        let dir = tempdir().join("bounded-flood");
+        fs::create_dir_all(&dir).unwrap();
+        let started = Instant::now();
+        // ~40 MB in 100 KB chunks: crosses the 16 MiB log cap long before it
+        // finishes, and finishes in seconds if the cap were missing (so the
+        // 30 s timeout would not mask a regression).
+        let result = run_verification_bounded(
+            &dir,
+            &["i=0; while [ $i -lt 400 ]; do head -c 100000 /dev/zero; i=$((i+1)); done".to_owned()],
+            Duration::from_secs(30),
+            10,
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+        assert!(result.output_capped, "{result:?}");
+        assert!(!result.timed_out);
+        assert_eq!(result.exit_code, None);
+        assert!(!result.passed());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_run_reads_only_a_bounded_tail_of_a_large_log() {
+        let dir = tempdir().join("bounded-tail");
+        fs::create_dir_all(&dir).unwrap();
+        // ~2.2 MB of lines: above the 1 MiB read cap, below the 16 MiB kill cap.
+        let result = run_verification_bounded(
+            &dir,
+            &[format!(
+                "i=0; while [ $i -lt 20000 ]; do echo \"line-$i-{}\"; i=$((i+1)); done",
+                "x".repeat(100)
+            )],
+            Duration::from_secs(30),
+            3,
+        )
+        .unwrap();
+        assert!(result.passed(), "{result:?}");
+        assert!(!result.output_capped);
+        let expected: Vec<String> = (19997..20000)
+            .map(|i| format!("line-{i}-{}", "x".repeat(100)))
+            .collect();
+        assert_eq!(result.output_tail, expected.join("\n"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn log_tail_read_is_bounded_and_drops_the_partial_first_line() {
+        let dir = tempdir().join("tail-read");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log");
+        let mut content = String::new();
+        for i in 0..3000 {
+            content.push_str(&format!("line-{i}-{}\n", "y".repeat(100)));
+        }
+        fs::write(&path, &content).unwrap();
+        let tail = read_log_tail(&path, 1024);
+        assert!(tail.len() <= 1024, "{}", tail.len());
+        assert!(tail.lines().all(|line| line.starts_with("line-")), "{tail}");
+        assert_eq!(
+            tail.lines().last().unwrap(),
+            format!("line-2999-{}", "y".repeat(100))
+        );
+        // A whole-file read (under the cap) is returned verbatim.
+        assert_eq!(read_log_tail(&path, content.len() as u64), content);
+        // Missing files read as empty, never error.
+        assert_eq!(read_log_tail(&dir.join("absent"), 1024), "");
         fs::remove_dir_all(&dir).ok();
     }
 }
