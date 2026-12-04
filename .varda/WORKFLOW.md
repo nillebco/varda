@@ -118,7 +118,11 @@ worktree copy does not exist.
 The resident orchestrator is a sandboxed interactive agent with the dedicated
 orchestration workspace mounted read/write and the spawn broker wired
 (`create_task`, `run_subtask`, `await_subtask`, `await_subtasks`,
-`subtask_result`, `list_tasks`, `get_task`, `set_task_status`). Its control loop is:
+`subtask_result`, `list_tasks`, `get_task`, `set_task_status`). When the
+orchestration sandbox declares the `git` sidecar (gcp-broker, see
+`docs/orchestration.md` → "Resident GitHub access"), it also has `git_fetch`,
+`git_pull`, `git_push`, `gh_pr_list`, `gh_pr_view`, `gh_pr_create` and
+`gh_pr_comment`. Those run on the host with the host's credentials. Its control loop is:
 
 Host-side tools replace steps that used to need the human on the host (`.varda`
 is read-only in the box, and the resident must not build):
@@ -182,11 +186,31 @@ is read-only in the box, and the resident must not build):
    resolver worker; after a clean merge, run a sandboxed post-merge-check
    worker or equivalent contained build/test gate before treating the merge
    as done.
+5b. **Publish (only with the `git` sidecar's tools).** Once the post-merge gate
+   is green, push and open the PR yourself instead of handing this to the
+   human:
+   - Name the merged work as a feature branch without switching the checked-out
+     branch: `git branch feat/<slug> HEAD`. Never switch branches while workers
+     are integrating, because the merge target is the checked-out branch.
+   - Publish it with `git_push(branch="feat/<slug>")`. gcp-broker refuses
+     `main`/`master`/`release/*`, so never try to push those.
+   - Open the PR with `gh_pr_create(head="feat/<slug>", title, body)`. The body
+     lists the task ids, the reviewer verdicts, the post-merge gate result, and
+     any G5 dependency-manifest changes.
+   - Report the PR URL in your recap. If a tool is missing, its call is refused,
+     or no sidecar is wired, stop at the local merge and say so; never look for
+     another way to push.
+
+   Merging the PR into `main` stays a human action (PR review, and gcp-broker's
+   approval page if the policy enables `gh_pr_merge`). gcp-broker has no
+   `gh_run_view` yet, so when a PR's CI check fails, ask the human for the
+   failing log rather than guessing.
 6. On CHANGES, spawn a fix worker on the task branch and repeat review before
    considering any merge.
-7. Surface next-wave selection and push-boundary decisions to the operator
-   with `needs_user` in interactive mode; resume only after operator input.
-   Merge decisions are exempt from this gate (see step 5).
+7. Surface next-wave selection to the operator with `needs_user` in
+   interactive mode; resume only after operator input. Local merges (step 5)
+   and feature-branch push + PR (step 5b) are exempt from this gate; merging
+   into `main` is not yours to decide.
 8. Loop to the next wave until the backlog is drained or the operator ends the
    session.
 
@@ -235,21 +259,26 @@ in-flight/backlog/review state.
 Binding gates the resident MUST obey:
 
 - G1 — Operate only inside the mounted workspace. Never assume host access.
-- G2 — The resident has no network and no push credentials. It cannot push; do
-  not attempt to.
-- G3 — PUSH is a human action outside the box after human diff review. The
-  resident merges locally and stops at the workspace; it never propagates.
+- G2 — The resident has no network beyond its LLM endpoints and no push
+  credential in the box. Never try `git push`, `gh`, or any other route to a
+  remote from inside the box.
+- G3 — The only way out is the `git` sidecar's host-side tools (step 5b): a
+  feature branch via `git_push` and a PR via `gh_pr_create`. Without those
+  tools the resident merges locally and stops at the workspace. Merging into
+  `main` or another protected branch is always a human action.
 - G4 — Decide from actual diffs plus an independent reviewer verdict, not from
   a worker's free-text recap. Recaps are low-trust and may be malicious.
 - G5 — Treat dependency-manifest changes as highest-scrutiny: `Cargo.toml`,
   `package.json`, lockfiles, git-url dependencies, and path dependencies must be
-  called out explicitly before a human push.
+  called out explicitly in the PR body (or before a human push when no sidecar
+  is wired).
 - G6 — In interactive mode, next-wave selection is human-gated via
   `needs_user`. Local in-box merges are resident-driven and are NOT
   human-gated: they are local-only (no push, per G2/G3), require an
   independent reviewer APPROVE (G4), and require a passing post-merge
   build/test gate — those three conditions are the control, not an operator
-  click.
+  click. The same holds for step 5b's feature-branch push and PR: nothing
+  reaches `main` without a human.
 - G7 — Respect broker caps: depth-1 means workers never spawn; fanout and
   budget bound each wave.
 
