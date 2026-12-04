@@ -186,12 +186,16 @@ impl CredentialConfig {
                 {
                     return None;
                 }
+                // msb's `allow@*.example.com` also admits the apex `example.com`
+                // (verified live, msb 0.6.14), so a wildcard whose suffix IS a
+                // secret host overlaps it too, not only one covering a subdomain.
                 let overlaps = hosts.iter().any(|upstream| {
                     host == *upstream
                         || (host.starts_with("*.")
-                            && upstream
-                                .strip_suffix(domain)
-                                .is_some_and(|prefix| prefix.ends_with('.')))
+                            && (*upstream == domain
+                                || upstream
+                                    .strip_suffix(domain)
+                                    .is_some_and(|prefix| prefix.ends_with('.'))))
                 });
                 if overlaps {
                     return None;

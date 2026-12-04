@@ -144,6 +144,28 @@ fn restricts_exact_and_overlapping_egress_rules_across_ports() {
     );
 }
 
+/// msb's `allow@*.example.com` admits the apex `example.com` too (probed live
+/// on msb 0.6.14), so a wildcard whose suffix equals a secret host must leave
+/// the allow-list, or a bypassing client reaches the secret host directly.
+#[test]
+fn drops_wildcards_whose_suffix_is_a_secret_host() {
+    let config = config(&["example.com", "api.example.net:8443"]);
+    let entries = [
+        "*.example.com",
+        "*.EXAMPLE.com.",
+        "*.api.example.net",
+        "*.example.net",
+        "*.other.example.com",
+        "*.example.org",
+        "example.org",
+    ]
+    .map(str::to_owned);
+    assert_eq!(
+        config.restrict_egress(&entries),
+        ["*.other.example.com", "*.example.org", "example.org"]
+    );
+}
+
 #[test]
 fn rejects_conflicting_secret_env_names_and_unsupported_modes() {
     let config = config(&["example.com"]);
