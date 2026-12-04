@@ -124,6 +124,27 @@ orchestration sandbox declares the `git` sidecar (gcp-broker, see
 `git_pull`, `git_push`, `gh_pr_list`, `gh_pr_view`, `gh_pr_create` and
 `gh_pr_comment`. Those run on the host with the host's credentials. Its control loop is:
 
+Host-side tools replace steps that used to need the human on the host (`.varda`
+is read-only in the box, and the resident must not build):
+
+- `update_task(id, ...)` re-pins a task's assignee/sandbox, sets its bounds, or
+  appends to its brief, written through to the repo definition. Use it instead
+  of asking the human to re-pin; a sandbox outside the orchestration policy (or
+  `local`) is refused.
+- `verify_subtask(subtask_id)` runs the route's `verify` (build + tests) on the
+  host in the worker's checkout and returns the exit code and an output tail.
+  Use it to check a worker's change; never build in your own box.
+- `subtask_log(subtask_id, tail_lines)` returns the tail of the worker's real
+  session log (redacted), for when the recap is a budget verdict or missing.
+- `subtask_status(subtask_id)` asks the sandbox itself whether a worker is
+  alive (box state, host pids, seconds since last output); `task inspect` is not
+  the truth. `cancel_subtask(subtask_id, reason)` tears down a worker you spawned
+  and marks it failed — use it on a wedged or superseded worker.
+- `request_user(question)` asks the human a decision only they can make (e.g.
+  approving a merge to `main`) and waits for the answer (`varda task resume`);
+  it returns `timed_out` if nobody answers. Prefer it to ending the session
+  with a question buried in the recap.
+
 1. Prioritize the backlog into the next wave, selecting tasks whose expected
    file footprints are disjoint enough to parallelize. Discover work via the
    broker's `list_tasks`/`get_task` tools — the resident has no GitHub egress and

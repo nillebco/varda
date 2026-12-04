@@ -503,7 +503,7 @@ fn definition_document_for_task(task: &TaskDocument) -> Result<Option<TaskDocume
 /// Whether `path` lives inside `ancestor`, comparing canonicalized paths when
 /// possible (falling back to the raw paths if either cannot be canonicalized,
 /// e.g. because `path` does not exist).
-fn path_is_within(path: &Path, ancestor: &Path) -> bool {
+pub(crate) fn path_is_within(path: &Path, ancestor: &Path) -> bool {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let ancestor = ancestor.canonicalize().unwrap_or_else(|_| ancestor.to_path_buf());
     path.starts_with(&ancestor)
@@ -1250,38 +1250,31 @@ fn write_task_and_definition_body_with(
         let content = fs::read_to_string(&definition.path).with_context(|| {
             format!("failed to read task definition {}", definition.path.display())
         })?;
-        let head_end = frontmatter_block_end(&content).with_context(|| {
+        let updated = replace_definition_body(&content, &task.body).with_context(|| {
             format!(
                 "definition {} has missing or unterminated frontmatter",
                 definition.path.display()
             )
         })?;
-        let head = &content[..head_end];
-        let updated = if head.ends_with('\n') {
-            let eol = if head.ends_with("\r\n") { "\r\n" } else { "\n" };
-            format!("{head}{eol}{}", task.body.trim_start())
-        } else {
-            // Closing fence at EOF has no terminator: infer the newline style
-            // from the first frontmatter line, and supply the fence terminator
-            // plus the blank-line separator ourselves.
-            let first_line = content.split('\n').next().unwrap_or("");
-            let eol = if first_line.ends_with('\r') { "\r\n" } else { "\n" };
-            format!("{head}{eol}{eol}{}", task.body.trim_start())
-        };
         definition_update = Some((definition.path, updated));
     }
     publish_task_update(&task.path, &home_text, definition_update)
 }
 
-/// A DEFINITION-owned routing field a setter commits through
-/// [`write_task_and_definition_routing`]. These are exactly the fields
+/// A DEFINITION-owned frontmatter field a setter commits through
+/// [`write_task_and_definition_routing`]. These are exactly the scalar fields
 /// [`sync_definition_fields_from_repo`] lets the DEFINITION win at dispatch,
 /// so a setter that wrote only the operations copy would be silently reverted
-/// on the next run (task #1576).
+/// on the next run (task #1576). The M10 cooperative bounds are included so the
+/// broker's `update_task` (task #1579) can re-bound a task durably.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutingField {
     Assignee,
     Sandbox,
+    IdleTimeout,
+    MaxSeconds,
+    MaxContinuations,
+    MaxToolCalls,
 }
 
 impl RoutingField {
@@ -1289,13 +1282,48 @@ impl RoutingField {
         match self {
             Self::Assignee => "assignee",
             Self::Sandbox => "sandbox",
+            Self::IdleTimeout => "idle_timeout",
+            Self::MaxSeconds => "max_seconds",
+            Self::MaxContinuations => "max_continuations",
+            Self::MaxToolCalls => "max_tool_calls",
         }
     }
 
-    fn value<'a>(self, frontmatter: &'a TaskFrontmatter) -> Option<&'a str> {
+    /// The field's value as YAML, `None` when unset.
+    fn value(self, frontmatter: &TaskFrontmatter) -> Option<serde_yaml::Value> {
+        let bounds = &frontmatter.bounds;
+        let value = match self {
+            Self::Assignee => serde_yaml::to_value(&frontmatter.assignee),
+            Self::Sandbox => serde_yaml::to_value(&frontmatter.sandbox),
+            Self::IdleTimeout => serde_yaml::to_value(bounds.idle_timeout),
+            Self::MaxSeconds => serde_yaml::to_value(&bounds.max_seconds),
+            Self::MaxContinuations => serde_yaml::to_value(bounds.max_continuations),
+            Self::MaxToolCalls => serde_yaml::to_value(bounds.max_tool_calls),
+        }
+        .ok()?;
+        (!value.is_null()).then_some(value)
+    }
+
+    /// The field's value as display text (strings unquoted), `None` when unset.
+    fn value_text(self, frontmatter: &TaskFrontmatter) -> Option<String> {
+        self.value(frontmatter).map(|value| match value {
+            serde_yaml::Value::String(text) => text,
+            serde_yaml::Value::Number(number) => number.to_string(),
+            other => serde_yaml::to_string(&other)
+                .map(|text| text.trim_end().to_owned())
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Copy this field from `from` onto `to`.
+    fn copy(self, from: &TaskFrontmatter, to: &mut TaskFrontmatter) {
         match self {
-            Self::Assignee => frontmatter.assignee.as_deref(),
-            Self::Sandbox => frontmatter.sandbox.as_deref(),
+            Self::Assignee => to.assignee = from.assignee.clone(),
+            Self::Sandbox => to.sandbox = from.sandbox.clone(),
+            Self::IdleTimeout => to.bounds.idle_timeout = from.bounds.idle_timeout,
+            Self::MaxSeconds => to.bounds.max_seconds = from.bounds.max_seconds.clone(),
+            Self::MaxContinuations => to.bounds.max_continuations = from.bounds.max_continuations,
+            Self::MaxToolCalls => to.bounds.max_tool_calls = from.bounds.max_tool_calls,
         }
     }
 }
@@ -1308,6 +1336,28 @@ pub fn update_task_fields(
     field: Option<RoutingField>,
     update: impl FnOnce(&mut TaskDocument) -> Result<()>,
 ) -> Result<(Vec<PathBuf>, Option<String>)> {
+    let fields: Vec<RoutingField> = field.into_iter().collect();
+    let mut previous = None;
+    let paths = update_task_definition_fields(config, path, &fields, false, |doc| {
+        previous = field.and_then(|field| field.value_text(&doc.frontmatter));
+        update(doc)
+    })?;
+    Ok((paths, previous))
+}
+
+/// Like [`update_task_fields`], for several DEFINITION-owned `fields` at once
+/// and, when `write_body` is set, the task BODY too (task #1579). The edit sees
+/// the effective document (definition fields synced, definition body overlaid)
+/// so an appended body addendum extends the live brief rather than a stale
+/// operations snapshot; both are then written through to the definition and the
+/// operations copy in one staged publish. Returns every path written.
+pub fn update_task_definition_fields(
+    config: &Config,
+    path: &Path,
+    fields: &[RoutingField],
+    write_body: bool,
+    update: impl FnOnce(&mut TaskDocument) -> Result<()>,
+) -> Result<Vec<PathBuf>> {
     let seed = if let Some((definition, repo_root)) = repo_definition_location(config, path)? {
         let doc = parse_task_raw(&definition)?;
         let id = doc
@@ -1367,28 +1417,29 @@ pub fn update_task_fields(
         doc
     };
 
-    let Some(field) = field else {
+    if fields.is_empty() && !write_body {
         update(&mut doc)?;
         write_task(&doc)?;
-        return Ok((vec![doc.path], None));
-    };
+        return Ok(vec![doc.path]);
+    }
     let mut effective = doc.clone();
     sync_definition_fields_from_repo(&mut effective)?;
-    let previous = field.value(&effective.frontmatter).map(str::to_owned);
+    if write_body {
+        overlay_repo_definition_body(&mut effective)?;
+    }
     update(&mut effective)?;
     doc.frontmatter.status = effective.frontmatter.status;
-    match field {
-        RoutingField::Assignee => doc.frontmatter.assignee = effective.frontmatter.assignee,
-        RoutingField::Sandbox => {
-            doc.frontmatter.sandbox = effective.frontmatter.sandbox;
-            if is_operations_state {
-                doc.frontmatter.operator_secret_sandbox =
-                    effective.frontmatter.operator_secret_sandbox;
-            }
+    for field in fields {
+        field.copy(&effective.frontmatter, &mut doc.frontmatter);
+        if *field == RoutingField::Sandbox && is_operations_state {
+            doc.frontmatter.operator_secret_sandbox =
+                effective.frontmatter.operator_secret_sandbox.clone();
         }
     }
-    let paths = write_task_and_definition_routing(&doc, &[field])?;
-    Ok((paths, previous))
+    if write_body {
+        doc.body = effective.body;
+    }
+    write_task_and_definition(&doc, fields, write_body)
 }
 
 fn repo_definition_location(config: &Config, path: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
@@ -1438,9 +1489,21 @@ pub fn task_brief_path(config: &Config, path: &Path) -> Result<PathBuf> {
 /// definition failure (read-only mount, parse error) leaves the operations copy
 /// untouched and the caller gets a loud error — never a "success" dispatch will
 /// revert. Returns every path written (home file first).
+#[cfg(test)]
 fn write_task_and_definition_routing(
     task: &TaskDocument,
     fields: &[RoutingField],
+) -> Result<Vec<PathBuf>> {
+    write_task_and_definition(task, fields, false)
+}
+
+/// [`write_task_and_definition_routing`] that can also replace the
+/// definition's BODY with `task.body` (as [`write_task_and_definition_body`]
+/// does) in the same staged publish.
+fn write_task_and_definition(
+    task: &TaskDocument,
+    fields: &[RoutingField],
+    write_body: bool,
 ) -> Result<Vec<PathBuf>> {
     let home_text = render_task_document(task)?;
     let mut definition_update = None;
@@ -1450,7 +1513,7 @@ fn write_task_and_definition_routing(
         })?;
         let mut updated = content;
         for field in fields {
-            updated = set_definition_routing_field(
+            updated = set_definition_field(
                 &updated,
                 field.key(),
                 field.value(&task.frontmatter),
@@ -1481,9 +1544,35 @@ fn write_task_and_definition_routing(
                 );
             }
         }
+        if write_body {
+            updated = replace_definition_body(&updated, &task.body).with_context(|| {
+                format!(
+                    "definition {} has missing or unterminated frontmatter",
+                    definition.path.display()
+                )
+            })?;
+        }
         definition_update = Some((definition.path.clone(), updated));
     }
     publish_task_update(&task.path, &home_text, definition_update)
+}
+
+/// `content` with everything after its frontmatter block replaced by `body`,
+/// keeping the frontmatter bytes and newline style. `None` when `content` has
+/// no complete frontmatter block.
+fn replace_definition_body(content: &str, body: &str) -> Option<String> {
+    let head_end = frontmatter_block_end(content)?;
+    let head = &content[..head_end];
+    Some(if head.ends_with('\n') {
+        let eol = if head.ends_with("\r\n") { "\r\n" } else { "\n" };
+        format!("{head}{eol}{}", body.trim_start())
+    } else {
+        // Closing fence at EOF has no terminator: infer the newline style from
+        // the first frontmatter line and supply the terminator plus separator.
+        let first_line = content.split('\n').next().unwrap_or("");
+        let eol = if first_line.ends_with('\r') { "\r\n" } else { "\n" };
+        format!("{head}{eol}{eol}{}", body.trim_start())
+    })
 }
 
 /// Stage both replacements before publishing either. If the second rename
@@ -1512,7 +1601,20 @@ fn publish_task_update(
 
 /// Rewrite a scalar in a block mapping. Check the entire mapping afterwards so
 /// unsupported YAML layouts and edits that affect aliases fail before publication.
+#[cfg(test)]
 fn set_definition_routing_field(content: &str, key: &str, value: Option<&str>) -> Result<String> {
+    set_definition_field(
+        content,
+        key,
+        value.map(|value| serde_yaml::Value::String(value.to_owned())),
+    )
+}
+
+fn set_definition_field(
+    content: &str,
+    key: &str,
+    value: Option<serde_yaml::Value>,
+) -> Result<String> {
     let head_end = frontmatter_block_end(content).context("missing or unterminated frontmatter")?;
     let head_start = content
         .find('\n')
@@ -1528,8 +1630,8 @@ fn set_definition_routing_field(content: &str, key: &str, value: Option<&str>) -
         serde_yaml::from_str(yaml).context("expected a YAML frontmatter mapping")?;
     let yaml_key = serde_yaml::Value::String(key.to_owned());
     let present = expected.remove(&yaml_key).is_some();
-    if let Some(value) = value {
-        expected.insert(yaml_key, serde_yaml::Value::String(value.to_owned()));
+    if let Some(value) = &value {
+        expected.insert(yaml_key, value.clone());
     }
 
     let indent = yaml
@@ -1559,7 +1661,7 @@ fn set_definition_routing_field(content: &str, key: &str, value: Option<&str>) -
         };
         found = true;
         let eol = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
-        if let Some(value) = value {
+        if let Some(value) = &value {
             rewritten.push_str(&render_routing_line(indent, key, value, eol)?);
         }
         let block_indent = old_value
@@ -1593,7 +1695,7 @@ fn set_definition_routing_field(content: &str, key: &str, value: Option<&str>) -
     if present && !found {
         bail!("unsupported YAML syntax for routing key `{key}`");
     }
-    if !found && let Some(value) = value {
+    if !found && let Some(value) = &value {
         let fence = &content[fence_start..head_end];
         let eol = if fence.ends_with("\r\n")
             || (!fence.ends_with('\n') && content[..fence_start].ends_with("\r\n"))
@@ -1616,7 +1718,12 @@ fn set_definition_routing_field(content: &str, key: &str, value: Option<&str>) -
     ))
 }
 
-fn render_routing_line(indent: usize, key: &str, value: &str, eol: &str) -> Result<String> {
+fn render_routing_line(
+    indent: usize,
+    key: &str,
+    value: &serde_yaml::Value,
+    eol: &str,
+) -> Result<String> {
     let yaml = serde_yaml::to_string(value).context("failed to serialize routing field value")?;
     let scalar = yaml.strip_suffix('\n').unwrap_or(&yaml);
     let scalar = if scalar.contains(['\n', '\r']) {

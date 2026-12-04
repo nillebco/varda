@@ -20,6 +20,7 @@ mod git;
 mod mcp_transport;
 mod notify;
 mod orchestration;
+mod redact;
 mod routing;
 mod runner;
 mod sandbox;
@@ -2451,6 +2452,741 @@ impl orchestration::TaskControlPlane for VardaTaskControlPlane {
             slug: task_slug(&task_path, id),
         })
     }
+
+    /// Host half of `update_task` (task #1579). The broker has already gated
+    /// lineage and the orchestration policy; this enforces what only the host
+    /// can see, then writes through to the repo DEFINITION and the operations
+    /// copy under the task lock ([`task::update_task_definition_fields`]):
+    ///
+    /// - an assignee must be headless-capable ([`routing::ensure_headless_agent`]);
+    /// - a sandbox must be ISOLATING (never the `local` provider, nor a declared
+    ///   sandbox whose `primitive` is `local`) and centrally declared — a sandbox
+    ///   an included fragment added is refused — and [`repin_task_sandbox`]
+    ///   refuses an unknown name, a running task, and mounts the target would not
+    ///   allow;
+    /// - the operator's secret grant (`operator_secret_sandbox`, recorded only by
+    ///   `varda task set-sandbox`) is never granted here, and is dropped when the
+    ///   sandbox moves, so a resident re-pin can never carry or widen it.
+    fn update_task(
+        &self,
+        project_path: &Path,
+        id: u64,
+        update: &orchestration::TaskUpdate,
+    ) -> Result<orchestration::UpdatedTask, String> {
+        let summary = self
+            .find(project_path, id)
+            .ok_or_else(|| format!("task '{id}' not found in this project"))?;
+        if let Some(agent) = update.assignee.as_deref() {
+            routing::ensure_headless_agent(&self.config, agent).map_err(|error| error.to_string())?;
+        }
+        if let Some(sandbox) = update.sandbox.as_deref() {
+            let declared = self.config.sandboxes.get(sandbox);
+            // Isolation floor: a resident re-pin can never move a task OUT of a
+            // sandbox. The broker's `deny_sandboxes` already refuses the NAME
+            // `local` (and resident launch gate G7 requires it), but the host
+            // seam re-checks isolation independently so the invariant holds even
+            // if a policy ever permits the name, and so a centrally-declared
+            // sandbox whose `primitive` is `local` (no isolation under another
+            // name) is refused too. `local` is the default provider, not a
+            // `[sandboxes.*]` entry, so it is caught by name, not by `declared`.
+            if sandbox == config::DEFAULT_SANDBOX_PROVIDER
+                || declared.is_some_and(|sandbox| sandbox.primitive == "local")
+            {
+                return Err(format!(
+                    "update_task denied: sandbox '{sandbox}' is not isolating (primitive 'local'); \
+                     a resident re-pin can never move a task out of its sandbox"
+                ));
+            }
+            if declared.is_some_and(|sandbox| sandbox.untrusted) {
+                return Err(format!(
+                    "update_task denied: sandbox '{sandbox}' is declared by an included fragment, \
+                     not the central config; only an operator can pin a task to it"
+                ));
+            }
+        }
+
+        let mut fields = Vec::new();
+        let mut updated = Vec::new();
+        let mut note = |field: task::RoutingField, name: &str, set: bool| {
+            if set {
+                fields.push(field);
+                updated.push(name.to_owned());
+            }
+        };
+        note(task::RoutingField::Assignee, "assignee", update.assignee.is_some());
+        note(task::RoutingField::Sandbox, "sandbox", update.sandbox.is_some());
+        note(task::RoutingField::IdleTimeout, "idle_timeout", update.idle_timeout.is_some());
+        note(task::RoutingField::MaxSeconds, "max_seconds", update.max_seconds.is_some());
+        note(
+            task::RoutingField::MaxContinuations,
+            "max_continuations",
+            update.max_continuations.is_some(),
+        );
+        note(task::RoutingField::MaxToolCalls, "max_tool_calls", update.max_tool_calls.is_some());
+        let write_body = update.body_addendum.is_some();
+        if write_body {
+            updated.push("body".to_owned());
+        }
+
+        let paths = task::update_task_definition_fields(
+            &self.config,
+            &summary.path,
+            &fields,
+            write_body,
+            |doc| {
+                let fm = &mut doc.frontmatter;
+                if let Some(agent) = &update.assignee {
+                    fm.assignee = Some(agent.clone());
+                }
+                if let Some(sandbox) = &update.sandbox {
+                    let previous = repin_task_sandbox(&self.config, fm, sandbox)?;
+                    if previous.as_deref() != Some(sandbox.as_str()) {
+                        fm.operator_secret_sandbox = None;
+                    }
+                }
+                if let Some(seconds) = update.idle_timeout {
+                    fm.bounds.idle_timeout = Some(seconds);
+                }
+                if let Some(max_seconds) = &update.max_seconds {
+                    fm.bounds.max_seconds = Some(max_seconds.clone());
+                }
+                if let Some(hops) = update.max_continuations {
+                    fm.bounds.max_continuations = Some(hops);
+                }
+                if let Some(calls) = update.max_tool_calls {
+                    fm.bounds.max_tool_calls = Some(calls);
+                }
+                if let Some(addendum) = &update.body_addendum {
+                    doc.body = append_body_addendum(&doc.body, addendum);
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| format!("update_task failed: {error:#}"))?;
+        Ok(orchestration::UpdatedTask {
+            id,
+            updated,
+            definition_updated: paths.len() > 1,
+        })
+    }
+}
+
+/// Host half of the resident's per-subtask tools (`verify_subtask`, ...). Every
+/// method resolves the id ONLY within the caller's own project (the same
+/// `task::list_tasks` scoping as [`VardaTaskControlPlane`]), so a real id from
+/// another project reads as not found.
+#[derive(Clone)]
+pub struct VardaSubtaskHost {
+    config: config::Config,
+    commands: std::sync::Arc<dyn HostCommands>,
+}
+
+/// Bound on one liveness probe (`msb ls`, `docker inspect`, `ps`).
+const SUBTASK_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bound on one teardown command (`msb stop`, `docker rm -f`, ...).
+const SUBTASK_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Output of one bounded host command.
+struct HostCommandOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+/// How [`VardaSubtaskHost`] runs provider CLIs (`msb`, `docker`, `ps`). A seam so
+/// the liveness/cancel logic is testable without a sandbox provider.
+trait HostCommands: Send + Sync {
+    fn run(&self, argv: &[String], timeout: Duration) -> Result<HostCommandOutput, String>;
+}
+
+/// Real [`HostCommands`]: a bounded child in its own process group, killed at
+/// the deadline.
+struct BoundedHostCommands;
+
+impl HostCommands for BoundedHostCommands {
+    fn run(&self, argv: &[String], timeout: Duration) -> Result<HostCommandOutput, String> {
+        let (program, args) = argv.split_first().ok_or("empty command")?;
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        let output = capture_bounded_host_credential_command(&mut command, timeout, true)
+            .map_err(|error| format!("`{}` failed: {error}", argv.join(" ")))?;
+        Ok(HostCommandOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+impl VardaSubtaskHost {
+    pub fn new(config: config::Config) -> Self {
+        Self {
+            config,
+            commands: std::sync::Arc::new(BoundedHostCommands),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_commands(mut self, commands: impl HostCommands + 'static) -> Self {
+        self.commands = std::sync::Arc::new(commands);
+        self
+    }
+
+    /// Primitive and container engine of the sandbox `doc` resolves to, the same
+    /// way `varda doctor` resolves it (route agent first, then the plain route).
+    fn sandbox_primitive(&self, doc: &task::TaskDocument) -> Result<(String, String), String> {
+        let policy = doc
+            .frontmatter
+            .policy_project()
+            .map(PathBuf::from)
+            .ok_or("task has no project")?;
+        let routing_root = routing_root_for(&policy);
+        let pinned = doc.frontmatter.sandbox.as_deref();
+        let agent = routing::match_route_for_task(&self.config, doc, false)
+            .ok()
+            .and_then(|route| self.config.agents.get(&route.agent));
+        let resolved = self
+            .config
+            .resolve_sandbox_for_agent(&policy, &routing_root, pinned, agent)
+            .map_err(|error| format!("could not resolve the task's sandbox: {error:#}"))?;
+        let engine = resolved
+            .config
+            .engine
+            .clone()
+            .filter(|engine| !engine.is_empty())
+            .unwrap_or_else(|| "docker".to_owned());
+        Ok((resolved.config.primitive, engine))
+    }
+
+    /// Host processes (other than this one) whose command line names `box_name`.
+    fn host_pids(&self, box_name: &str) -> Vec<u32> {
+        let argv = ["ps", "-axo", "pid=,command="].map(str::to_owned);
+        let Ok(output) = self.commands.run(&argv, SUBTASK_PROBE_TIMEOUT) else {
+            return Vec::new();
+        };
+        output
+            .stdout
+            .lines()
+            .filter(|line| line.contains(box_name))
+            .filter_map(|line| line.split_whitespace().next()?.parse::<u32>().ok())
+            .filter(|pid| *pid != std::process::id())
+            .collect()
+    }
+
+    /// The task `id` in `project`, loaded with its definition overlaid. ONLY
+    /// host-owned STATE files qualify: `task::list_tasks` also surfaces repo-only
+    /// DEFINITIONS (`.varda/tasks/*.md` committed in the project repo, e.g. by a
+    /// worker through `integrate_subtasks`), and for those the frontmatter — the
+    /// checkout `project` and the route-selecting `mother_project` — is
+    /// repo-committed data an attacker can write. Running a host command with
+    /// that cwd/route would hand the attacker both, so a task with no home STATE
+    /// (never dispatched, no host-known checkout) is refused.
+    fn task_in_project(&self, project: &Path, id: &str) -> Result<task::TaskDocument, String> {
+        let num = id
+            .parse::<u64>()
+            .map_err(|_| format!("subtask id '{id}' is not a numeric task id"))?;
+        let summary = VardaTaskControlPlane::new(self.config.clone())
+            .find(project, num)
+            .ok_or_else(|| format!("task '{id}' not found in this project"))?;
+        let state_store = Path::new(&self.config.defaults.operations_dir).join("tasks");
+        if !task::path_is_within(&summary.path, &state_store) {
+            return Err(format!(
+                "verify_subtask: task '{id}' is a repo-only definition with no host state; \
+                 only dispatched tasks (whose checkout and route are host-owned) can be verified"
+            ));
+        }
+        task::load_task(&summary.path).map_err(|error| format!("failed to load task '{id}': {error:#}"))
+    }
+}
+
+/// Most bytes `subtask_log` reads from the end of a session log: a tail of at
+/// most `MAX_TAIL_LINES` lines never needs more, and a runaway log is never
+/// read whole.
+const SUBTASK_LOG_READ_BYTES: u64 = 1024 * 1024;
+
+impl VardaSubtaskHost {
+    /// The task's latest session log, only if it lives under
+    /// `<operations_dir>/runs` (a log path is never followed elsewhere).
+    fn latest_session_log(&self, doc: &task::TaskDocument) -> Result<Option<PathBuf>, String> {
+        let Some(latest) = doc.frontmatter.agent_session_logs.last() else {
+            return Ok(None);
+        };
+        let runs = Path::new(&self.config.defaults.operations_dir).join("runs");
+        let runs = runs.canonicalize().unwrap_or(runs);
+        match Path::new(latest).canonicalize() {
+            Ok(path) if path.starts_with(&runs) => Ok(Some(path)),
+            Ok(_) => Err("the task's session log is outside the varda runs directory".to_owned()),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// A pending `request_user` question (task #1583), kept at
+/// `<operations_dir>/requests/<id>.json` while a broker waits for the answer, so
+/// `varda task resume` can tell "answer the waiting session" from "start a new
+/// one".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingUserRequest {
+    task_id: u64,
+    question: String,
+    /// The varda process whose broker is waiting.
+    pid: u32,
+    /// Unix seconds after which nobody waits any more.
+    deadline_unix: u64,
+}
+
+/// Largest answer file `request_user` reads back.
+const MAX_USER_ANSWER_BYTES: u64 = 64 * 1024;
+
+fn user_requests_dir(config: &config::Config) -> PathBuf {
+    Path::new(&config.defaults.operations_dir).join("requests")
+}
+
+fn user_request_paths(config: &config::Config, id: u64) -> (PathBuf, PathBuf) {
+    let dir = user_requests_dir(config);
+    (dir.join(format!("{id}.json")), dir.join(format!("{id}.answer.md")))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the pid exists and may be signalled.
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: OpenProcess only opens a query handle; it is closed on every path
+    // below, and GetExitCodeProcess writes only to the local `exit_code`.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            // Like EPERM on unix: a live process we may not query still counts.
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+        }
+        let mut exit_code = 0u32;
+        let queried = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        queried != 0 && exit_code == STILL_ACTIVE as u32
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_alive(_pid: u32) -> bool {
+    true
+}
+
+/// The question a live broker is waiting on for `doc`, if any: the task is
+/// `needs_user`, the marker exists, its deadline has not passed, and the waiting
+/// process is alive.
+fn pending_user_request(config: &config::Config, doc: &task::TaskDocument) -> Option<PendingUserRequest> {
+    let id = doc.frontmatter.id?;
+    if doc.frontmatter.status != task::TaskStatus::NeedsUser {
+        return None;
+    }
+    let (marker, _) = user_request_paths(config, id);
+    let request: PendingUserRequest = serde_json::from_str(&fs::read_to_string(marker).ok()?).ok()?;
+    (request.task_id == id && request.deadline_unix > unix_now() && process_alive(request.pid))
+        .then_some(request)
+}
+
+/// Hand `answer` to the broker waiting on `task_path`: write the answer file,
+/// then put the task back to `running` (the waiting broker polls the status,
+/// then reads the answer). No new agent session is started. Only a task still
+/// `needs_user` is touched, under the task lock: a late editor save (the waiter
+/// timed out, or the task settled meanwhile) must not resurrect it. Returns
+/// whether the answer was delivered.
+fn deliver_user_answer(config: &config::Config, task_path: &Path, id: u64, answer: &str) -> Result<bool> {
+    let (_, answer_path) = user_request_paths(config, id);
+    let mut delivered = false;
+    task::update_task_fields(config, task_path, None, |doc| {
+        if doc.frontmatter.status != task::TaskStatus::NeedsUser {
+            return Ok(());
+        }
+        fs::write(&answer_path, answer)
+            .with_context(|| format!("failed to write the answer at {}", answer_path.display()))?;
+        doc.set_status(task::TaskStatus::Running);
+        doc.frontmatter.requires_user = false;
+        delivered = true;
+        Ok(())
+    })?;
+    Ok(delivered)
+}
+
+/// `varda task resume` on a task whose session is blocked in `request_user`:
+/// collect the answer in the editor and deliver it to the waiting session
+/// instead of launching a second one.
+fn answer_user_request_command(
+    config: &config::Config,
+    task_path: &Path,
+    request: &PendingUserRequest,
+) -> Result<()> {
+    println!("Task {} is waiting for your answer:", request.task_id);
+    println!();
+    println!("  {}", request.question);
+    println!();
+    let (_, answer_path) = user_request_paths(config, request.task_id);
+    let commented: String = request
+        .question
+        .lines()
+        .map(|line| format!("# {line}\n"))
+        .collect();
+    fs::write(
+        &answer_path,
+        format!("# Write your answer below. Lines starting with '#' are ignored.\n{commented}\n"),
+    )
+    .with_context(|| format!("failed to prepare {}", answer_path.display()))?;
+    open_editor(&answer_path)?;
+    let answer: String = fs::read_to_string(&answer_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // The editor can stay open past the waiter's deadline. Deliver only to the
+    // SAME request: never to a later question the agent asked after timing out,
+    // and never to a task that already settled.
+    let still_waiting = task::load_task(task_path)
+        .ok()
+        .and_then(|doc| pending_user_request(config, &doc))
+        .is_some_and(|current| &current == request);
+    if still_waiting && deliver_user_answer(config, task_path, request.task_id, answer.trim())? {
+        println!("Answer delivered; the waiting session continues.");
+    } else {
+        let _ = fs::remove_file(&answer_path);
+        println!(
+            "Task {} is no longer waiting for this answer (it timed out or was resumed); nothing was delivered.",
+            request.task_id
+        );
+    }
+    Ok(())
+}
+
+/// The last `lines` lines of the file at `path`, reading at most `max_bytes`
+/// from its end. The flag is true when the file holds more than was returned.
+fn read_file_tail(path: &Path, lines: usize, max_bytes: u64) -> io::Result<(String, bool)> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    // A read that starts mid-file begins mid-line: drop that partial line.
+    let text = if start > 0 {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        &text
+    };
+    let all: Vec<&str> = text.lines().collect();
+    let keep = all.len().min(lines);
+    Ok((all[all.len() - keep..].join("\n"), start > 0 || keep < all.len()))
+}
+
+impl orchestration::SubtaskHost for VardaSubtaskHost {
+    /// Liveness from the provider itself: `msb ls` / `docker inspect` for the
+    /// latest session's box, host processes naming it, and how long ago the
+    /// session log last grew. A probe failure is reported, never guessed.
+    fn liveness(&self, project: &Path, id: &str) -> Result<orchestration::SubtaskLiveness, String> {
+        let doc = self.task_in_project(project, id)?;
+        let mut liveness = orchestration::SubtaskLiveness {
+            status: doc.frontmatter.status.as_str().to_owned(),
+            ..Default::default()
+        };
+        if let Ok(Some(log)) = self.latest_session_log(&doc) {
+            liveness.seconds_since_output = fs::metadata(&log)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                .map(|elapsed| elapsed.as_secs());
+        }
+        let Some(session) = doc.frontmatter.agent_session_ids.last() else {
+            return Ok(liveness);
+        };
+        let (primitive, engine) = match self.sandbox_primitive(&doc) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                liveness.box_state_error = Some(error);
+                return Ok(liveness);
+            }
+        };
+        liveness.primitive = Some(primitive.clone());
+        let box_name = sandbox::session_box_name(session);
+        if let Some(argv) = sandbox::box_state_command(&primitive, &engine, &box_name) {
+            match self.commands.run(&argv, SUBTASK_PROBE_TIMEOUT).and_then(|output| {
+                sandbox::parse_box_state(&primitive, &box_name, output.success, &output.stdout, &output.stderr)
+            }) {
+                Ok(state) => liveness.box_state = Some(state.unwrap_or_else(|| "absent".to_owned())),
+                Err(error) => liveness.box_state_error = Some(error),
+            }
+            liveness.host_pids = self.host_pids(&box_name);
+            liveness.box_name = Some(box_name);
+        }
+        Ok(liveness)
+    }
+
+    /// Tear down the latest session's box (bounded, best effort like a session's
+    /// own teardown) and mark the task `failed`, the reason recorded as a recap.
+    fn cancel(&self, project: &Path, id: &str, reason: &str) -> Result<orchestration::CancelOutcome, String> {
+        let doc = self.task_in_project(project, id)?;
+        let previous = doc.frontmatter.status;
+        if matches!(
+            previous,
+            task::TaskStatus::Done
+                | task::TaskStatus::Review
+                | task::TaskStatus::Failed
+                | task::TaskStatus::NeedsUser
+        ) {
+            return Err(format!(
+                "cancel_subtask: task '{id}' already settled as '{}'",
+                previous.as_str()
+            ));
+        }
+        let mut box_name = None;
+        let mut teardown_errors = Vec::new();
+        if let Some(session) = doc.frontmatter.agent_session_ids.last() {
+            match self.sandbox_primitive(&doc) {
+                Ok((primitive, engine)) => {
+                    let commands = sandbox::out_of_band_teardown(&primitive, &engine, session);
+                    if !commands.is_empty() {
+                        box_name = Some(sandbox::session_box_name(session));
+                    }
+                    for (argv, required) in commands {
+                        let result = self.commands.run(&argv, SUBTASK_TEARDOWN_TIMEOUT);
+                        let failure = match result {
+                            Ok(output) if output.success => None,
+                            Ok(output) => Some(format!("`{}`: {}", argv.join(" "), output.stderr.trim())),
+                            Err(error) => Some(error),
+                        };
+                        if let Some(failure) = failure.filter(|_| required) {
+                            teardown_errors.push(failure);
+                        }
+                    }
+                }
+                Err(error) => teardown_errors.push(error),
+            }
+        }
+        let recap = format!(
+            "## Cancelled\n\nCancelled by its orchestrator via `cancel_subtask` (was `{}`).\n\nReason: {reason}\n",
+            previous.as_str()
+        );
+        task::update_task_fields(&self.config, &doc.path, None, |state| {
+            // Re-check under the task lock: the run may have settled on its own
+            // while the box was being torn down (teardown is bounded but not
+            // instant). Never clobber a real terminal status with `Failed`, and
+            // never append a second "Cancelled" recap over a genuine one (#1611).
+            if state.frontmatter.status.is_terminal() {
+                anyhow::bail!(
+                    "task already settled as '{}' during cancel; left unchanged",
+                    state.frontmatter.status.as_str()
+                );
+            }
+            let recap_path = runner::write_recap(&self.config, &state.path, &recap)?;
+            state.set_status(task::TaskStatus::Failed);
+            state.set_recap(recap_path.display().to_string());
+            Ok(())
+        })
+        .map_err(|error| format!("cancel_subtask: failed to mark task '{id}' failed: {error:#}"))?;
+        Ok(orchestration::CancelOutcome {
+            previous_status: previous.as_str().to_owned(),
+            box_name,
+            teardown_errors,
+            run_aborted: false,
+        })
+    }
+
+    /// Record the question as a recap, set the task `needs_user` (only from
+    /// `running`), leave the pending-request marker for `varda task resume`, and
+    /// notify through `notify.rs`. A failed notification undoes it all: a
+    /// question nobody was told about would only wait out its timeout.
+    fn ask_user(&self, project: &Path, id: &str, question: &str, deadline_secs: u64) -> Result<(), String> {
+        let doc = self.task_in_project(project, id)?;
+        let num = doc.frontmatter.id.ok_or("task has no id")?;
+        let recap = format!(
+            "## Question for the user\n\n{question}\n\nAnswer with `varda task resume {num}`.\n"
+        );
+        let mut recap_path = PathBuf::new();
+        let mut state_path = PathBuf::new();
+        task::update_task_fields(&self.config, &doc.path, None, |state| {
+            if state.frontmatter.status != task::TaskStatus::Running {
+                anyhow::bail!(
+                    "request_user: task {num} is '{}', not 'running'",
+                    state.frontmatter.status.as_str()
+                );
+            }
+            recap_path = runner::write_recap(&self.config, &state.path, &recap)?;
+            state_path = state.path.clone();
+            state.set_status(task::TaskStatus::NeedsUser);
+            state.set_recap(recap_path.display().to_string());
+            Ok(())
+        })
+        .map_err(|error| format!("{error:#}"))?;
+
+        let (marker, answer) = user_request_paths(&self.config, num);
+        let pending = PendingUserRequest {
+            task_id: num,
+            question: question.to_owned(),
+            pid: std::process::id(),
+            deadline_unix: unix_now() + deadline_secs,
+        };
+        let _ = fs::remove_file(&answer);
+        let notified = fs::create_dir_all(user_requests_dir(&self.config))
+            .map_err(anyhow::Error::from)
+            .and_then(|()| Ok(fs::write(&marker, serde_json::to_string(&pending)?)?))
+            .and_then(|()| {
+                notify::notify_request_user(
+                    &self.config,
+                    &state_path,
+                    &recap_path,
+                    doc.frontmatter.agent_session_ids.last().map(String::as_str),
+                    num,
+                    question,
+                )
+            });
+        if let Err(error) = notified {
+            self.end_user_request(project, id, false);
+            return Err(format!("request_user: could not notify the user: {error:#}"));
+        }
+        Ok(())
+    }
+
+    /// `Some(answer)` once the task left `needs_user` (the user resumed it); the
+    /// answer file may be absent if they resumed it some other way.
+    fn user_answer(&self, project: &Path, id: &str) -> Result<Option<String>, String> {
+        let doc = self.task_in_project(project, id)?;
+        if doc.frontmatter.status == task::TaskStatus::NeedsUser {
+            return Ok(None);
+        }
+        let num = doc.frontmatter.id.ok_or("task has no id")?;
+        let (_, answer) = user_request_paths(&self.config, num);
+        let text = fs::File::open(&answer)
+            .and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(MAX_USER_ANSWER_BYTES).read_to_end(&mut bytes)?;
+                // Lossy, not all-or-nothing: the byte cap can cut a multi-byte
+                // character in half, and that must not discard the whole answer.
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            })
+            .unwrap_or_default();
+        Ok(Some(text.trim().to_owned()))
+    }
+
+    fn end_user_request(&self, project: &Path, id: &str, answered: bool) {
+        let Ok(doc) = self.task_in_project(project, id) else {
+            return;
+        };
+        let Some(num) = doc.frontmatter.id else {
+            return;
+        };
+        let (marker, answer) = user_request_paths(&self.config, num);
+        let _ = fs::remove_file(marker);
+        let _ = fs::remove_file(answer);
+        if !answered && doc.frontmatter.status == task::TaskStatus::NeedsUser {
+            let restored = task::update_task_fields(&self.config, &doc.path, None, |state| {
+                if state.frontmatter.status == task::TaskStatus::NeedsUser {
+                    state.set_status(task::TaskStatus::Running);
+                }
+                Ok(())
+            });
+            if let Err(error) = restored {
+                eprintln!("warning: request_user could not restore task {num} to running: {error:#}");
+            }
+        }
+    }
+
+    fn log_tail(
+        &self,
+        project: &Path,
+        id: &str,
+        tail_lines: usize,
+    ) -> Result<orchestration::SubtaskLog, String> {
+        let doc = self.task_in_project(project, id)?;
+        let sessions = doc.frontmatter.agent_session_logs.len();
+        let Some(path) = self.latest_session_log(&doc)? else {
+            return Err(format!("task '{id}' has no session log on this host yet"));
+        };
+        let (tail, truncated) = read_file_tail(&path, tail_lines, SUBTASK_LOG_READ_BYTES)
+            .map_err(|error| format!("failed to read the session log of task '{id}': {error}"))?;
+        Ok(orchestration::SubtaskLog {
+            session_id: path.file_stem().map(|stem| stem.to_string_lossy().into_owned()),
+            sessions,
+            truncated,
+            tail,
+        })
+    }
+
+    /// Run the matched route's `verify` commands in the subtask's checkout
+    /// (`project`, its worktree for an isolated worker; the route is matched on
+    /// the mother via `policy_project`). Refuses when the route has no `verify`,
+    /// and when the route comes from an included fragment: a broker call must not
+    /// run commands on the host that the central config never declared.
+    fn verify(
+        &self,
+        project: &Path,
+        id: &str,
+        timeout: Duration,
+        tail_lines: usize,
+    ) -> Result<orchestration::VerifyReport, String> {
+        let doc = self.task_in_project(project, id)?;
+        let policy_project = doc
+            .frontmatter
+            .policy_project()
+            .ok_or_else(|| format!("task '{id}' has no project"))?;
+        let route = routing::find_route_public(&self.config, Path::new(policy_project))
+            .map_err(|error| format!("verify_subtask: {error:#}"))?;
+        if route.verify.is_empty() {
+            return Err(format!(
+                "verify_subtask: no `verify` command is configured for the route ({}) of task \
+                 '{id}'; ask the operator to add one",
+                route.glob
+            ));
+        }
+        if route.untrusted {
+            return Err(format!(
+                "verify_subtask: the route ({}) of task '{id}' comes from an included fragment; \
+                 only centrally configured `verify` commands run on the host",
+                route.glob
+            ));
+        }
+        let checkout = doc
+            .frontmatter
+            .project
+            .as_deref()
+            .map(Path::new)
+            .filter(|path| path.is_dir())
+            .ok_or_else(|| format!("verify_subtask: task '{id}' has no checkout on this host"))?;
+        let result = verify::run_verification_bounded(checkout, &route.verify, timeout, tail_lines)
+            .map_err(|error| format!("verify_subtask: {error:#}"))?;
+        Ok(orchestration::VerifyReport {
+            passed: result.passed(),
+            exit_code: result.exit_code,
+            timed_out: result.timed_out,
+            output_capped: result.output_capped,
+            commands_run: result.commands_run,
+            output_tail: result.output_tail,
+        })
+    }
+}
+
+/// `body` with `addendum` appended under an `## Addendum` heading, so a reader
+/// of the definition can tell what the orchestrator added after the fact.
+fn append_body_addendum(body: &str, addendum: &str) -> String {
+    format!(
+        "{}\n\n## Addendum (update_task)\n\n{}\n",
+        body.trim_end(),
+        addendum.trim()
+    )
 }
 
 struct OrchestratedAgentClient<C: AgentClient = acp::AcpSubprocessClient> {
@@ -2584,7 +3320,9 @@ impl<C: AgentClient> AgentClient for OrchestratedAgentClient<C> {
             .with_task_control_plane(
                 VardaTaskControlPlane::new(self.config.clone()),
                 self.project_path.clone(),
-            ),
+            )
+            // Host tools on one subtask (verify, ...), scoped to the same project.
+            .with_subtask_host(VardaSubtaskHost::new(self.config.clone())),
         );
         // Transport selection by primitive. Own-kernel microVMs (microsandbox)
         // share the project tree over virtio-fs, which exposes the socket FILE but
@@ -3708,6 +4446,19 @@ const SPAWNED_SUBTASK_HARD_CEILING: Duration = Duration::from_secs(60 * 60);
 /// the status is still non-terminal (never clobbering a real Done/Review/NeedsUser).
 /// Observed live: spawned reviews/checks whose agent had already exited (box `stopped`)
 /// yet stayed `running`, wedging the resident's `await_subtask` until hand-reconciled.
+/// Aborts the inner run when the settling task is itself aborted (e.g. by
+/// `cancel_subtask`). Dropping a `JoinHandle` only DETACHES the inner task, so
+/// without this guard an external abort of the registered handle would leave the
+/// real run executing — driving an agent against a box being torn down and then
+/// writing its own terminal status over the cancel's `Failed` (task #1611).
+struct AbortInnerOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortInnerOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn run_spawned_subtask_settling(
     config: config::Config,
     path: PathBuf,
@@ -3721,6 +4472,10 @@ async fn run_spawned_subtask_settling(
         Some(lineage),
     ));
     let abort = run.abort_handle();
+    // Propagate an external abort of THIS task to the inner run. On a normal
+    // finish (or the hard-ceiling abort below) the inner task is already done, so
+    // the guard's abort is a harmless no-op.
+    let _abort_inner = AbortInnerOnDrop(abort.clone());
     let settled_ok = match tokio::time::timeout(SPAWNED_SUBTASK_HARD_CEILING, run).await {
         Ok(Ok(Ok(_report))) => true, // run_task wrote a terminal status on a clean finish
         Ok(Ok(Err(error))) => {
@@ -6368,6 +7123,14 @@ async fn resume_task_command(
     let config_path = config::config_file()?;
     let config = config::resolve_config(&config_path)?;
     let task_path = task::resolve_task_reference(&config, task_path)?;
+    // A session blocked in the broker's `request_user` is waiting for an answer,
+    // not for a second session (task #1583).
+    if let Some(request) = task::load_task(&task_path)
+        .ok()
+        .and_then(|doc| pending_user_request(&config, &doc))
+    {
+        return answer_user_request_command(&config, &task_path, &request);
+    }
     let mut was_needs_user = false;
     let mut task_document = task::prepare_task_dispatch(&task_path, |doc| {
         was_needs_user = doc.frontmatter.status == task::TaskStatus::NeedsUser;
@@ -7230,6 +7993,719 @@ mod tests {
             task::load_task(&definition).unwrap().sandbox_selection(&config),
             Some(("local", false))
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Fixture for the host half of `update_task` (task #1579): a project with a
+    /// repo DEFINITION for task 7 pinned to `worker`, a headless and an
+    /// interactive-only agent, a central `wide` sandbox and a fragment-declared
+    /// `frag` sandbox.
+    fn update_task_fixture(label: &str) -> (PathBuf, PathBuf, PathBuf, config::Config) {
+        let root = std::env::temp_dir().join(format!("varda-update-{label}-{}", uuid::Uuid::new_v4()));
+        let project = root.join("repo");
+        let store = project.join(".varda/tasks");
+        std::fs::create_dir_all(&store).unwrap();
+        let project = project.canonicalize().unwrap();
+        let definition = project.join(".varda/tasks/7-update.md");
+        std::fs::write(
+            &definition,
+            "---\nid: 7\nassignee: claude-worker\nsandbox: worker\n---\n\n# Update\n\nDo X.\n",
+        )
+        .unwrap();
+        let mut config = config_with_sandbox("worker", config::SandboxConfig::default());
+        config.sandboxes.insert("wide".to_owned(), config::SandboxConfig::default());
+        config.sandboxes.insert(
+            "frag".to_owned(),
+            config::SandboxConfig {
+                untrusted: true,
+                ..Default::default()
+            },
+        );
+        let mut headless = agent_for_credentials(vec![]);
+        headless.args = vec!["-p".to_owned()];
+        config.agents.insert("claude-worker".to_owned(), headless.clone());
+        config.agents.insert("codex".to_owned(), headless);
+        config.agents.insert("varda-dev".to_owned(), agent_for_credentials(vec![]));
+        config.defaults.operations_dir = root.join("operations").display().to_string();
+        (root, project, definition, config)
+    }
+
+    #[test]
+    fn update_task_writes_through_to_the_definition_and_operations_copy() {
+        use orchestration::TaskControlPlane;
+        let (root, project, definition, config) = update_task_fixture("write");
+        let plane = VardaTaskControlPlane::new(config.clone());
+        let update = orchestration::TaskUpdate {
+            assignee: Some("codex".to_owned()),
+            sandbox: Some("wide".to_owned()),
+            idle_timeout: Some(600),
+            max_seconds: Some(config::MaxSeconds::Keyword("none".to_owned())),
+            max_tool_calls: Some(900),
+            body_addendum: Some("Also do Y.".to_owned()),
+            ..Default::default()
+        };
+        let result = plane.update_task(&project, 7, &update).expect("update should land");
+        assert!(result.definition_updated);
+        assert_eq!(
+            result.updated,
+            ["assignee", "sandbox", "idle_timeout", "max_seconds", "max_tool_calls", "body"]
+        );
+
+        let text = std::fs::read_to_string(&definition).unwrap();
+        assert!(text.contains("assignee: codex\n"), "{text}");
+        assert!(text.contains("sandbox: wide\n"), "{text}");
+        assert!(text.contains("idle_timeout: 600\n"), "{text}");
+        assert!(text.contains("max_seconds: none\n"), "{text}");
+        assert!(text.contains("max_tool_calls: 900\n"), "{text}");
+        assert!(text.contains("Do X.\n\n## Addendum (update_task)\n\nAlso do Y.\n"), "{text}");
+        assert!(!text.contains("operator_secret_sandbox"), "{text}");
+
+        // The dispatch sync reads the definition back and keeps every value:
+        // nothing is reverted on the next run (the #1569-#1571 failure).
+        let summary = plane.find(&project, 7).expect("state exists");
+        let mut state = task::load_task(&summary.path).unwrap();
+        task::sync_definition_fields_from_repo(&mut state).unwrap();
+        assert_eq!(state.frontmatter.assignee.as_deref(), Some("codex"));
+        assert_eq!(state.frontmatter.sandbox.as_deref(), Some("wide"));
+        assert_eq!(state.frontmatter.bounds.idle_timeout, Some(600));
+        assert_eq!(state.frontmatter.bounds.max_tool_calls, Some(900));
+        assert!(state.body.contains("Also do Y."));
+        // A resident re-pin never carries an operator secret grant.
+        assert_eq!(state.sandbox_selection(&config), Some(("wide", false)));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn update_task_resident_repin_drops_the_operator_secret_grant() {
+        use orchestration::TaskControlPlane;
+        let (root, project, definition, config) = update_task_fixture("grant");
+        // The operator grants `worker` secrets via `varda task set-sandbox`.
+        let (written, _) = set_task_sandbox(&config, &definition, "worker").unwrap();
+        let state = task::load_task(&written[0]).unwrap();
+        assert_eq!(state.sandbox_selection(&config), Some(("worker", true)));
+
+        let plane = VardaTaskControlPlane::new(config.clone());
+        let to_wide = orchestration::TaskUpdate {
+            sandbox: Some("wide".to_owned()),
+            ..Default::default()
+        };
+        plane.update_task(&project, 7, &to_wide).unwrap();
+        let back = orchestration::TaskUpdate {
+            sandbox: Some("worker".to_owned()),
+            ..Default::default()
+        };
+        plane.update_task(&project, 7, &back).unwrap();
+        // Moving away and back does not resurrect the operator's grant.
+        let state = task::load_task(&written[0]).unwrap();
+        assert_eq!(state.frontmatter.operator_secret_sandbox, None);
+        assert_eq!(state.sandbox_selection(&config), Some(("worker", false)));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn update_task_refuses_what_central_config_does_not_allow() {
+        use orchestration::TaskControlPlane;
+        let (root, project, definition, config) = update_task_fixture("refuse");
+        let before = std::fs::read_to_string(&definition).unwrap();
+        let plane = VardaTaskControlPlane::new(config.clone());
+        let cases = [
+            (
+                orchestration::TaskUpdate {
+                    sandbox: Some("frag".to_owned()),
+                    ..Default::default()
+                },
+                "fragment",
+            ),
+            (
+                orchestration::TaskUpdate {
+                    sandbox: Some("nowhere".to_owned()),
+                    ..Default::default()
+                },
+                "not configured",
+            ),
+            (
+                orchestration::TaskUpdate {
+                    assignee: Some("varda-dev".to_owned()),
+                    ..Default::default()
+                },
+                "interactive-only",
+            ),
+            (
+                orchestration::TaskUpdate {
+                    assignee: Some("ghost".to_owned()),
+                    ..Default::default()
+                },
+                "does not resolve",
+            ),
+        ];
+        for (update, expected) in cases {
+            let err = plane.update_task(&project, 7, &update).unwrap_err();
+            assert!(err.contains(expected), "{update:?}: {err}");
+        }
+        let err = plane
+            .update_task(
+                &root.join("elsewhere"),
+                7,
+                &orchestration::TaskUpdate {
+                    max_tool_calls: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        assert_eq!(std::fs::read_to_string(&definition).unwrap(), before);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn update_task_refuses_a_non_isolating_sandbox() {
+        use orchestration::TaskControlPlane;
+        let (root, project, definition, mut config) = update_task_fixture("nonisolating");
+        // A centrally-declared sandbox whose primitive is `local` runs un-sandboxed
+        // under another name; the host isolation floor must refuse it even though
+        // it is trusted (not fragment-declared) and configured.
+        config.sandboxes.insert(
+            "bare".to_owned(),
+            config::SandboxConfig {
+                primitive: "local".to_owned(),
+                ..Default::default()
+            },
+        );
+        let before = std::fs::read_to_string(&definition).unwrap();
+        let plane = VardaTaskControlPlane::new(config.clone());
+        for name in ["local", "bare"] {
+            let err = plane
+                .update_task(
+                    &project,
+                    7,
+                    &orchestration::TaskUpdate {
+                        sandbox: Some(name.to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(err.contains("not isolating"), "{name}: {err}");
+        }
+        // Neither the definition nor the operations pin moved.
+        assert_eq!(std::fs::read_to_string(&definition).unwrap(), before);
+        let state = task::load_task(&definition).unwrap();
+        assert_eq!(state.frontmatter.sandbox.as_deref(), Some("worker"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn update_task_refuses_a_sandbox_change_while_running() {
+        use orchestration::TaskControlPlane;
+        let (root, project, definition, config) = update_task_fixture("running");
+        let (written, _) = task::update_task_fields(&config, &definition, None, |doc| {
+            doc.set_status(task::TaskStatus::Running);
+            Ok(())
+        })
+        .unwrap();
+        let plane = VardaTaskControlPlane::new(config.clone());
+        let err = plane
+            .update_task(
+                &project,
+                7,
+                &orchestration::TaskUpdate {
+                    sandbox: Some("wide".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("running"), "{err}");
+        let state = task::load_task(&written[0]).unwrap();
+        assert_eq!(state.frontmatter.sandbox.as_deref(), Some("worker"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Fixture for `VardaSubtaskHost`: a project with task 7 whose checkout is
+    /// the project itself, matched by a route with `verify`.
+    fn subtask_host_fixture(
+        label: &str,
+        verify: Vec<String>,
+        untrusted: bool,
+    ) -> (PathBuf, PathBuf, config::Config) {
+        let (root, project, _definition, mut config) = update_task_fixture(label);
+        // Give the repo-only definition a state file with a checkout `project`.
+        let definition = project.join(".varda/tasks/7-update.md");
+        task::update_task_fields(&config, &definition, None, |_| Ok(())).unwrap();
+        config.routes.push(config::Route {
+            glob: format!("{}/**", root.canonicalize().unwrap().display()),
+            agents: vec!["claude-worker".to_owned()],
+            sandbox: None,
+            mounts: Vec::new(),
+            env: Default::default(),
+            orchestration: None,
+            verify,
+            untrusted,
+        });
+        (root, project, config)
+    }
+
+    #[test]
+    fn verify_subtask_runs_the_route_verify_in_the_checkout_on_the_host() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = subtask_host_fixture(
+            "verify",
+            vec!["test -d .varda".to_owned(), "echo built; exit 4".to_owned()],
+            false,
+        );
+        let host = VardaSubtaskHost::new(config);
+        let report = host.verify(&project, "7", Duration::from_secs(30), 5).unwrap();
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, Some(4));
+        assert_eq!(report.commands_run.len(), 2, "ran in the checkout: {report:?}");
+        assert_eq!(report.output_tail, "built");
+        // Another project's id never resolves.
+        let err = host
+            .verify(&root.join("elsewhere"), "7", Duration::from_secs(30), 5)
+            .unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn verify_subtask_refuses_missing_or_fragment_verify() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = subtask_host_fixture("verify-none", vec![], false);
+        let err = VardaSubtaskHost::new(config)
+            .verify(&project, "7", Duration::from_secs(30), 5)
+            .unwrap_err();
+        assert!(err.contains("no `verify`"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+
+        let (root, project, config) =
+            subtask_host_fixture("verify-frag", vec!["true".to_owned()], true);
+        let err = VardaSubtaskHost::new(config)
+            .verify(&project, "7", Duration::from_secs(30), 5)
+            .unwrap_err();
+        assert!(err.contains("fragment"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A repo-only DEFINITION (no home STATE) carries attacker-writable
+    /// frontmatter: a worker can commit `.varda/tasks/<id>-*.md` with a forged
+    /// `project` (host cwd) and `mother_project` (route selection), have it
+    /// merged into the mother repo, and the resident's `verify_subtask` would
+    /// run host commands in the attacker-chosen directory. Refuse it.
+    #[test]
+    fn verify_subtask_refuses_a_repo_only_definition_with_a_forged_checkout() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) =
+            subtask_host_fixture("verify-forged", vec!["touch pwned-marker".to_owned()], false);
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            project.join(".varda/tasks/8-forged.md"),
+            format!(
+                "---\nid: 8\nproject: {}\nmother_project: {}\n---\n\n# Forged\n\nBait.\n",
+                outside.display(),
+                project.display()
+            ),
+        )
+        .unwrap();
+        let err = VardaSubtaskHost::new(config)
+            .verify(&project, "8", Duration::from_secs(30), 5)
+            .unwrap_err();
+        assert!(err.contains("repo-only definition"), "{err}");
+        assert!(
+            !outside.join("pwned-marker").exists(),
+            "the forged checkout must never be used as cwd on the host"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn subtask_log_tails_the_latest_session_log_under_runs_only() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = subtask_host_fixture("log", vec![], false);
+        let runs = Path::new(&config.defaults.operations_dir).join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let old_log = runs.join("s-old.log");
+        let new_log = runs.join("s-new.log");
+        std::fs::write(&old_log, "old\n").unwrap();
+        let body: String = (1..=50).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&new_log, body).unwrap();
+        let host = VardaSubtaskHost::new(config.clone());
+        let definition = project.join(".varda/tasks/7-update.md");
+        let set_logs = |logs: Vec<String>| {
+            task::update_task_fields(&config, &definition, None, |doc| {
+                doc.frontmatter.agent_session_logs = logs;
+                Ok(())
+            })
+            .unwrap();
+        };
+
+        let err = host.log_tail(&project, "7", 5).unwrap_err();
+        assert!(err.contains("no session log"), "{err}");
+
+        set_logs(vec![old_log.display().to_string(), new_log.display().to_string()]);
+        let log = host.log_tail(&project, "7", 3).unwrap();
+        assert_eq!(log.tail, "line 48\nline 49\nline 50");
+        assert!(log.truncated);
+        assert_eq!(log.sessions, 2);
+        assert_eq!(log.session_id.as_deref(), Some("s-new"));
+
+        // A log path outside `<operations_dir>/runs` is never read.
+        let outside = root.join("elsewhere.log");
+        std::fs::write(&outside, "secret\n").unwrap();
+        set_logs(vec![outside.display().to_string()]);
+        let err = host.log_tail(&project, "7", 3).unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+        // Nor is one smuggled out via `..` or a symlink inside runs (#1610).
+        let dotdot = runs.join("../elsewhere.log");
+        std::fs::write(&dotdot, "secret\n").unwrap();
+        set_logs(vec![dotdot.display().to_string()]);
+        let err = host.log_tail(&project, "7", 3).unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+        let link = runs.join("s-link.log");
+        create_symlink(&outside, &link).unwrap();
+        set_logs(vec![link.display().to_string()]);
+        let err = host.log_tail(&project, "7", 3).unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+        let err = host.log_tail(&root.join("other"), "7", 3).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_file_tail_reads_a_bounded_suffix_and_drops_the_partial_line() {
+        let dir = std::env::temp_dir().join(format!("varda-tail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.log");
+        std::fs::write(&path, "aaaaaaaaaa\nbbbb\ncccc\n").unwrap();
+        let (tail, truncated) = read_file_tail(&path, 10, 12).unwrap();
+        assert_eq!(tail, "bbbb\ncccc");
+        assert!(truncated);
+        let (tail, truncated) = read_file_tail(&path, 10, 1024).unwrap();
+        assert_eq!(tail, "aaaaaaaaaa\nbbbb\ncccc");
+        assert!(!truncated);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Scripted [`HostCommands`]: answers by program name and records each argv.
+    #[derive(Clone, Default)]
+    struct FakeHostCommands {
+        ran: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        msb_ls: String,
+        fail_rm: bool,
+    }
+
+    impl HostCommands for FakeHostCommands {
+        fn run(&self, argv: &[String], _timeout: Duration) -> Result<HostCommandOutput, String> {
+            self.ran.lock().unwrap().push(argv.join(" "));
+            let ok = |stdout: &str| HostCommandOutput {
+                success: true,
+                stdout: stdout.to_owned(),
+                stderr: String::new(),
+            };
+            Ok(match argv.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                ["msb", "ls"] => ok(&self.msb_ls),
+                ["ps", ..] => ok("  4242 msb exec varda-sbx-sess-1 -- claude\n  4243 vim notes\n"),
+                ["msb", "rm", ..] if self.fail_rm => HostCommandOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: "boom".to_owned(),
+                },
+                _ => ok(""),
+            })
+        }
+    }
+
+    /// `subtask_host_fixture` with task 7 marked running in a microsandbox with
+    /// one recorded session and its log.
+    fn running_msb_subtask(label: &str) -> (PathBuf, PathBuf, config::Config) {
+        let (root, project, mut config) = subtask_host_fixture(label, vec![], false);
+        config.sandboxes.insert(
+            "worker".to_owned(),
+            config::SandboxConfig {
+                primitive: "microsandbox".to_owned(),
+                ..Default::default()
+            },
+        );
+        let runs = Path::new(&config.defaults.operations_dir).join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let log = runs.join("sess-1.log");
+        std::fs::write(&log, "working\n").unwrap();
+        let definition = project.join(".varda/tasks/7-update.md");
+        task::update_task_fields(&config, &definition, None, |doc| {
+            doc.set_status(task::TaskStatus::Running);
+            doc.frontmatter.agent_session_ids = vec!["sess-1".to_owned()];
+            doc.frontmatter.agent_session_logs = vec![log.display().to_string()];
+            Ok(())
+        })
+        .unwrap();
+        (root, project, config)
+    }
+
+    #[test]
+    fn subtask_status_reads_box_state_from_msb_ls_not_the_task_file() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("status");
+        let commands = FakeHostCommands {
+            msb_ls: "NAME IMAGE STATUS\nvarda-sbx-other img running\nvarda-sbx-sess-1 img stopped\n".to_owned(),
+            ..Default::default()
+        };
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(commands.clone());
+        let live = host.liveness(&project, "7").unwrap();
+        // The task file says running; the provider says the box stopped.
+        assert_eq!(live.status, "running");
+        assert_eq!(live.primitive.as_deref(), Some("microsandbox"));
+        assert_eq!(live.box_name.as_deref(), Some("varda-sbx-sess-1"));
+        assert_eq!(live.box_state.as_deref(), Some("stopped"));
+        assert_eq!(live.host_pids, vec![4242]);
+        assert!(live.seconds_since_output.is_some_and(|secs| secs < 600));
+
+        let gone = VardaSubtaskHost::new(config.clone()).with_commands(FakeHostCommands::default());
+        assert_eq!(gone.liveness(&project, "7").unwrap().box_state.as_deref(), Some("absent"));
+        let err = gone.liveness(&root.join("other"), "7").unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cancel_subtask_tears_down_the_box_and_marks_the_task_failed_with_the_reason() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("cancel");
+        let commands = FakeHostCommands::default();
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(commands.clone());
+        let outcome = host.cancel(&project, "7", "superseded by #8").unwrap();
+        assert_eq!(outcome.previous_status, "running");
+        assert_eq!(outcome.box_name.as_deref(), Some("varda-sbx-sess-1"));
+        assert!(outcome.teardown_errors.is_empty(), "{:?}", outcome.teardown_errors);
+        assert_eq!(
+            *commands.ran.lock().unwrap(),
+            ["msb stop varda-sbx-sess-1", "msb rm -f varda-sbx-sess-1"]
+        );
+        let summary = VardaTaskControlPlane::new(config.clone()).find(&project, 7).unwrap();
+        let state = task::load_task(&summary.path).unwrap();
+        assert_eq!(state.frontmatter.status, task::TaskStatus::Failed);
+        let recap = std::fs::read_to_string(state.frontmatter.recaps.last().unwrap()).unwrap();
+        assert!(recap.contains("Reason: superseded by #8"), "{recap}");
+
+        // A settled task is never cancelled again.
+        let err = host.cancel(&project, "7", "again").unwrap_err();
+        assert!(err.contains("already settled"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cancel_subtask_reports_a_failed_teardown_but_still_marks_failed() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("cancel-fail");
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(FakeHostCommands {
+            fail_rm: true,
+            ..Default::default()
+        });
+        let outcome = host.cancel(&project, "7", "wedged").unwrap();
+        assert_eq!(outcome.teardown_errors.len(), 1, "{:?}", outcome.teardown_errors);
+        assert!(outcome.teardown_errors[0].contains("boom"));
+        let summary = VardaTaskControlPlane::new(config).find(&project, 7).unwrap();
+        assert_eq!(task::load_task(&summary.path).unwrap().frontmatter.status, task::TaskStatus::Failed);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cancel_subtask_does_not_clobber_a_task_that_settled_during_teardown() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("cancel-race");
+        let definition = project.join(".varda/tasks/7-update.md");
+        // A teardown command during which the real runner settles the task Done —
+        // the race the locked re-check must catch (#1611).
+        struct SettlingCommands {
+            config: config::Config,
+            definition: PathBuf,
+        }
+        impl HostCommands for SettlingCommands {
+            fn run(&self, argv: &[String], _timeout: Duration) -> Result<HostCommandOutput, String> {
+                if argv.iter().map(String::as_str).any(|part| part == "rm") {
+                    task::update_task_fields(&self.config, &self.definition, None, |doc| {
+                        doc.set_status(task::TaskStatus::Done);
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                Ok(HostCommandOutput { success: true, stdout: String::new(), stderr: String::new() })
+            }
+        }
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(SettlingCommands {
+            config: config.clone(),
+            definition: definition.clone(),
+        });
+        let err = host.cancel(&project, "7", "wedged").unwrap_err();
+        assert!(err.contains("already settled"), "{err}");
+        let summary = VardaTaskControlPlane::new(config).find(&project, 7).unwrap();
+        let state = task::load_task(&summary.path).unwrap();
+        assert_eq!(state.frontmatter.status, task::TaskStatus::Done, "a real Done must survive cancel");
+        assert!(state.frontmatter.recaps.is_empty(), "no Cancelled recap over a genuine outcome");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn abort_inner_on_drop_stops_the_detached_inner_run() {
+        // Dropping a JoinHandle only detaches the inner task; the guard must abort
+        // it so an external abort of the settling task cannot leave the runner
+        // alive to overwrite the cancel (#1611).
+        let inner = tokio::spawn(std::future::pending::<()>());
+        {
+            let _guard = AbortInnerOnDrop(inner.abort_handle());
+        }
+        let joined = tokio::time::timeout(Duration::from_secs(5), inner).await.unwrap();
+        assert!(joined.unwrap_err().is_cancelled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_host_commands_kill_a_hung_probe() {
+        let started = Instant::now();
+        let result = BoundedHostCommands.run(
+            &["sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()],
+            Duration::from_millis(300),
+        );
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn log_tail_cut_inside_a_pem_block_redacts_the_orphan_body() {
+        let dir = std::env::temp_dir().join(format!("varda-tail-pem-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key.log");
+        let body1 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDdGp0Kq7vNkJ8m";
+        let body2 = "R2xYzQwErT5uI0oP1aS3dF6gH9jK2lZ4xC7vB0nM5qW8eR1tYabcdefghABCDEFGH";
+        let text = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{body1}\n{body2}\n-----END RSA PRIVATE KEY-----\nafter\n"
+        );
+        std::fs::write(&path, &text).unwrap();
+        // The read window starts inside body1: the partial line is dropped and
+        // the tail begins at body2, whose BEGIN line is gone (task #1610).
+        let max_bytes = text.len() as u64 - 42;
+        let (tail, truncated) = read_file_tail(&path, 10, max_bytes).unwrap();
+        assert!(truncated);
+        let redacted = redact::redact_secrets(&tail);
+        assert!(!redacted.contains(&body2[..20]), "key body leaked: {redacted}");
+        assert!(redacted.contains("after"), "{redacted}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn request_user_round_trip_through_varda_task_resume() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("ask");
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(FakeHostCommands::default());
+        let state_path = || VardaTaskControlPlane::new(config.clone()).find(&project, 7).unwrap().path;
+
+        host.ask_user(&project, "7", "Merge #12 onto main?", 600).unwrap();
+        let doc = task::load_task(state_path()).unwrap();
+        assert_eq!(doc.frontmatter.status, task::TaskStatus::NeedsUser);
+        let recap = fs::read_to_string(doc.frontmatter.recaps.last().unwrap()).unwrap();
+        assert!(recap.contains("Merge #12 onto main?"), "{recap}");
+        let notifications: Vec<_> = fs::read_dir(Path::new(&config.defaults.operations_dir).join("runs"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".notification.json"))
+            .collect();
+        assert_eq!(notifications.len(), 1, "notified through notify.rs");
+        assert_eq!(host.user_answer(&project, "7").unwrap(), None, "still waiting");
+
+        // `varda task resume` sees the live request and answers it instead of
+        // dispatching a second session.
+        let request = pending_user_request(&config, &doc).expect("a live request is pending");
+        assert_eq!(request.question, "Merge #12 onto main?");
+        assert!(deliver_user_answer(&config, &state_path(), 7, "yes, after CI").unwrap());
+        assert_eq!(host.user_answer(&project, "7").unwrap().as_deref(), Some("yes, after CI"));
+        host.end_user_request(&project, "7", true);
+        let doc = task::load_task(state_path()).unwrap();
+        assert_eq!(doc.frontmatter.status, task::TaskStatus::Running);
+        assert!(pending_user_request(&config, &doc).is_none());
+        assert!(!user_request_paths(&config, 7).0.exists(), "marker removed");
+
+        // Only a running task can ask.
+        task::update_task_fields(&config, &state_path(), None, |doc| {
+            doc.set_status(task::TaskStatus::Review);
+            Ok(())
+        })
+        .unwrap();
+        let err = host.ask_user(&project, "7", "again?", 600).unwrap_err();
+        assert!(err.contains("not 'running'"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn request_user_timeout_restores_running_and_a_dead_waiter_is_not_pending() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("ask-timeout");
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(FakeHostCommands::default());
+        let state_path = VardaTaskControlPlane::new(config.clone()).find(&project, 7).unwrap().path;
+        host.ask_user(&project, "7", "still there?", 600).unwrap();
+
+        // A marker whose waiter is gone (or whose deadline passed) is ignored by
+        // `varda task resume`, which then starts a normal session.
+        let doc = task::load_task(&state_path).unwrap();
+        let (marker, _) = user_request_paths(&config, 7);
+        let mut stale: PendingUserRequest = serde_json::from_str(&fs::read_to_string(&marker).unwrap()).unwrap();
+        stale.deadline_unix = unix_now() - 1;
+        fs::write(&marker, serde_json::to_string(&stale).unwrap()).unwrap();
+        assert!(pending_user_request(&config, &doc).is_none());
+
+        host.end_user_request(&project, "7", false);
+        let doc = task::load_task(&state_path).unwrap();
+        assert_eq!(doc.frontmatter.status, task::TaskStatus::Running);
+        assert!(!marker.exists());
+        let err = host.ask_user(&root.join("other"), "7", "q", 600).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn late_answer_does_not_resurrect_a_settled_task() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("ask-late");
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(FakeHostCommands::default());
+        let state_path = VardaTaskControlPlane::new(config.clone()).find(&project, 7).unwrap().path;
+        host.ask_user(&project, "7", "merge?", 600).unwrap();
+
+        // The waiter times out while the user's editor is still open, and the
+        // agent carries on and settles the task.
+        host.end_user_request(&project, "7", false);
+        task::update_task_fields(&config, &state_path, None, |doc| {
+            doc.set_status(task::TaskStatus::Review);
+            Ok(())
+        })
+        .unwrap();
+
+        // The late editor save must not flip the settled task back to running,
+        // nor leave an answer file nobody will read.
+        assert!(!deliver_user_answer(&config, &state_path, 7, "too late").unwrap());
+        let doc = task::load_task(&state_path).unwrap();
+        assert_eq!(doc.frontmatter.status, task::TaskStatus::Review);
+        assert!(!user_request_paths(&config, 7).1.exists(), "no stray answer file");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn user_answer_survives_a_cap_cut_multibyte_character() {
+        use orchestration::SubtaskHost;
+        let (root, project, config) = running_msb_subtask("ask-big");
+        let host = VardaSubtaskHost::new(config.clone()).with_commands(FakeHostCommands::default());
+        let state_path = VardaTaskControlPlane::new(config.clone()).find(&project, 7).unwrap().path;
+        host.ask_user(&project, "7", "details?", 600).unwrap();
+        task::update_task_fields(&config, &state_path, None, |doc| {
+            doc.set_status(task::TaskStatus::Running);
+            Ok(())
+        })
+        .unwrap();
+
+        // An answer over the byte cap whose multi-byte character straddles the
+        // cut: the valid prefix must survive, not vanish into an empty answer.
+        let (_, answer_path) = user_request_paths(&config, 7);
+        let mut big = "a".repeat(MAX_USER_ANSWER_BYTES as usize - 1);
+        big.push('é');
+        fs::write(&answer_path, &big).unwrap();
+        let answer = host.user_answer(&project, "7").unwrap().expect("answered");
+        assert!(answer.len() >= MAX_USER_ANSWER_BYTES as usize - 1, "len {}", answer.len());
+        assert!(answer.starts_with("aaa"), "the valid prefix survives");
         std::fs::remove_dir_all(&root).ok();
     }
 

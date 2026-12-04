@@ -66,6 +66,56 @@ pub fn notify_user_interaction(
     Ok(path)
 }
 
+/// Notify the user that a running task is asking them a question (task #1583,
+/// the broker's `request_user`). Same backend as an interactive agent's blocked
+/// notification (#1592): a record under `operations/runs`, the desktop alert,
+/// and the configured `notify.command`, each delivery bounded. The broker
+/// supplies the question and session context directly; the question is
+/// sanitized like an outbox message. Blocks until delivery finishes, so call it
+/// from a blocking thread (the broker runs on `spawn_blocking`), never from an
+/// async worker.
+pub fn notify_request_user(
+    config: &Config,
+    task_path: &Path,
+    recap_path: &Path,
+    session_id: Option<&str>,
+    task_id: u64,
+    question: &str,
+) -> Result<PathBuf> {
+    let question = sanitize_message(question);
+    let record = NotificationRecord {
+        kind: NotificationKind::NeedsUser,
+        task_path: task_path.display().to_string(),
+        recap_path: recap_path.display().to_string(),
+        session_id: session_id.map(str::to_owned),
+        signal: NotificationSignal {
+            title: format!("Varda task {task_id} asks you"),
+            body: format!("{question} (answer: varda task resume {task_id})"),
+        },
+        message: question,
+    };
+    let path = write_notification(config, &record)?;
+    let delivery = deliver_interactive(config, &record);
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(delivery),
+        Err(_) => match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime.block_on(delivery),
+            Err(error) => eprintln!("failed to deliver notification: {error}"),
+        },
+    }
+    Ok(path)
+}
+
+/// Control characters dropped, capped at [`MAX_CHARS`], trimmed.
+fn sanitize_message(text: &str) -> String {
+    let message: String = text
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_CHARS)
+        .collect();
+    message.trim().to_owned()
+}
+
 pub const OUTBOX_ENV: &str = "VARDA_NOTIFY_OUTBOX";
 const OUTBOX_DIR: &str = ".varda-notify";
 const MAX_BYTES: u64 = 4096;
@@ -270,14 +320,8 @@ impl Outbox {
         if bytes.len() as u64 > MAX_BYTES {
             return None;
         }
-        let message: String = std::str::from_utf8(&bytes)
-            .ok()?
-            .chars()
-            .filter(|character| !character.is_control())
-            .take(MAX_CHARS)
-            .collect();
-        let message = message.trim();
-        (!message.is_empty()).then(|| message.to_owned())
+        let message = sanitize_message(std::str::from_utf8(&bytes).ok()?);
+        (!message.is_empty()).then_some(message)
     }
 }
 
@@ -751,6 +795,36 @@ mod tests {
                 "Varda needs user input\nBlocked: {message}\n{}\n{}\n",
                 request.task_path, request.session_id
             ),
+        );
+    }
+
+    #[test]
+    fn request_user_notification_reuses_the_record_and_configured_command() {
+        let root = TestDir::new();
+        let mut config = test_config(&root.0);
+        let forwarded_path = root.0.join("forwarded");
+        config.notify.command = vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            r#"printf '%s\n' "$VARDA_NOTIFY_TITLE" "$VARDA_NOTIFY_BODY" "$VARDA_NOTIFY_SESSION" > "$1""#.to_owned(),
+            "notify".to_owned(),
+            forwarded_path.display().to_string(),
+        ];
+        let record = notify_request_user(
+            &config,
+            Path::new("tasks/7.md"),
+            Path::new("recaps/q.md"),
+            Some("sess-1"),
+            7,
+            "Merge #12 onto main?\u{7}",
+        )
+        .unwrap();
+        let content = fs::read_to_string(record).unwrap();
+        assert!(content.contains("\"kind\": \"needs_user\""), "{content}");
+        assert!(content.contains("\"message\": \"Merge #12 onto main?\""), "{content}");
+        assert_eq!(
+            fs::read_to_string(forwarded_path).unwrap(),
+            "Varda task 7 asks you\nMerge #12 onto main? (answer: varda task resume 7)\nsess-1\n"
         );
     }
 }

@@ -47,7 +47,9 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use crate::agent::{parse_blocked_commands, parse_files_touched};
+use crate::config::MaxSeconds;
 use crate::git::{self, WorkerCheckout, WorkerHarvest};
+use crate::redact::redact_secrets;
 use crate::task::TaskStatus;
 
 /// Merge-back tool: harvest a wave of finished workers' isolated worktrees and
@@ -682,6 +684,47 @@ pub const SET_TASK_STATUS_TOOL: &str = "set_task_status";
 /// consumes no fan-out and no child budget: recording a finding must be cheap
 /// enough that an agent never weighs it against doing its actual work.
 pub const CREATE_TASK_TOOL: &str = "create_task";
+/// Re-pin a task's assignee/sandbox, re-bound it, or append to its brief, written
+/// through to the repo DEFINITION and the operations copy (task #1579). Scoped to
+/// the caller's lineage (or, for the root, its project); never widens isolation
+/// beyond the orchestration policy and central config.
+pub const UPDATE_TASK_TOOL: &str = "update_task";
+/// Run the route's `verify` commands on the HOST in a subtask's checkout, bounded
+/// by a timeout, and return the exit code and an output tail (task #1580): the
+/// resident must not build in its box (a Linux build in the rw workspace corrupts
+/// the macOS `target/`).
+pub const VERIFY_SUBTASK_TOOL: &str = "verify_subtask";
+/// Default and ceiling for one `verify_subtask` run. The ceiling matches
+/// [`DEFAULT_MAX_WAIT`]: no broker call blocks longer than an `await_subtask`.
+const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const MAX_VERIFY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Tail of a subtask's latest session log (`operations/runs/<session>.log`),
+/// secrets redacted like recaps (task #1581): the real log, which a budget
+/// verdict at the ceiling (#662) replaces in the recap.
+pub const SUBTASK_LOG_TOOL: &str = "subtask_log";
+/// Liveness of a subtask from the sandbox primitive's own view (task #1582):
+/// box state (`msb ls` is the truth, not the task file), host processes, and
+/// seconds since the session log last grew.
+pub const SUBTASK_STATUS_TOOL: &str = "subtask_status";
+/// Tear down a subtask's box and mark the task failed with a reason (task #1582).
+pub const CANCEL_SUBTASK_TOOL: &str = "cancel_subtask";
+/// Upper bound on a `cancel_subtask` reason recorded in the task's recap.
+const MAX_CANCEL_REASON_BYTES: usize = 2048;
+/// Ask the human a question about the caller's OWN task (task #1583): the task
+/// goes `needs_user`, the user is notified, and the call blocks until they answer
+/// with `varda task resume` or the timeout passes.
+pub const REQUEST_USER_TOOL: &str = "request_user";
+/// Default and ceiling for one `request_user` wait. The ceiling matches
+/// [`DEFAULT_MAX_WAIT`] so no broker call blocks longer than an await.
+const DEFAULT_REQUEST_USER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const MAX_REQUEST_USER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const MAX_QUESTION_BYTES: usize = 4096;
+/// Default and ceiling for how many trailing output lines a tool returns.
+const DEFAULT_TAIL_LINES: usize = 80;
+const MAX_TAIL_LINES: usize = 500;
+/// Upper bound on one `update_task` body addendum, so a runaway resident cannot
+/// balloon a committed task definition.
+const MAX_BODY_ADDENDUM_BYTES: usize = 16 * 1024;
 
 /// Tool error returned by `await_subtask*`/`subtask_result` when no collect
 /// channel is wired ([`NoSubtaskResults`]): the pre-collect stub semantics,
@@ -837,6 +880,166 @@ pub struct CreatedTask {
     pub slug: String,
 }
 
+/// One `update_task` request (task #1579). Every field is optional; an unset
+/// field is left alone. Only the cooperative bounds are offered — never `egress`,
+/// `mounts`, or `secrets`, which widen isolation and stay operator-only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskUpdate {
+    pub assignee: Option<String>,
+    pub sandbox: Option<String>,
+    pub idle_timeout: Option<u64>,
+    pub max_seconds: Option<MaxSeconds>,
+    pub max_continuations: Option<u32>,
+    pub max_tool_calls: Option<u64>,
+    /// Text appended to the task's brief (the DEFINITION body when one exists).
+    pub body_addendum: Option<String>,
+}
+
+impl TaskUpdate {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// Result of `update_task`: which fields were written and whether the repo
+/// DEFINITION was updated alongside the operations copy. No host paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UpdatedTask {
+    pub id: u64,
+    pub updated: Vec<String>,
+    pub definition_updated: bool,
+}
+
+/// Result of `verify_subtask` (task #1580). No host paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerifyReport {
+    pub passed: bool,
+    /// Exit code of the last command run; `None` when it timed out or was killed.
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    /// The last command was killed for flooding output (log over 16 MiB).
+    pub output_capped: bool,
+    pub commands_run: Vec<String>,
+    pub output_tail: String,
+}
+
+/// Raw (unredacted) log tail from [`SubtaskHost::log_tail`]; the broker redacts
+/// it before it crosses the boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SubtaskLog {
+    /// Session id of the log read (its file stem), when known.
+    pub session_id: Option<String>,
+    /// How many sessions the task has logged; the tail is from the latest.
+    pub sessions: usize,
+    /// True when the log holds more lines than were returned.
+    pub truncated: bool,
+    pub tail: String,
+}
+
+/// `subtask_status` result (task #1582). The host fills everything but
+/// `run_live`, which only the broker's spawn state knows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SubtaskLiveness {
+    /// Task status from the state store (what `task inspect` shows).
+    pub status: String,
+    /// Sandbox primitive of the task's latest session (`microsandbox`, `docker`,
+    /// `local`), when resolvable.
+    pub primitive: Option<String>,
+    /// Provider box name of the latest session (`varda-sbx-<session>`).
+    pub box_name: Option<String>,
+    /// Provider-reported box state (`running`, `stopped`, ...); `absent` when the
+    /// provider has no record of it; `None` when there is no box to ask about.
+    pub box_state: Option<String>,
+    /// Why the box state could not be read, when it could not.
+    pub box_state_error: Option<String>,
+    /// Host processes whose command line names the box (the provider client
+    /// driving it). Empty when none are alive.
+    pub host_pids: Vec<u32>,
+    /// Seconds since the latest session log was last written.
+    pub seconds_since_output: Option<u64>,
+    /// Whether this broker's run of the subtask is still in flight in-process
+    /// (`None` when this broker never ran it).
+    pub run_live: Option<bool>,
+}
+
+/// `request_user` result (task #1583).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UserAnswer {
+    pub answered: bool,
+    pub timed_out: bool,
+    /// The user's answer; empty when they resumed the task without writing one.
+    pub answer: Option<String>,
+}
+
+/// `cancel_subtask` result (task #1582).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CancelOutcome {
+    pub previous_status: String,
+    /// Box torn down (`None` when the task had no box, e.g. `local` or never ran).
+    pub box_name: Option<String>,
+    /// Teardown commands that failed (best effort, like a session's own teardown).
+    pub teardown_errors: Vec<String>,
+    /// Whether this broker aborted its in-process run of the subtask.
+    pub run_aborted: bool,
+}
+
+/// Host-side seam for the resident's host tools that act on one subtask
+/// (`verify_subtask`, ...). The broker has already applied the lineage gate;
+/// implementations resolve `id` ONLY within `project` (the caller's own project,
+/// host-known) and must bound every call. Each method defaults to unavailable so
+/// an unwired broker reports at once.
+pub trait SubtaskHost: Send + Sync {
+    /// Run the task's route `verify` commands in its checkout, killed at `timeout`.
+    fn verify(
+        &self,
+        _project: &Path,
+        _id: &str,
+        _timeout: Duration,
+        _tail_lines: usize,
+    ) -> Result<VerifyReport, String> {
+        Err(RESULTS_UNAVAILABLE.to_owned())
+    }
+
+    /// Last `tail_lines` lines of the task's latest session log, UNREDACTED (the
+    /// broker redacts). Must read a bounded amount of the file.
+    fn log_tail(&self, _project: &Path, _id: &str, _tail_lines: usize) -> Result<SubtaskLog, String> {
+        Err(RESULTS_UNAVAILABLE.to_owned())
+    }
+
+    /// Liveness from the sandbox primitive (`run_live` left `None`). Every probe
+    /// must be bounded.
+    fn liveness(&self, _project: &Path, _id: &str) -> Result<SubtaskLiveness, String> {
+        Err(RESULTS_UNAVAILABLE.to_owned())
+    }
+
+    /// Tear down the task's box (bounded) and mark it `failed`, recording
+    /// `reason`. Refuses a task that already settled.
+    fn cancel(&self, _project: &Path, _id: &str, _reason: &str) -> Result<CancelOutcome, String> {
+        Err(RESULTS_UNAVAILABLE.to_owned())
+    }
+    /// Open a question for the user on task `id` (must be running): record it,
+    /// set the task `needs_user`, notify, and mark the request pending until
+    /// `deadline_secs` from now.
+    fn ask_user(&self, _project: &Path, _id: &str, _question: &str, _deadline_secs: u64) -> Result<(), String> {
+        Err(RESULTS_UNAVAILABLE.to_owned())
+    }
+
+    /// The answer, once the user has resumed the task; `None` while it is still
+    /// waiting. Must not block.
+    fn user_answer(&self, _project: &Path, _id: &str) -> Result<Option<String>, String> {
+        Err(RESULTS_UNAVAILABLE.to_owned())
+    }
+
+    /// Close the pending request. Without an answer (timeout, error) the task
+    /// goes back to `running`, since its agent carries on.
+    fn end_user_request(&self, _project: &Path, _id: &str, _answered: bool) {}
+}
+
+/// Default [`SubtaskHost`]: nothing wired.
+struct NoSubtaskHost;
+
+impl SubtaskHost for NoSubtaskHost {}
+
 /// Host-side seam the task control-plane tools read/write through. The
 /// broker never touches `~/.varda` itself — it calls this trait, and the run
 /// path injects a concrete impl (`main::VardaTaskControlPlane`) that wraps
@@ -869,6 +1072,21 @@ pub trait TaskControlPlane: Send + Sync {
         sandbox: Option<&str>,
         status: TaskStatus,
     ) -> Result<CreatedTask, String>;
+    /// Apply `update` to task `id` in `project_path`, writing DEFINITION-owned
+    /// fields and the body addendum through to the repo definition (task
+    /// #1579). Callers MUST have already authorized the caller and checked the
+    /// orchestration policy (see [`SpawnBroker::update_task`]); implementations
+    /// still enforce what only the host knows (headless-capable agent, a
+    /// configured and centrally declared sandbox, not running). Default:
+    /// unavailable.
+    fn update_task(
+        &self,
+        _project_path: &Path,
+        _id: u64,
+        _update: &TaskUpdate,
+    ) -> Result<UpdatedTask, String> {
+        Err(RESULTS_UNAVAILABLE.to_owned())
+    }
 }
 
 /// Default control-plane seam: no host wiring. Used until the run path
@@ -1052,6 +1270,29 @@ impl SharedSpawnState {
             .is_some_and(|handle| !handle.is_finished())
     }
 
+    /// Whether this root run owns a detached run for `id` at all (live or not).
+    pub fn has_handle(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .expect("spawn state mutex poisoned")
+            .handles
+            .contains_key(id)
+    }
+
+    /// Abort this root run's in-flight detached run of `id`. Returns whether a
+    /// live run was aborted. The handle stays registered so the run path still
+    /// drains it.
+    pub fn abort_handle(&self, id: &str) -> bool {
+        let state = self.0.lock().expect("spawn state mutex poisoned");
+        match state.handles.get(id) {
+            Some(handle) if !handle.is_finished() => {
+                handle.abort();
+                true
+            }
+            _ => false,
+        }
+    }
+
     #[cfg(test)]
     pub fn handle_count(&self) -> usize {
         self.0
@@ -1093,6 +1334,9 @@ pub struct SpawnBroker<L: SubtaskLauncher> {
     /// `set_task_status` call. `None` until wired — the tools then behave as
     /// unavailable rather than reading/writing an arbitrary project.
     task_control_plane_project: Option<PathBuf>,
+    /// Host tools acting on one subtask (task #1580+). Defaults to
+    /// [`NoSubtaskHost`]; wired via [`SpawnBroker::with_subtask_host`].
+    subtask_host: Box<dyn SubtaskHost>,
 }
 
 impl<L: SubtaskLauncher> SpawnBroker<L> {
@@ -1129,6 +1373,7 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
             integration_worktree: None,
             task_control_plane: Box::new(NoTaskControlPlane),
             task_control_plane_project: None,
+            subtask_host: Box::new(NoSubtaskHost),
         }
     }
 
@@ -1159,6 +1404,15 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
     ) -> Self {
         self.task_control_plane = Box::new(control_plane);
         self.task_control_plane_project = Some(project_path);
+        self
+    }
+
+    /// Wire the host tools that act on one subtask ([`SubtaskHost`]). They are
+    /// scoped to the project set by
+    /// [`with_task_control_plane`](Self::with_task_control_plane) and report
+    /// unavailable without it. Builder style.
+    pub fn with_subtask_host(mut self, host: impl SubtaskHost + 'static) -> Self {
+        self.subtask_host = Box::new(host);
         self
     }
 
@@ -1385,7 +1639,7 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
     /// the raw recap text. `None` if the child is unknown or has produced no recap
     /// yet. This never blocks — the master is expected to `await_subtask` first.
     fn subtask_result(&self, id: &str) -> Option<Value> {
-        let recap = self.results.recap(id)?;
+        let recap = redact_secrets(&self.results.recap(id)?);
         let files_touched: Vec<String> = parse_files_touched(&recap)
             .into_iter()
             .map(|p| p.display().to_string())
@@ -1604,6 +1858,275 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
             .create_task(project, title, body, assignee, sandbox, status)
     }
 
+    /// `update_task` (task #1579): re-pin, re-bound, or extend the brief of a
+    /// task. Gates, all hard errors:
+    ///
+    /// 1. Lineage — the caller must be the ROOT of this spawn tree (then any task
+    ///    in its project, which the control plane scopes), or `id` must be one of
+    ///    the caller's own descendants. A worker cannot re-pin itself or a
+    ///    sibling.
+    /// 2. Policy — a requested assignee/sandbox must pass the SAME
+    ///    `allow_*`/`deny_*` lists a spawn does, so the resident can never move a
+    ///    task to `local` (denied by default) or any sandbox the operator denied.
+    /// 3. Host — the control plane re-checks the agent is headless-capable, the
+    ///    sandbox is centrally declared (not from an untrusted fragment), and the
+    ///    task is not running; it never records an operator secret grant.
+    fn update_task(&self, parent_id: &str, id: u64, update: &TaskUpdate) -> Result<UpdatedTask, String> {
+        let project = self
+            .task_control_plane_project
+            .as_ref()
+            .ok_or_else(|| RESULTS_UNAVAILABLE.to_owned())?;
+        if update.is_empty() {
+            return Err("update_task: nothing to update".to_owned());
+        }
+        if !self.caller_may_manage(parent_id, &id.to_string()) {
+            return Err(format!(
+                "update_task denied: task '{id}' is not in caller '{parent_id}'s lineage \
+                 (only the root/orchestrator may update any task in its project)"
+            ));
+        }
+        if let Some(agent) = update.assignee.as_deref()
+            && !list_allows(&self.policy.allow_agents, &self.policy.deny_agents, agent)
+        {
+            return Err(format!("update_task denied: {}", SpawnDenied::AgentNotAllowed {
+                agent: agent.to_owned(),
+            }));
+        }
+        if let Some(sandbox) = update.sandbox.as_deref()
+            && !list_allows(&self.policy.allow_sandboxes, &self.policy.deny_sandboxes, sandbox)
+        {
+            return Err(format!("update_task denied: {}", SpawnDenied::SandboxNotAllowed {
+                sandbox: sandbox.to_owned(),
+            }));
+        }
+        if update
+            .body_addendum
+            .as_ref()
+            .is_some_and(|text| text.len() > MAX_BODY_ADDENDUM_BYTES)
+        {
+            return Err(format!(
+                "update_task denied: body_addendum exceeds {MAX_BODY_ADDENDUM_BYTES} bytes"
+            ));
+        }
+        self.task_control_plane.update_task(project, id, update)
+    }
+
+    /// The caller's project plus the lineage gate shared by the host subtask
+    /// tools: `Err` when unwired or when `id` is outside the caller's lineage.
+    fn host_tool_scope(&self, tool: &str, parent_id: &str, id: &str) -> Result<&Path, String> {
+        let project = self
+            .task_control_plane_project
+            .as_deref()
+            .ok_or_else(|| RESULTS_UNAVAILABLE.to_owned())?;
+        if !self.caller_may_manage(parent_id, id) {
+            return Err(format!(
+                "{tool} denied: task '{id}' is not in caller '{parent_id}'s lineage \
+                 (only the root/orchestrator may act on any task in its project)"
+            ));
+        }
+        Ok(project)
+    }
+
+    /// `verify_subtask` (task #1580): lineage-gated, then the host runs the
+    /// route's `verify` commands in the subtask's checkout. `timeout` and
+    /// `tail_lines` are clamped to their ceilings so no call can block past
+    /// [`MAX_VERIFY_TIMEOUT`].
+    fn verify_subtask(
+        &self,
+        parent_id: &str,
+        id: &str,
+        timeout: Option<Duration>,
+        tail_lines: Option<usize>,
+    ) -> Result<VerifyReport, String> {
+        let project = self.host_tool_scope(VERIFY_SUBTASK_TOOL, parent_id, id)?;
+        let timeout = timeout
+            .unwrap_or(DEFAULT_VERIFY_TIMEOUT)
+            .clamp(Duration::from_secs(1), MAX_VERIFY_TIMEOUT);
+        let tail_lines = tail_lines.unwrap_or(DEFAULT_TAIL_LINES).clamp(1, MAX_TAIL_LINES);
+        let mut report = self.subtask_host.verify(project, id, timeout, tail_lines)?;
+        report.output_tail = redact_secrets(&report.output_tail);
+        Ok(report)
+    }
+
+    /// `subtask_status` (task #1582): lineage-gated liveness from the sandbox
+    /// primitive, plus whether this broker's in-process run is still in flight.
+    fn subtask_status(&self, parent_id: &str, id: &str) -> Result<SubtaskLiveness, String> {
+        let project = self.host_tool_scope(SUBTASK_STATUS_TOOL, parent_id, id)?;
+        let mut liveness = self.subtask_host.liveness(project, id)?;
+        liveness.run_live = self
+            .state
+            .has_handle(id)
+            .then(|| self.state.has_live_handle(id));
+        Ok(liveness)
+    }
+
+    /// `cancel_subtask` (task #1582). Stricter than the other host tools: only a
+    /// caller's OWN descendants, never an arbitrary task in the project (that
+    /// could be a human's interactive session), AND only while this broker has a
+    /// live in-process run of it — a descendant that already settled and was later
+    /// resumed by a human (or another resident) is not this broker's to tear down
+    /// (#1611). Aborts the in-process run first (the abort propagates to the inner
+    /// runner), then the host tears the box down and records the reason, refusing
+    /// to clobber a status that settled meanwhile. The child's fan-out slot is
+    /// released.
+    fn cancel_subtask(&self, parent_id: &str, id: &str, reason: &str) -> Result<CancelOutcome, String> {
+        let project = self
+            .task_control_plane_project
+            .as_deref()
+            .ok_or_else(|| RESULTS_UNAVAILABLE.to_owned())?;
+        if !self.is_descendant(parent_id, id) {
+            return Err(format!(
+                "cancel_subtask denied: task '{id}' is not a subtask spawned by caller '{parent_id}' \
+                 (or by one of its descendants)"
+            ));
+        }
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err("cancel_subtask requires a non-empty `reason`".to_owned());
+        }
+        if reason.len() > MAX_CANCEL_REASON_BYTES {
+            return Err(format!(
+                "cancel_subtask: `reason` exceeds {MAX_CANCEL_REASON_BYTES} bytes"
+            ));
+        }
+        // Only cancel a run THIS broker is actually executing. Lineage alone is
+        // not enough: a descendant that settled and was later resumed by a human
+        // (or another resident) still passes `is_descendant`, but its latest
+        // session/box is no longer ours — tearing it down would kill someone
+        // else's run (#1611). A live handle also guarantees the latest recorded
+        // session is this broker's, since a second run cannot start while the
+        // task is `running`.
+        if !self.state.has_live_handle(id) {
+            return Err(format!(
+                "cancel_subtask: task '{id}' has no in-flight run in this broker; it may have \
+                 already settled or be running outside this session (cancel only stops runs \
+                 this broker launched)"
+            ));
+        }
+        let run_aborted = self.state.abort_handle(id);
+        let mut outcome = self.subtask_host.cancel(project, id, reason)?;
+        outcome.run_aborted = run_aborted;
+        self.release_fanout(id);
+        Ok(outcome)
+    }
+
+    /// `request_user` (task #1583): ask the human about the caller's OWN task and
+    /// block (polling every `poll_interval`) until they answer or `timeout`
+    /// (clamped to [`MAX_REQUEST_USER_TIMEOUT`]) passes. A `task_id` naming any
+    /// other task is refused: a caller can only pause itself.
+    fn request_user(
+        &self,
+        parent_id: &str,
+        task_id: Option<&str>,
+        question: &str,
+        timeout: Option<Duration>,
+    ) -> Result<UserAnswer, String> {
+        let project = self
+            .task_control_plane_project
+            .as_deref()
+            .ok_or_else(|| RESULTS_UNAVAILABLE.to_owned())?;
+        if let Some(task_id) = task_id
+            && task_id != parent_id
+        {
+            return Err(format!(
+                "request_user denied: caller '{parent_id}' may only ask about its own task, not '{task_id}'"
+            ));
+        }
+        if parent_id.parse::<u64>().is_err() {
+            return Err(format!("request_user: caller '{parent_id}' is not a numeric task id"));
+        }
+        let question = question.trim();
+        if question.is_empty() {
+            return Err("request_user requires a non-empty `question`".to_owned());
+        }
+        if question.len() > MAX_QUESTION_BYTES {
+            return Err(format!("request_user: `question` exceeds {MAX_QUESTION_BYTES} bytes"));
+        }
+        let timeout = timeout
+            .unwrap_or(DEFAULT_REQUEST_USER_TIMEOUT)
+            .clamp(Duration::from_secs(1), MAX_REQUEST_USER_TIMEOUT);
+        self.subtask_host
+            .ask_user(project, parent_id, question, timeout.as_secs())?;
+        let start = Instant::now();
+        loop {
+            match self.subtask_host.user_answer(project, parent_id) {
+                Ok(Some(answer)) => {
+                    self.subtask_host.end_user_request(project, parent_id, true);
+                    return Ok(UserAnswer {
+                        answered: true,
+                        timed_out: false,
+                        answer: Some(answer),
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.subtask_host.end_user_request(project, parent_id, false);
+                    return Err(error);
+                }
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                self.subtask_host.end_user_request(project, parent_id, false);
+                return Ok(UserAnswer {
+                    answered: false,
+                    timed_out: true,
+                    answer: None,
+                });
+            }
+            std::thread::sleep(self.poll_interval.min(timeout - elapsed));
+        }
+    }
+
+    /// `subtask_log` (task #1581): lineage-gated tail of the subtask's latest
+    /// session log, redacted with the same [`redact_secrets`] as recaps.
+    fn subtask_log(
+        &self,
+        parent_id: &str,
+        id: &str,
+        tail_lines: Option<usize>,
+    ) -> Result<SubtaskLog, String> {
+        let project = self.host_tool_scope(SUBTASK_LOG_TOOL, parent_id, id)?;
+        let tail_lines = tail_lines.unwrap_or(DEFAULT_TAIL_LINES).clamp(1, MAX_TAIL_LINES);
+        let mut log = self.subtask_host.log_tail(project, id, tail_lines)?;
+        log.tail = redact_secrets(&log.tail);
+        Ok(log)
+    }
+
+    /// Whether `caller_id` is the ROOT of this broker's spawn tree (registered at
+    /// depth 0 — the resident).
+    fn caller_is_root(&self, caller_id: &str) -> bool {
+        self.state
+            .0
+            .lock()
+            .expect("spawn state mutex poisoned")
+            .depths
+            .get(caller_id)
+            .is_some_and(|depth| *depth == 0)
+    }
+
+    /// Whether `target_id` descends from `caller_id` in the recorded spawn tree
+    /// (child, grandchild, ...). Never true for `caller_id` itself. Bounded by the
+    /// tree size, so a corrupted (cyclic) map cannot loop forever.
+    fn is_descendant(&self, caller_id: &str, target_id: &str) -> bool {
+        let state = self.state.0.lock().expect("spawn state mutex poisoned");
+        let mut current = target_id;
+        for _ in 0..=state.child_parent.len() {
+            match state.child_parent.get(current) {
+                Some(parent) if parent == caller_id => return true,
+                Some(parent) => current = parent,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Lineage gate for the host-side subtask tools: the root may act on any task
+    /// in its project (the control plane / host seam scopes it), anyone else only
+    /// on its own descendants.
+    fn caller_may_manage(&self, caller_id: &str, target_id: &str) -> bool {
+        self.caller_is_root(caller_id) || self.is_descendant(caller_id, target_id)
+    }
+
     /// Whether `caller_id` may settle `target_id`'s status: either the same
     /// id (self-close), or `caller_id` is the ROOT/orchestrator of this
     /// broker's spawn tree — registered at depth 0 in
@@ -1612,16 +2135,7 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
     /// resident is by construction the only depth-0/unspawned caller for a
     /// given project's broker).
     fn caller_may_settle(&self, caller_id: &str, target_id: u64) -> bool {
-        if caller_id.parse::<u64>().ok() == Some(target_id) {
-            return true;
-        }
-        self.state
-            .0
-            .lock()
-            .expect("spawn state mutex poisoned")
-            .depths
-            .get(caller_id)
-            .is_some_and(|depth| *depth == 0)
+        caller_id.parse::<u64>().ok() == Some(target_id) || self.caller_is_root(caller_id)
     }
 
     /// The MCP `tools/list` manifest: the launch side (`run_subtask`), the
@@ -1652,7 +2166,13 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
                 {"name": LIST_TASKS_TOOL, "description": "List YOUR OWN project's tasks: [{id, slug, status, title, assignee}]. Host-mediated; never crosses into another project. Use this (or `.varda/tasks/*.md` in the workspace) to discover work — there is no GitHub egress and no `varda` CLI inside the box.", "inputSchema": {"type": "object", "properties": {"status": {"type": "string", "description": "Optional status filter: backlog, ready, running, review, needs_user, failed, or done."}}}},
                 {"name": GET_TASK_TOOL, "description": "Read one of your project's tasks by id: {id, slug, status, title, assignee, body}. Returns not-found for any id outside your own project (cross-project ids are never distinguishable from unknown ones).", "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer", "description": "Numeric task id."}}}},
                 {"name": SET_TASK_STATUS_TOOL, "description": "Close out a task once it is finished: set its status to done, needs_user, or failed. Allowed for the caller's own task id; if the caller is the root/orchestrator of this run, also allowed for any task in its project — an ordinary spawned worker stays self-only. Only from 'running' — a task in 'review' is a human-only gate and cannot be self-marked done, even by the root.", "inputSchema": {"type": "object", "required": ["id", "status"], "properties": {"id": {"type": "integer", "description": "The caller's own task id, or (if the caller is the root/orchestrator) any task id in its project."}, "status": {"type": "string", "enum": ["done", "needs_user", "failed"]}}}},
-                {"name": CREATE_TASK_TOOL, "description": "File a NEW task on YOUR OWN project's board WITHOUT launching it. Use this to record a finding, defect, or follow-up discovered mid-run (instead of burying it in a recap or handing it to a human in prose), or as step one of launching new work: create_task, then run_subtask on the returned id. Consumes no fan-out and no child budget. Always lands in your own project (there is no project argument); status is always backlog (default) or ready, never running or a terminal status. Returns {id, slug}.", "inputSchema": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string", "description": "Short task title/name."}, "body": {"type": "string", "description": "Full task body/description — the finding, in full."}, "assignee": {"type": "string", "description": "Optional suggested assignee."}, "sandbox": {"type": "string", "description": "Optional suggested sandbox name."}, "status": {"type": "string", "enum": ["backlog", "ready"], "description": "Initial status; defaults to backlog."}}}}
+                {"name": CREATE_TASK_TOOL, "description": "File a NEW task on YOUR OWN project's board WITHOUT launching it. Use this to record a finding, defect, or follow-up discovered mid-run (instead of burying it in a recap or handing it to a human in prose), or as step one of launching new work: create_task, then run_subtask on the returned id. Consumes no fan-out and no child budget. Always lands in your own project (there is no project argument); status is always backlog (default) or ready, never running or a terminal status. Returns {id, slug}.", "inputSchema": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string", "description": "Short task title/name."}, "body": {"type": "string", "description": "Full task body/description — the finding, in full."}, "assignee": {"type": "string", "description": "Optional suggested assignee."}, "sandbox": {"type": "string", "description": "Optional suggested sandbox name."}, "status": {"type": "string", "enum": ["backlog", "ready"], "description": "Initial status; defaults to backlog."}}}},
+                {"name": UPDATE_TASK_TOOL, "description": "Update a task in your lineage (or, as the root/orchestrator, any task in your project) so the next dispatch picks it up: re-pin its assignee (must be a headless-capable agent) or sandbox (a centrally configured sandbox the orchestration policy allows; never 'local'), set its cooperative bounds, and/or append text to its brief. Written through to the repo definition and the operations copy, so it is not reverted at dispatch. Refused while the task is running for a sandbox change. Returns {id, updated, definition_updated}.", "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer", "description": "Numeric task id."}, "assignee": {"type": "string"}, "sandbox": {"type": "string"}, "idle_timeout": {"type": "integer", "minimum": 1, "description": "Seconds without output before the run is idle-stopped."}, "max_seconds": {"description": "Soft total ceiling in seconds, or \"none\".", "anyOf": [{"type": "integer", "minimum": 1}, {"type": "string", "enum": ["none"]}]}, "max_continuations": {"type": "integer", "minimum": 0}, "max_tool_calls": {"type": "integer", "minimum": 1}, "body_addendum": {"type": "string", "description": "Text appended to the task's brief."}}}},
+                {"name": VERIFY_SUBTASK_TOOL, "description": "Run the route's configured `verify` commands (e.g. cargo check/test) ON THE HOST in a subtask's checkout and return {passed, exit_code, timed_out, output_capped, commands_run, output_tail}. Use this instead of building in your own box. Bounded by `timeout_seconds` (default 1200, max 1800); a command flooding output (log over 16 MiB) is killed and reported as output_capped. Refused when the route has no `verify` configured, when the route comes from an included fragment, and for repo-only task definitions (no host state). Only for tasks in your lineage (the root: any task in its project).", "inputSchema": {"type": "object", "required": ["subtask_id"], "properties": {"subtask_id": {"type": "string"}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800}, "tail_lines": {"type": "integer", "minimum": 1, "maximum": 500}}}},
+                {"name": SUBTASK_LOG_TOOL, "description": "Tail of a subtask's latest session log (the real agent output, which the recap may replace with a budget verdict), secrets redacted like recaps. Returns {subtask_id, session_id, sessions, truncated, tail}. Only for tasks in your lineage (the root: any task in its project).", "inputSchema": {"type": "object", "required": ["subtask_id"], "properties": {"subtask_id": {"type": "string"}, "tail_lines": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Lines from the end (default 80)."}}}},
+                {"name": SUBTASK_STATUS_TOOL, "description": "Is a subtask alive? Asks the sandbox primitive itself (`msb ls` / the container engine), not the task file: returns {status, primitive, box_name, box_state, box_state_error, host_pids, seconds_since_output, run_live}. A quiet worker has a running box and a recent seconds_since_output; a dead one has an absent/stopped box or no live host process. Only for tasks in your lineage (the root: any task in its project).", "inputSchema": {"type": "object", "required": ["subtask_id"], "properties": {"subtask_id": {"type": "string"}}}},
+                {"name": CANCEL_SUBTASK_TOOL, "description": "Cancel a subtask YOU spawned (or one of its descendants): stops its in-flight run, tears down its box, and marks the task failed with your reason (recorded in its recap). Refused for a task that already settled. Returns {previous_status, box_name, teardown_errors, run_aborted}.", "inputSchema": {"type": "object", "required": ["subtask_id", "reason"], "properties": {"subtask_id": {"type": "string"}, "reason": {"type": "string", "description": "Why it is cancelled (max 2048 bytes)."}}}},
+                {"name": REQUEST_USER_TOOL, "description": "Ask the human a question about YOUR OWN task and wait for the answer. Your task is set needs_user, the user is notified (desktop + configured command), and this call blocks until they answer with `varda task resume <id>` or `timeout_seconds` passes (default 900, max 1800); on timeout your task goes back to running. Returns {answered, timed_out, answer}. Use it for a decision only the human can make, not for routine progress.", "inputSchema": {"type": "object", "required": ["question"], "properties": {"question": {"type": "string", "description": "The question, self-contained (max 4096 bytes)."}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800}}}}
             ]
         })
     }
@@ -1917,9 +2437,140 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
                     Err(error) => rpc_result(id, tool_text(&error, true)),
                 }
             }
+            VERIFY_SUBTASK_TOOL => {
+                let Some(sid) = str_arg(&args, "subtask_id") else {
+                    return rpc_error(id, -32602, "verify_subtask requires a `subtask_id`");
+                };
+                let timeout = args.get("timeout_seconds").and_then(Value::as_u64).map(Duration::from_secs);
+                let tail = usize_arg(&args, "tail_lines");
+                match self.verify_subtask(parent_id, &sid, timeout, tail) {
+                    Ok(report) => {
+                        let mut payload = json!(report);
+                        payload["subtask_id"] = json!(sid);
+                        rpc_result(id, tool_text(&payload.to_string(), false))
+                    }
+                    Err(error) => rpc_result(id, tool_text(&error, true)),
+                }
+            }
+            SUBTASK_LOG_TOOL => {
+                let Some(sid) = str_arg(&args, "subtask_id") else {
+                    return rpc_error(id, -32602, "subtask_log requires a `subtask_id`");
+                };
+                match self.subtask_log(parent_id, &sid, usize_arg(&args, "tail_lines")) {
+                    Ok(log) => {
+                        let mut payload = json!(log);
+                        payload["subtask_id"] = json!(sid);
+                        rpc_result(id, tool_text(&payload.to_string(), false))
+                    }
+                    Err(error) => rpc_result(id, tool_text(&error, true)),
+                }
+            }
+            SUBTASK_STATUS_TOOL => {
+                let Some(sid) = str_arg(&args, "subtask_id") else {
+                    return rpc_error(id, -32602, "subtask_status requires a `subtask_id`");
+                };
+                match self.subtask_status(parent_id, &sid) {
+                    Ok(liveness) => {
+                        let mut payload = json!(liveness);
+                        payload["subtask_id"] = json!(sid);
+                        rpc_result(id, tool_text(&payload.to_string(), false))
+                    }
+                    Err(error) => rpc_result(id, tool_text(&error, true)),
+                }
+            }
+            CANCEL_SUBTASK_TOOL => {
+                let Some(sid) = str_arg(&args, "subtask_id") else {
+                    return rpc_error(id, -32602, "cancel_subtask requires a `subtask_id`");
+                };
+                let Some(reason) = str_arg(&args, "reason") else {
+                    return rpc_error(id, -32602, "cancel_subtask requires a `reason`");
+                };
+                match self.cancel_subtask(parent_id, &sid, &reason) {
+                    Ok(outcome) => {
+                        let mut payload = json!(outcome);
+                        payload["subtask_id"] = json!(sid);
+                        rpc_result(id, tool_text(&payload.to_string(), false))
+                    }
+                    Err(error) => rpc_result(id, tool_text(&error, true)),
+                }
+            }
+            REQUEST_USER_TOOL => {
+                let Some(question) = str_arg(&args, "question") else {
+                    return rpc_error(id, -32602, "request_user requires a `question`");
+                };
+                let task_id = args.get("task_id").map(|value| match value {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                });
+                let timeout = args.get("timeout_seconds").and_then(Value::as_u64).map(Duration::from_secs);
+                match self.request_user(parent_id, task_id.as_deref(), &question, timeout) {
+                    Ok(answer) => rpc_result(id, tool_text(&json!(answer).to_string(), false)),
+                    Err(error) => rpc_result(id, tool_text(&error, true)),
+                }
+            }
+            UPDATE_TASK_TOOL => {
+                let Some(task_id) = args.get("id").and_then(Value::as_u64) else {
+                    return rpc_error(id, -32602, "update_task requires an integer `id`");
+                };
+                let update = match parse_task_update(&args) {
+                    Ok(update) => update,
+                    Err(error) => return rpc_error(id, -32602, &error),
+                };
+                match self.update_task(parent_id, task_id, &update) {
+                    Ok(updated) => rpc_result(id, tool_text(&json!(updated).to_string(), false)),
+                    Err(error) => rpc_result(id, tool_text(&error, true)),
+                }
+            }
             other => rpc_error(id, -32601, &format!("unknown tool: {other}")),
         }
     }
+}
+
+/// Parse `update_task` arguments into a [`TaskUpdate`]. A present-but-invalid
+/// field is an error (never silently dropped); bounds must be positive, except
+/// `max_continuations` (0 = auto-resume off) and `max_seconds: "none"`.
+fn parse_task_update(args: &Value) -> Result<TaskUpdate, String> {
+    fn positive(args: &Value, key: &str) -> Result<Option<u64>, String> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => match value.as_u64() {
+                Some(n) if n > 0 => Ok(Some(n)),
+                _ => Err(format!("update_task: `{key}` must be a positive integer")),
+            },
+        }
+    }
+    let max_seconds = match args.get("max_seconds") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(keyword)) if keyword == "none" => {
+            Some(MaxSeconds::Keyword("none".to_owned()))
+        }
+        Some(value) => match value.as_u64() {
+            Some(n) if n > 0 => Some(MaxSeconds::Seconds(n)),
+            _ => {
+                return Err(
+                    "update_task: `max_seconds` must be a positive integer or \"none\"".to_owned(),
+                );
+            }
+        },
+    };
+    let max_continuations = match args.get("max_continuations") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or("update_task: `max_continuations` must be a non-negative integer")?,
+        ),
+    };
+    Ok(TaskUpdate {
+        assignee: str_arg(args, "assignee"),
+        sandbox: str_arg(args, "sandbox"),
+        idle_timeout: positive(args, "idle_timeout")?,
+        max_seconds,
+        max_continuations,
+        max_tool_calls: positive(args, "max_tool_calls")?,
+        body_addendum: str_arg(args, "body_addendum").filter(|text| !text.trim().is_empty()),
+    })
 }
 
 fn str_arg(args: &Value, key: &str) -> Option<String> {
@@ -1927,6 +2578,12 @@ fn str_arg(args: &Value, key: &str) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .filter(|s| !s.is_empty())
+}
+
+fn usize_arg(args: &Value, key: &str) -> Option<usize> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
 fn tool_text(text: &str, is_error: bool) -> Value {
@@ -2603,7 +3260,13 @@ deny_sandboxes = ["local"]
                 LIST_TASKS_TOOL,
                 GET_TASK_TOOL,
                 SET_TASK_STATUS_TOOL,
-                CREATE_TASK_TOOL
+                CREATE_TASK_TOOL,
+                UPDATE_TASK_TOOL,
+                VERIFY_SUBTASK_TOOL,
+                SUBTASK_LOG_TOOL,
+                SUBTASK_STATUS_TOOL,
+                CANCEL_SUBTASK_TOOL,
+                REQUEST_USER_TOOL
             ]
         );
         // #645: the combined create+run tool is gone; creation and launch are
@@ -3310,6 +3973,8 @@ deny_sandboxes = ["local"]
         /// tests can assert what actually reached the control plane without
         /// touching the filesystem.
         created: Mutex<Vec<(String, String, String)>>,
+        /// `update_task` calls that reached the host seam: `(project, id, update)`.
+        updated: Arc<Mutex<Vec<(String, u64, TaskUpdate)>>>,
     }
 
     impl StubControlPlane {
@@ -3317,6 +3982,7 @@ deny_sandboxes = ["local"]
             Self {
                 tasks: BTreeMap::new(),
                 created: Mutex::new(Vec::new()),
+                updated: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -3380,6 +4046,27 @@ deny_sandboxes = ["local"]
             Ok(CreatedTask {
                 id,
                 slug: title.to_owned(),
+            })
+        }
+
+        fn update_task(
+            &self,
+            project_path: &Path,
+            id: u64,
+            update: &TaskUpdate,
+        ) -> Result<UpdatedTask, String> {
+            let project = project_path.display().to_string();
+            if !self.tasks.contains_key(&(project.clone(), id)) {
+                return Err(format!("task '{id}' not found in this project"));
+            }
+            self.updated
+                .lock()
+                .expect("stub mutex poisoned")
+                .push((project, id, update.clone()));
+            Ok(UpdatedTask {
+                id,
+                updated: vec!["stub".to_owned()],
+                definition_updated: true,
             })
         }
     }
@@ -3668,5 +4355,581 @@ deny_sandboxes = ["local"]
                     "params": {"name": CREATE_TASK_TOOL, "arguments": {}}}),
         );
         assert_eq!(resp["error"]["code"], json!(-32602));
+    }
+
+    // --- update_task (task #1579) ----------------------------------------
+
+    fn update_plane() -> (StubControlPlane, Arc<Mutex<Vec<(String, u64, TaskUpdate)>>>) {
+        let plane = StubControlPlane::new()
+            .with_task("/proj/a", task_detail(1, TaskStatus::Running))
+            .with_task("/proj/a", task_detail(10, TaskStatus::Failed))
+            .with_task("/proj/a", task_detail(11, TaskStatus::Ready))
+            .with_task("/proj/a", task_detail(12, TaskStatus::Ready))
+            .with_task("/proj/b", task_detail(99, TaskStatus::Ready));
+        let updated = plane.updated.clone();
+        (plane, updated)
+    }
+
+    fn sandbox_update(name: &str) -> TaskUpdate {
+        TaskUpdate {
+            sandbox: Some(name.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn update_task_root_may_update_any_task_in_its_project_but_not_another() {
+        let (plane, updated) = update_plane();
+        let broker = SpawnBroker::new(base_policy(), "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        let update = TaskUpdate {
+            max_tool_calls: Some(500),
+            ..Default::default()
+        };
+        // Never spawned in this session, but in the root's project: allowed.
+        let result = broker.update_task("1", 11, &update).expect("root may update");
+        assert_eq!(result.id, 11);
+        // A real id from another project never reaches a write.
+        let err = broker.update_task("1", 99, &update).unwrap_err();
+        assert!(err.contains("not found"), "got {err}");
+        let calls = updated.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "/proj/a");
+        assert_eq!(calls[0].1, 11);
+    }
+
+    #[test]
+    fn update_task_refuses_a_task_outside_a_workers_lineage() {
+        let (plane, updated) = update_plane();
+        let broker = SpawnBroker::new(base_policy(), "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        let worker = broker.run_subtask("1", "10").expect("spawn worker");
+        let grandchild = broker.run_subtask(&worker, "11").expect("spawn grandchild");
+        let update = TaskUpdate {
+            idle_timeout: Some(600),
+            ..Default::default()
+        };
+        // A worker may update its own descendant...
+        broker
+            .update_task(&worker, grandchild.parse().unwrap(), &update)
+            .expect("descendant is in lineage");
+        // ...but not a sibling/unrelated task, itself, or its parent.
+        for target in [12, 10, 1] {
+            let err = broker.update_task(&worker, target, &update).unwrap_err();
+            assert!(err.contains("lineage"), "target {target}: {err}");
+        }
+        assert_eq!(updated.lock().unwrap().len(), 1, "denials never reach the host");
+    }
+
+    #[test]
+    fn update_task_sandbox_respects_the_orchestration_policy() {
+        let (plane, updated) = update_plane();
+        let policy = OrchestrationPolicy {
+            allow_sandboxes: vec!["worker".to_owned()],
+            ..base_policy()
+        };
+        let broker = SpawnBroker::new(policy, "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        // `local` is denied by default: a resident can never un-sandbox a task.
+        let err = broker.update_task("1", 11, &sandbox_update("local")).unwrap_err();
+        assert!(err.contains("denied"), "got {err}");
+        // Anything outside a non-empty allow-list is refused too.
+        let err = broker.update_task("1", 11, &sandbox_update("wide-open")).unwrap_err();
+        assert!(err.contains("denied"), "got {err}");
+        broker
+            .update_task("1", 11, &sandbox_update("worker"))
+            .expect("an allowed sandbox passes the broker gate");
+        assert_eq!(updated.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn update_task_assignee_respects_deny_agents() {
+        let (plane, updated) = update_plane();
+        let policy = OrchestrationPolicy {
+            deny_agents: vec!["claude-resident".to_owned()],
+            ..base_policy()
+        };
+        let broker = SpawnBroker::new(policy, "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        let update = TaskUpdate {
+            assignee: Some("claude-resident".to_owned()),
+            ..Default::default()
+        };
+        let err = broker.update_task("1", 11, &update).unwrap_err();
+        assert!(err.contains("denied"), "got {err}");
+        assert!(updated.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_task_refuses_empty_oversized_and_unwired() {
+        let unwired = SpawnBroker::new(base_policy(), "1", MockLauncher::new());
+        let update = TaskUpdate {
+            max_tool_calls: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(unwired.update_task("1", 11, &update).unwrap_err(), RESULTS_UNAVAILABLE);
+
+        let (plane, updated) = update_plane();
+        let broker = SpawnBroker::new(base_policy(), "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        assert!(broker.update_task("1", 11, &TaskUpdate::default()).is_err());
+        let huge = TaskUpdate {
+            body_addendum: Some("x".repeat(MAX_BODY_ADDENDUM_BYTES + 1)),
+            ..Default::default()
+        };
+        assert!(broker.update_task("1", 11, &huge).unwrap_err().contains("bytes"));
+        assert!(updated.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rpc_update_task_parses_arguments_and_rejects_bad_bounds() {
+        let (plane, updated) = update_plane();
+        let broker = SpawnBroker::new(base_policy(), "1", MockLauncher::new())
+            .with_task_control_plane(plane, PathBuf::from("/proj/a"));
+        let call = |args: Value| {
+            broker.handle_rpc(
+                "1",
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": UPDATE_TASK_TOOL, "arguments": args}}),
+            )
+        };
+        let resp = call(json!({"id": 11, "assignee": "codex", "max_seconds": "none",
+                               "max_continuations": 0, "body_addendum": "also do Y"}));
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        {
+            let calls = updated.lock().unwrap();
+            let update = &calls[0].2;
+            assert_eq!(update.assignee.as_deref(), Some("codex"));
+            assert_eq!(update.max_seconds, Some(MaxSeconds::Keyword("none".to_owned())));
+            assert_eq!(update.max_continuations, Some(0));
+            assert_eq!(update.body_addendum.as_deref(), Some("also do Y"));
+        }
+        for bad in [
+            json!({"id": 11, "idle_timeout": 0}),
+            json!({"id": 11, "max_seconds": "forever"}),
+            json!({"id": 11, "max_tool_calls": -3}),
+            json!({"assignee": "codex"}),
+        ] {
+            let resp = call(bad.clone());
+            assert_eq!(resp["error"]["code"], json!(-32602), "{bad} -> {resp}");
+        }
+        // A cross-project id is a tool error, not a write.
+        let resp = call(json!({"id": 99, "max_tool_calls": 5}));
+        assert_eq!(resp["result"]["isError"], json!(true));
+        assert_eq!(updated.lock().unwrap().len(), 1);
+    }
+    // --- verify_subtask (task #1580) -------------------------------------
+
+    /// Records every `verify` call that reached the host seam.
+    #[derive(Clone, Default)]
+    struct StubSubtaskHost {
+        verified: Arc<Mutex<Vec<(String, String, Duration, usize)>>>,
+        logged: Arc<Mutex<Vec<(String, String, usize)>>>,
+        cancelled: Arc<Mutex<Vec<(String, String, String)>>>,
+        asked: Arc<Mutex<Vec<(String, String, u64)>>>,
+        /// `user_answer` returns an answer from this poll on (`None`: never).
+        answer_after: Option<u32>,
+        answer_polls: Arc<Mutex<u32>>,
+        ended: Arc<Mutex<Vec<(String, bool)>>>,
+    }
+
+    impl SubtaskHost for StubSubtaskHost {
+        fn verify(
+            &self,
+            project: &Path,
+            id: &str,
+            timeout: Duration,
+            tail_lines: usize,
+        ) -> Result<VerifyReport, String> {
+            self.verified.lock().unwrap().push((
+                project.display().to_string(),
+                id.to_owned(),
+                timeout,
+                tail_lines,
+            ));
+            Ok(VerifyReport {
+                passed: false,
+                exit_code: Some(101),
+                timed_out: false,
+                output_capped: false,
+                commands_run: vec!["cargo test".to_owned()],
+                output_tail: "test result: FAILED\nGITHUB_TOKEN=leaked-value".to_owned(),
+            })
+        }
+
+        fn liveness(&self, _project: &Path, id: &str) -> Result<SubtaskLiveness, String> {
+            Ok(SubtaskLiveness {
+                status: "running".to_owned(),
+                primitive: Some("microsandbox".to_owned()),
+                box_name: Some(format!("varda-sbx-{id}")),
+                box_state: Some("running".to_owned()),
+                seconds_since_output: Some(12),
+                ..Default::default()
+            })
+        }
+
+        fn cancel(&self, project: &Path, id: &str, reason: &str) -> Result<CancelOutcome, String> {
+            self.cancelled.lock().unwrap().push((
+                project.display().to_string(),
+                id.to_owned(),
+                reason.to_owned(),
+            ));
+            Ok(CancelOutcome {
+                previous_status: "running".to_owned(),
+                box_name: Some(format!("varda-sbx-{id}")),
+                teardown_errors: Vec::new(),
+                run_aborted: false,
+            })
+        }
+
+        fn ask_user(&self, _project: &Path, id: &str, question: &str, deadline_secs: u64) -> Result<(), String> {
+            self.asked.lock().unwrap().push((id.to_owned(), question.to_owned(), deadline_secs));
+            Ok(())
+        }
+
+        fn user_answer(&self, _project: &Path, _id: &str) -> Result<Option<String>, String> {
+            let mut polls = self.answer_polls.lock().unwrap();
+            *polls += 1;
+            Ok(self
+                .answer_after
+                .filter(|after| *polls >= *after)
+                .map(|_| "yes, merge it".to_owned()))
+        }
+
+        fn end_user_request(&self, _project: &Path, id: &str, answered: bool) {
+            self.ended.lock().unwrap().push((id.to_owned(), answered));
+        }
+
+        fn log_tail(&self, project: &Path, id: &str, tail_lines: usize) -> Result<SubtaskLog, String> {
+            self.logged.lock().unwrap().push((project.display().to_string(), id.to_owned(), tail_lines));
+            Ok(SubtaskLog {
+                session_id: Some("s-1".to_owned()),
+                sessions: 2,
+                truncated: true,
+                tail: "working\nauth via ghp_0123456789abcdefghijABCDEFGHIJ\ndone".to_owned(),
+            })
+        }
+    }
+
+    fn host_broker(root: &str, host: StubSubtaskHost) -> SpawnBroker<MockLauncher> {
+        SpawnBroker::new(base_policy(), root, MockLauncher::new())
+            .with_task_control_plane(StubControlPlane::new(), PathBuf::from("/proj/a"))
+            .with_subtask_host(host)
+    }
+
+    #[test]
+    fn verify_subtask_refuses_a_task_outside_the_callers_lineage() {
+        let host = StubSubtaskHost::default();
+        let broker = host_broker("1", host.clone());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        let sibling = broker.run_subtask("1", "11").unwrap();
+        let err = broker.verify_subtask(&worker, &sibling, None, None).unwrap_err();
+        assert!(err.contains("lineage"), "{err}");
+        let err = broker.verify_subtask(&worker, &worker, None, None).unwrap_err();
+        assert!(err.contains("lineage"), "{err}");
+        assert!(host.verified.lock().unwrap().is_empty(), "denials never reach the host");
+        // The root may verify its own children (and anything in its project).
+        broker.verify_subtask("1", &worker, None, None).unwrap();
+        assert_eq!(host.verified.lock().unwrap()[0].0, "/proj/a");
+    }
+
+    #[test]
+    fn verify_subtask_clamps_timeout_and_tail_and_is_unavailable_unwired() {
+        let host = StubSubtaskHost::default();
+        let broker = host_broker("1", host.clone());
+        broker
+            .verify_subtask("1", "10", Some(Duration::from_secs(86_400)), Some(1_000_000))
+            .unwrap();
+        broker.verify_subtask("1", "10", Some(Duration::ZERO), Some(0)).unwrap();
+        broker.verify_subtask("1", "10", None, None).unwrap();
+        let calls = host.verified.lock().unwrap();
+        assert_eq!((calls[0].2, calls[0].3), (MAX_VERIFY_TIMEOUT, MAX_TAIL_LINES));
+        assert_eq!((calls[1].2, calls[1].3), (Duration::from_secs(1), 1));
+        assert_eq!((calls[2].2, calls[2].3), (DEFAULT_VERIFY_TIMEOUT, DEFAULT_TAIL_LINES));
+
+        let unwired = SpawnBroker::new(base_policy(), "1", MockLauncher::new());
+        assert_eq!(unwired.verify_subtask("1", "10", None, None).unwrap_err(), RESULTS_UNAVAILABLE);
+        // Project wired but no host seam: the default impl is unavailable too.
+        let no_host = SpawnBroker::new(base_policy(), "1", MockLauncher::new())
+            .with_task_control_plane(StubControlPlane::new(), PathBuf::from("/proj/a"));
+        assert_eq!(no_host.verify_subtask("1", "10", None, None).unwrap_err(), RESULTS_UNAVAILABLE);
+    }
+
+    #[test]
+    fn rpc_verify_subtask_returns_the_report_and_requires_an_id() {
+        let broker = host_broker("1", StubSubtaskHost::default());
+        let call = |args: Value| {
+            broker.handle_rpc(
+                "1",
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": VERIFY_SUBTASK_TOOL, "arguments": args}}),
+            )
+        };
+        let resp = call(json!({"subtask_id": "10", "timeout_seconds": 60}));
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        let report: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(report["subtask_id"], json!("10"));
+        assert_eq!(report["exit_code"], json!(101));
+        assert_eq!(report["passed"], json!(false));
+        assert_eq!(call(json!({}))["error"]["code"], json!(-32602));
+    }
+    #[test]
+    fn verify_subtask_output_is_redacted() {
+        let broker = host_broker("1", StubSubtaskHost::default());
+        let report = broker.verify_subtask("1", "10", None, None).unwrap();
+        assert!(!report.output_tail.contains("leaked-value"), "{}", report.output_tail);
+    }
+
+    // --- subtask_log (task #1581) ----------------------------------------
+
+    #[test]
+    fn subtask_log_refuses_outside_lineage_and_redacts_the_tail() {
+        let host = StubSubtaskHost::default();
+        let broker = host_broker("1", host.clone());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        let sibling = broker.run_subtask("1", "11").unwrap();
+        let err = broker.subtask_log(&worker, &sibling, None).unwrap_err();
+        assert!(err.contains("lineage"), "{err}");
+        assert!(host.logged.lock().unwrap().is_empty());
+
+        let log = broker.subtask_log("1", &worker, Some(10_000)).unwrap();
+        assert!(!log.tail.contains("ghp_0123"), "{}", log.tail);
+        assert!(log.tail.contains("<redacted>"), "{}", log.tail);
+        assert_eq!(log.tail.lines().count(), 3);
+        assert_eq!(host.logged.lock().unwrap()[0].2, MAX_TAIL_LINES);
+
+        let unwired = SpawnBroker::new(base_policy(), "1", MockLauncher::new());
+        assert_eq!(unwired.subtask_log("1", "10", None).unwrap_err(), RESULTS_UNAVAILABLE);
+    }
+
+    #[test]
+    fn rpc_subtask_log_returns_the_redacted_tail() {
+        let broker = host_broker("1", StubSubtaskHost::default());
+        let resp = broker.handle_rpc(
+            "1",
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": SUBTASK_LOG_TOOL, "arguments": {"subtask_id": "10"}}}),
+        );
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("ghp_0123"), "{text}");
+        let log: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(log["subtask_id"], json!("10"));
+        assert_eq!(log["sessions"], json!(2));
+    }
+
+    #[test]
+    fn subtask_result_recap_is_redacted_like_the_log() {
+        let results = MockResults::new(|_, _| Some(TaskStatus::Done))
+            .with_recap("child", "## Recap\nused GITHUB_TOKEN=abc123 to push\n");
+        let broker = SpawnBroker::new(base_policy(), "root", MockLauncher::new()).with_results(results);
+        let result = broker.subtask_result("child").unwrap();
+        let recap = result["recap"].as_str().unwrap();
+        assert!(!recap.contains("abc123"), "{recap}");
+    }
+    // --- subtask_status + cancel_subtask (task #1582) --------------------
+
+    #[test]
+    fn subtask_status_refuses_outside_lineage_and_reports_in_process_liveness() {
+        let broker = host_broker("1", StubSubtaskHost::default());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        let sibling = broker.run_subtask("1", "11").unwrap();
+        let err = broker.subtask_status(&worker, &sibling).unwrap_err();
+        assert!(err.contains("lineage"), "{err}");
+
+        let status = broker.subtask_status("1", &worker).unwrap();
+        assert_eq!(status.box_state.as_deref(), Some("running"));
+        assert_eq!(status.seconds_since_output, Some(12));
+        assert_eq!(status.run_live, None, "MockLauncher registers no handle");
+    }
+
+    #[tokio::test]
+    async fn subtask_status_reports_a_live_then_finished_in_process_run() {
+        let state = SharedSpawnState::new();
+        let broker = SpawnBroker::with_shared_state(base_policy(), "1", 0, state.clone(), MockLauncher::new())
+            .with_task_control_plane(StubControlPlane::new(), PathBuf::from("/proj/a"))
+            .with_subtask_host(StubSubtaskHost::default());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        state.insert_handle(worker.clone(), tokio::spawn(async move {
+            let _ = rx.await;
+        }));
+        assert_eq!(broker.subtask_status("1", &worker).unwrap().run_live, Some(true));
+        tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.has_live_handle(&worker) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the handle finishes promptly");
+        assert_eq!(broker.subtask_status("1", &worker).unwrap().run_live, Some(false));
+    }
+
+    #[tokio::test]
+    async fn cancel_subtask_aborts_the_run_releases_the_slot_and_marks_failed() {
+        let state = SharedSpawnState::new();
+        let host = StubSubtaskHost::default();
+        let broker = SpawnBroker::with_shared_state(base_policy(), "1", 0, state.clone(), MockLauncher::new())
+            .with_task_control_plane(StubControlPlane::new(), PathBuf::from("/proj/a"))
+            .with_subtask_host(host.clone());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        assert_eq!(broker.children_of("1"), 1);
+        // A run that would never finish on its own.
+        state.insert_handle(worker.clone(), tokio::spawn(std::future::pending::<()>()));
+
+        let outcome = broker.cancel_subtask("1", &worker, "wedged after 40 min").unwrap();
+        assert!(outcome.run_aborted);
+        assert_eq!(outcome.box_name.as_deref(), Some("varda-sbx-10"));
+        assert_eq!(broker.children_of("1"), 0, "the fan-out slot is released");
+        assert_eq!(
+            host.cancelled.lock().unwrap()[0],
+            ("/proj/a".to_owned(), "10".to_owned(), "wedged after 40 min".to_owned())
+        );
+        let handle = state.drain_handles().pop().unwrap().1;
+        let joined = tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap();
+        assert!(joined.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn cancel_subtask_is_only_for_the_callers_own_descendants() {
+        let host = StubSubtaskHost::default();
+        let broker = host_broker("1", host.clone());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        let sibling = broker.run_subtask("1", "11").unwrap();
+        // Even the root may not cancel a project task it never spawned...
+        let err = broker.cancel_subtask("1", "42", "stop").unwrap_err();
+        assert!(err.contains("not a subtask"), "{err}");
+        // ...a worker may not cancel a sibling, itself, or its parent...
+        for target in [sibling.as_str(), worker.as_str(), "1"] {
+            let err = broker.cancel_subtask(&worker, target, "stop").unwrap_err();
+            assert!(err.contains("not a subtask"), "{target}: {err}");
+        }
+        // ...and a reason is mandatory and bounded.
+        assert!(broker.cancel_subtask("1", &worker, "  ").is_err());
+        let long = "x".repeat(MAX_CANCEL_REASON_BYTES + 1);
+        assert!(broker.cancel_subtask("1", &worker, &long).is_err());
+        assert!(host.cancelled.lock().unwrap().is_empty(), "denials never reach the host");
+    }
+
+    #[tokio::test]
+    async fn rpc_cancel_and_status_require_their_arguments() {
+        let state = SharedSpawnState::new();
+        let broker = SpawnBroker::with_shared_state(base_policy(), "1", 0, state.clone(), MockLauncher::new())
+            .with_task_control_plane(StubControlPlane::new(), PathBuf::from("/proj/a"))
+            .with_subtask_host(StubSubtaskHost::default());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        // cancel only stops a live in-process run, so register one (MockLauncher
+        // does not).
+        state.insert_handle(worker.clone(), tokio::spawn(std::future::pending::<()>()));
+        let call = |name: &str, args: Value| {
+            broker.handle_rpc(
+                "1",
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": name, "arguments": args}}),
+            )
+        };
+        assert_eq!(call(CANCEL_SUBTASK_TOOL, json!({"subtask_id": worker}))["error"]["code"], json!(-32602));
+        assert_eq!(call(SUBTASK_STATUS_TOOL, json!({}))["error"]["code"], json!(-32602));
+        let resp = call(CANCEL_SUBTASK_TOOL, json!({"subtask_id": worker, "reason": "superseded"}));
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        let resp = call(SUBTASK_STATUS_TOOL, json!({"subtask_id": worker}));
+        let status: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(status["box_state"], json!("running"));
+    }
+
+    #[test]
+    fn cancel_subtask_refuses_a_descendant_with_no_live_in_process_run() {
+        // A descendant the broker already finished (no live handle) may since have
+        // been resumed by a human; cancel must not tear that session down (#1611).
+        let host = StubSubtaskHost::default();
+        let broker = host_broker("1", host.clone());
+        let worker = broker.run_subtask("1", "10").unwrap();
+        let err = broker.cancel_subtask("1", &worker, "superseded").unwrap_err();
+        assert!(err.contains("no in-flight run"), "{err}");
+        assert!(host.cancelled.lock().unwrap().is_empty(), "denials never reach the host");
+    }
+
+    // --- request_user (task #1583) ---------------------------------------
+
+    fn asking_broker(host: StubSubtaskHost) -> SpawnBroker<MockLauncher> {
+        fast_timing(host_broker("7", host))
+    }
+
+    #[test]
+    fn request_user_blocks_until_the_answer_then_closes_the_request() {
+        let host = StubSubtaskHost {
+            answer_after: Some(3),
+            ..Default::default()
+        };
+        let broker = asking_broker(host.clone());
+        let answer = broker.request_user("7", None, "  Merge #12?  ", None).unwrap();
+        assert_eq!(answer, UserAnswer { answered: true, timed_out: false, answer: Some("yes, merge it".to_owned()) });
+        assert_eq!(*host.answer_polls.lock().unwrap(), 3, "polled until answered, not before");
+        assert_eq!(host.asked.lock().unwrap()[0], ("7".to_owned(), "Merge #12?".to_owned(), 900));
+        assert_eq!(*host.ended.lock().unwrap(), [("7".to_owned(), true)]);
+    }
+
+    #[test]
+    fn request_user_times_out_within_its_bound_and_restores_the_task() {
+        let host = StubSubtaskHost::default();
+        let broker = asking_broker(host.clone());
+        let started = Instant::now();
+        let answer = broker
+            .request_user("7", None, "anyone?", Some(Duration::from_secs(1)))
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(answer.timed_out && !answer.answered && answer.answer.is_none());
+        assert_eq!(*host.ended.lock().unwrap(), [("7".to_owned(), false)]);
+        // An absurd timeout is clamped to the ceiling before reaching the host.
+        let host = StubSubtaskHost { answer_after: Some(1), ..Default::default() };
+        asking_broker(host.clone()).request_user("7", None, "q", Some(Duration::from_secs(86_400))).unwrap();
+        assert_eq!(host.asked.lock().unwrap()[0].2, MAX_REQUEST_USER_TIMEOUT.as_secs());
+    }
+
+    #[test]
+    fn request_user_is_only_for_the_callers_own_task() {
+        let host = StubSubtaskHost { answer_after: Some(1), ..Default::default() };
+        let broker = asking_broker(host.clone());
+        let worker = broker.run_subtask("7", "10").unwrap();
+        // The root cannot pause its own subtask, nor any other task...
+        for other in [worker.as_str(), "99"] {
+            let err = broker.request_user("7", Some(other), "q", None).unwrap_err();
+            assert!(err.contains("own task"), "{other}: {err}");
+        }
+        // ...and a worker cannot pause its parent.
+        let err = broker.request_user(&worker, Some("7"), "q", None).unwrap_err();
+        assert!(err.contains("own task"), "{err}");
+        assert!(host.asked.lock().unwrap().is_empty(), "denials never reach the host");
+        // Naming itself explicitly is fine; a worker asks about its own task.
+        broker.request_user(&worker, Some(&worker), "q", None).unwrap();
+        assert_eq!(host.asked.lock().unwrap()[0].0, worker);
+        // Empty / oversized questions and an unwired broker are refused.
+        assert!(broker.request_user("7", None, " ", None).is_err());
+        assert!(broker.request_user("7", None, &"q".repeat(MAX_QUESTION_BYTES + 1), None).is_err());
+        let unwired = SpawnBroker::new(base_policy(), "7", MockLauncher::new());
+        assert_eq!(unwired.request_user("7", None, "q", None).unwrap_err(), RESULTS_UNAVAILABLE);
+    }
+
+    #[test]
+    fn rpc_request_user_returns_the_answer_and_refuses_another_task() {
+        let host = StubSubtaskHost { answer_after: Some(1), ..Default::default() };
+        let broker = asking_broker(host);
+        let call = |args: Value| {
+            broker.handle_rpc(
+                "7",
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": REQUEST_USER_TOOL, "arguments": args}}),
+            )
+        };
+        assert_eq!(call(json!({}))["error"]["code"], json!(-32602));
+        let resp = call(json!({"question": "q", "task_id": 99}));
+        assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+        let resp = call(json!({"question": "Merge?", "timeout_seconds": 5}));
+        let answer: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(answer["answer"], json!("yes, merge it"));
     }
 }

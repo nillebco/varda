@@ -1118,7 +1118,7 @@ fn write_plan(config: &Config, task_path: &Path, plan: &str) -> Result<PathBuf> 
     Ok(plan_path)
 }
 
-fn write_recap(config: &Config, task_path: &Path, recap: &str) -> Result<PathBuf> {
+pub(crate) fn write_recap(config: &Config, task_path: &Path, recap: &str) -> Result<PathBuf> {
     let recap_dir = Path::new(&config.defaults.operations_dir).join("recaps");
     fs::create_dir_all(&recap_dir)
         .with_context(|| format!("failed to create recap directory {}", recap_dir.display()))?;
