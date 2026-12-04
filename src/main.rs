@@ -2457,9 +2457,11 @@ impl orchestration::TaskControlPlane for VardaTaskControlPlane {
     /// copy under the task lock ([`task::update_task_definition_fields`]):
     ///
     /// - an assignee must be headless-capable ([`routing::ensure_headless_agent`]);
-    /// - a sandbox must be centrally declared — a sandbox an included fragment
-    ///   added is refused — and [`repin_task_sandbox`] refuses an unknown name,
-    ///   a running task, and mounts the target would not allow;
+    /// - a sandbox must be ISOLATING (never the `local` provider, nor a declared
+    ///   sandbox whose `primitive` is `local`) and centrally declared — a sandbox
+    ///   an included fragment added is refused — and [`repin_task_sandbox`]
+    ///   refuses an unknown name, a running task, and mounts the target would not
+    ///   allow;
     /// - the operator's secret grant (`operator_secret_sandbox`, recorded only by
     ///   `varda task set-sandbox`) is never granted here, and is dropped when the
     ///   sandbox moves, so a resident re-pin can never carry or widen it.
@@ -2475,17 +2477,30 @@ impl orchestration::TaskControlPlane for VardaTaskControlPlane {
         if let Some(agent) = update.assignee.as_deref() {
             routing::ensure_headless_agent(&self.config, agent).map_err(|error| error.to_string())?;
         }
-        if let Some(sandbox) = update.sandbox.as_deref()
-            && self
-                .config
-                .sandboxes
-                .get(sandbox)
-                .is_some_and(|sandbox| sandbox.untrusted)
-        {
-            return Err(format!(
-                "update_task denied: sandbox '{sandbox}' is declared by an included fragment, \
-                 not the central config; only an operator can pin a task to it"
-            ));
+        if let Some(sandbox) = update.sandbox.as_deref() {
+            let declared = self.config.sandboxes.get(sandbox);
+            // Isolation floor: a resident re-pin can never move a task OUT of a
+            // sandbox. The broker's `deny_sandboxes` already refuses the NAME
+            // `local` (and resident launch gate G7 requires it), but the host
+            // seam re-checks isolation independently so the invariant holds even
+            // if a policy ever permits the name, and so a centrally-declared
+            // sandbox whose `primitive` is `local` (no isolation under another
+            // name) is refused too. `local` is the default provider, not a
+            // `[sandboxes.*]` entry, so it is caught by name, not by `declared`.
+            if sandbox == config::DEFAULT_SANDBOX_PROVIDER
+                || declared.is_some_and(|sandbox| sandbox.primitive == "local")
+            {
+                return Err(format!(
+                    "update_task denied: sandbox '{sandbox}' is not isolating (primitive 'local'); \
+                     a resident re-pin can never move a task out of its sandbox"
+                ));
+            }
+            if declared.is_some_and(|sandbox| sandbox.untrusted) {
+                return Err(format!(
+                    "update_task denied: sandbox '{sandbox}' is declared by an included fragment, \
+                     not the central config; only an operator can pin a task to it"
+                ));
+            }
         }
 
         let mut fields = Vec::new();
@@ -7178,6 +7193,42 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("not found"), "{err}");
         assert_eq!(std::fs::read_to_string(&definition).unwrap(), before);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn update_task_refuses_a_non_isolating_sandbox() {
+        use orchestration::TaskControlPlane;
+        let (root, project, definition, mut config) = update_task_fixture("nonisolating");
+        // A centrally-declared sandbox whose primitive is `local` runs un-sandboxed
+        // under another name; the host isolation floor must refuse it even though
+        // it is trusted (not fragment-declared) and configured.
+        config.sandboxes.insert(
+            "bare".to_owned(),
+            config::SandboxConfig {
+                primitive: "local".to_owned(),
+                ..Default::default()
+            },
+        );
+        let before = std::fs::read_to_string(&definition).unwrap();
+        let plane = VardaTaskControlPlane::new(config.clone());
+        for name in ["local", "bare"] {
+            let err = plane
+                .update_task(
+                    &project,
+                    7,
+                    &orchestration::TaskUpdate {
+                        sandbox: Some(name.to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(err.contains("not isolating"), "{name}: {err}");
+        }
+        // Neither the definition nor the operations pin moved.
+        assert_eq!(std::fs::read_to_string(&definition).unwrap(), before);
+        let state = task::load_task(&definition).unwrap();
+        assert_eq!(state.frontmatter.sandbox.as_deref(), Some("worker"));
         std::fs::remove_dir_all(&root).ok();
     }
 
