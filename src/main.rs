@@ -2536,6 +2536,24 @@ impl orchestration::TaskControlPlane for VardaTaskControlPlane {
         let summary = self
             .find(project_path, id)
             .ok_or_else(|| format!("task '{id}' not found in this project"))?;
+        // The resident's standing brief is immutable from the box (#1633): only
+        // its replaceable sections change, and only a resident task has them. The
+        // broker already limits `section` to the caller's own task; this is the
+        // host's independent check of what that task is.
+        let resident = is_resident_task_path(&summary.path);
+        if update.section.is_some() && !resident {
+            return Err(format!(
+                "update_task denied: task '{id}' is not a resident task; `section` only sets \
+                 the resident's Current state / Current instructions"
+            ));
+        }
+        if update.body_addendum.is_some() && resident {
+            return Err(
+                "update_task denied: the resident brief does not take addenda; set its \
+                 Current state / Current instructions section instead"
+                    .to_owned(),
+            );
+        }
         if let Some(agent) = update.assignee.as_deref() {
             routing::ensure_headless_agent(&self.config, agent).map_err(|error| error.to_string())?;
         }
@@ -2583,10 +2601,13 @@ impl orchestration::TaskControlPlane for VardaTaskControlPlane {
             update.max_continuations.is_some(),
         );
         note(task::RoutingField::MaxToolCalls, "max_tool_calls", update.max_tool_calls.is_some());
-        let write_body = update.body_addendum.is_some();
-        if write_body {
+        if update.body_addendum.is_some() {
             updated.push("body".to_owned());
         }
+        if update.section.is_some() {
+            updated.push("section".to_owned());
+        }
+        let write_body = update.body_addendum.is_some() || update.section.is_some();
 
         let paths = task::update_task_definition_fields(
             &self.config,
@@ -2618,6 +2639,10 @@ impl orchestration::TaskControlPlane for VardaTaskControlPlane {
                 }
                 if let Some(addendum) = &update.body_addendum {
                     doc.body = append_body_addendum(&doc.body, addendum);
+                }
+                if let Some(section) = &update.section {
+                    doc.body =
+                        task::replace_body_section(&doc.body, &section.heading, &section.content);
                 }
                 Ok(())
             },
@@ -8491,6 +8516,59 @@ mod tests {
         assert!(state.body.contains("Also do Y."));
         // A resident re-pin never carries an operator secret grant.
         assert_eq!(state.sandbox_selection(&config), Some(("wide", false)));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn update_task_section_replaces_the_resident_section_in_definition_and_state() {
+        use orchestration::TaskControlPlane;
+        let (root, project, _definition, config) = update_task_fixture("section");
+        let resident = project.join(".varda/tasks/8-resident-orchestrator.md");
+        std::fs::write(
+            &resident,
+            "---\nid: 8\nassignee: claude-worker\nsandbox: worker\n---\n\n# Resident\n\nStanding brief.\n\n## Current state (2026-12-04)\n\n- old\n",
+        )
+        .unwrap();
+        let plane = VardaTaskControlPlane::new(config.clone());
+        let section = |heading: &str, content: &str| orchestration::TaskUpdate {
+            section: Some(orchestration::SectionUpdate {
+                heading: heading.to_owned(),
+                content: content.to_owned(),
+            }),
+            ..Default::default()
+        };
+        let result = plane
+            .update_task(&project, 8, &section("Current state (2026-12-05)", "- new"))
+            .expect("section replace lands");
+        assert!(result.definition_updated);
+        assert_eq!(result.updated, ["section"]);
+        plane
+            .update_task(&project, 8, &section("Current instructions", "Do Z."))
+            .expect("missing section is created");
+
+        let text = std::fs::read_to_string(&resident).unwrap();
+        assert!(
+            text.ends_with(
+                "# Resident\n\nStanding brief.\n\n## Current state (2026-12-05)\n\n- new\n\n## Current instructions\n\nDo Z.\n"
+            ),
+            "{text}"
+        );
+        let summary = plane.find(&project, 8).expect("state exists");
+        let state = std::fs::read_to_string(&summary.path).unwrap();
+        assert!(state.contains("## Current state (2026-12-05)\n\n- new\n"), "{state}");
+        assert!(!state.contains("- old"), "{state}");
+
+        // Only a resident task has replaceable sections, and its brief takes no addenda.
+        let err = plane
+            .update_task(&project, 7, &section("Current state", "x"))
+            .unwrap_err();
+        assert!(err.contains("not a resident task"), "{err}");
+        let addendum = orchestration::TaskUpdate {
+            body_addendum: Some("Operator decisions".to_owned()),
+            ..Default::default()
+        };
+        let err = plane.update_task(&project, 8, &addendum).unwrap_err();
+        assert!(err.contains("does not take addenda"), "{err}");
         std::fs::remove_dir_all(&root).ok();
     }
 
