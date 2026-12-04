@@ -64,6 +64,7 @@ const SECRET_KEY_WORDS: &[&str] = &[
 /// preserved, so a redacted log tail keeps its line count.
 pub fn redact_secrets(text: &str) -> String {
     let orphan_keys = orphan_pem_ranges(text);
+    let mut orphan_idx = 0;
     let mut out = String::with_capacity(text.len());
     let mut in_private_key = false;
     // Indentation of a `secret_key: |` header whose block-scalar body is being
@@ -91,9 +92,16 @@ pub fn redact_secrets(text: &str) -> String {
         if let Some(indent) = yaml_secret_block_header(body) {
             yaml_secret_block = Some(indent);
         }
+        // Ranges are sorted and disjoint and lines arrive in order, so a
+        // cursor keeps this lookup amortized O(1) per line; scanning from the
+        // first range for every line is quadratic on a tail that holds many
+        // cut key blocks (#1622).
+        while orphan_idx < orphan_keys.len() && orphan_keys[orphan_idx].1 <= line_start {
+            orphan_idx += 1;
+        }
         if let Some(&(start, end)) = orphan_keys
-            .iter()
-            .find(|(s, e)| line_start >= *s && line_start < *e)
+            .get(orphan_idx)
+            .filter(|(s, e)| line_start >= *s && line_start < *e)
         {
             // A private key block whose BEGIN line is missing (a tail cut
             // inside the block): redact the body through the END marker,
@@ -632,6 +640,19 @@ mod tests {
     }
 
     #[test]
+    fn orphan_lookup_handles_ranges_separated_by_plain_lines() {
+        let text = "AAAA\n-----END RSA PRIVATE KEY-----\nplain one\nplain two\n\
+                    BBBB\n-----END RSA PRIVATE KEY-----\nplain three\n";
+        let out = redact_secrets(text);
+        assert!(!out.contains("AAAA"), "{out}");
+        assert!(!out.contains("BBBB"), "{out}");
+        for kept in ["plain one", "plain two", "plain three"] {
+            assert!(out.contains(kept), "{kept} lost: {out}");
+        }
+        assert_eq!(out.lines().count(), text.lines().count(), "{out}");
+    }
+
+    #[test]
     fn redacts_bearer_and_basic_tokens_after_tabs() {
         let text = "Bearer\tabc123tok\nsent basic \t dXNlcjpwYXNz now\nbearers are fine\nbearer\n";
         let out = redact_secrets(text);
@@ -653,6 +674,15 @@ mod tests {
             format!("password: |\n{}", "  x\n".repeat(big / 4)),
             "eyJ".repeat(big / 3),
             "a+".repeat(big / 2),
+            // Many cut PEM blocks followed by plain lines: the orphan-range
+            // lookup must not re-scan earlier ranges for every line (#1622).
+            // Sized so a quadratic lookup blows the bound (~30 s) while a
+            // linear one stays far below it.
+            format!(
+                "{}{}",
+                "AAAA\n-----END RSA PRIVATE KEY-----\n".repeat(big / 16),
+                "plain line\n".repeat(big / 16)
+            ),
         ] {
             let started = std::time::Instant::now();
             let _ = redact_secrets(&text);
