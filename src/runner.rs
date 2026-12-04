@@ -14,7 +14,7 @@ use crate::agent::{
     recap_requires_user_interaction,
 };
 use crate::config::Config;
-use crate::task::{TaskDocument, TaskStatus, load_task, write_task};
+use crate::task::{TaskDocument, TaskStatus, load_task};
 
 /// Maximum bytes of session log content embedded in the interpretation prompt body.
 /// Larger logs are truncated, keeping the tail (most recent activity).
@@ -355,7 +355,7 @@ async fn run_auto_resume_loop(
             task.frontmatter
                 .agent_session_logs
                 .push(log_path.display().to_string());
-            write_task(task)?;
+            persist_run_progress(task)?;
             write_session_log(
                 &log_path,
                 &format!(
@@ -401,7 +401,7 @@ async fn run_auto_resume_loop(
                     task.frontmatter
                         .agent_session_logs
                         .push(log_path.display().to_string());
-                    write_task(task)?;
+                    persist_run_progress(task)?;
                     let logged_resume = if resume_template.contains("{prompt}")
                         && resume.contains("OPERATOR STEERING INPUT")
                     {
@@ -590,14 +590,6 @@ pub async fn run_task(
 ) -> Result<RunOutcome> {
     let mut task = load_task(task_path)?;
 
-    if task.frontmatter.status != TaskStatus::Ready {
-        bail!(
-            "task {} is not ready; current status is {:?}",
-            task_path.display(),
-            task.frontmatter.status
-        );
-    }
-
     // Hint reflects the effective ceiling (not the legacy 600s) so the agent
     // plans against its real budget instead of self-scoping early.
     let timeout = Duration::from_secs(
@@ -608,12 +600,7 @@ pub async fn run_task(
     );
     let session_id = Uuid::new_v4().to_string();
     let session_log_path = session_log_path(config, &session_id);
-    task.set_status(TaskStatus::Running);
-    task.frontmatter.agent_session_ids.push(session_id.clone());
-    task.frontmatter
-        .agent_session_logs
-        .push(session_log_path.display().to_string());
-    write_task(&task)?;
+    start_run(&mut task, &session_id, &session_log_path)?;
     crate::tracker::push::push_and_save(config, &mut task).await;
 
     write_session_log(
@@ -699,7 +686,7 @@ pub async fn run_task(
                 task.frontmatter
                     .agent_resume_commands
                     .push(persisted_resume.clone());
-                write_task(&task)?;
+                persist_run_progress(&task)?;
                 eprintln!("captured resume command: {persisted_resume}");
             }
             if agent_skips_recap(config, agent_name) {
@@ -790,14 +777,6 @@ pub async fn resume_interactive_task(
 ) -> Result<RunOutcome> {
     let mut task = load_task(task_path)?;
 
-    if task.frontmatter.status != TaskStatus::Ready {
-        bail!(
-            "task {} is not ready; current status is {:?}",
-            task_path.display(),
-            task.frontmatter.status
-        );
-    }
-
     // Hint reflects the effective ceiling (not the legacy 600s) so the agent
     // plans against its real budget instead of self-scoping early.
     let timeout = Duration::from_secs(
@@ -808,12 +787,7 @@ pub async fn resume_interactive_task(
     );
     let session_id = Uuid::new_v4().to_string();
     let session_log_path = session_log_path(config, &session_id);
-    task.set_status(TaskStatus::Running);
-    task.frontmatter.agent_session_ids.push(session_id.clone());
-    task.frontmatter
-        .agent_session_logs
-        .push(session_log_path.display().to_string());
-    write_task(&task)?;
+    start_run(&mut task, &session_id, &session_log_path)?;
     crate::tracker::push::push_and_save(config, &mut task).await;
 
     write_session_log(
@@ -852,7 +826,7 @@ pub async fn resume_interactive_task(
             // fallback's own `run_task` bails with "not ready" instead of
             // starting the fresh session it was meant to fall back to.
             task.set_status(TaskStatus::Ready);
-            write_task(&task)?;
+            persist_run_progress(&task)?;
             return Err(error).with_context(|| {
                 format!(
                     "failed to resume interactive agent session for {}",
@@ -868,7 +842,7 @@ pub async fn resume_interactive_task(
         task.frontmatter
             .agent_resume_commands
             .push(resume.to_owned());
-        write_task(&task)?;
+        persist_run_progress(&task)?;
         eprintln!("captured resume command: {resume}");
     }
 
@@ -936,17 +910,70 @@ pub async fn resume_interactive_task(
     })
 }
 
+fn start_run(task: &mut TaskDocument, session_id: &str, log: &Path) -> Result<()> {
+    let path = task.path.clone();
+    crate::task::update_task_locked(&path, |fresh| {
+        if fresh.frontmatter.status != TaskStatus::Ready {
+            bail!(
+                "task {} is not ready; current status is {:?}",
+                path.display(),
+                fresh.frontmatter.status
+            );
+        }
+        fresh.set_status(TaskStatus::Running);
+        fresh
+            .frontmatter
+            .agent_session_ids
+            .push(session_id.to_owned());
+        fresh
+            .frontmatter
+            .agent_session_logs
+            .push(log.display().to_string());
+        copy_run_progress(task, fresh);
+        task.frontmatter
+            .external
+            .clone_from(&fresh.frontmatter.external);
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+fn copy_run_progress(fresh: &mut TaskDocument, run: &TaskDocument) {
+    fresh.frontmatter.status = run.frontmatter.status;
+    fresh
+        .frontmatter
+        .agent_session_ids
+        .clone_from(&run.frontmatter.agent_session_ids);
+    fresh
+        .frontmatter
+        .agent_session_logs
+        .clone_from(&run.frontmatter.agent_session_logs);
+    fresh
+        .frontmatter
+        .agent_resume_commands
+        .clone_from(&run.frontmatter.agent_resume_commands);
+}
+
+fn persist_run_progress(task: &TaskDocument) -> Result<()> {
+    crate::task::update_task_locked(&task.path, |fresh| {
+        copy_run_progress(fresh, task);
+        Ok(true)
+    })?;
+    Ok(())
+}
+
 /// Persist the end-of-run status, recap and session metadata under the per-task
-/// lock, keeping the file's current tracker-owned `external` block and body
-/// (a concurrent `varda sync` may have advanced them during the run), then
-/// refresh `task.external` so the following tracker push starts from it.
+/// lock. Keep routing and tracker changes made after the run started.
 fn persist_settled_task(task: &mut TaskDocument) -> Result<()> {
-    let settled = task.frontmatter.clone();
     let mut external = None;
     crate::task::update_task_locked(&task.path, |fresh| {
+        copy_run_progress(fresh, task);
+        fresh
+            .frontmatter
+            .recaps
+            .clone_from(&task.frontmatter.recaps);
+        fresh.frontmatter.requires_user = task.frontmatter.requires_user;
         external = fresh.frontmatter.external.clone();
-        fresh.frontmatter = settled;
-        fresh.frontmatter.external = external.clone();
         Ok(true)
     })?;
     task.frontmatter.external = external;
@@ -970,7 +997,7 @@ pub async fn plan_task(
     task_path: &Path,
     client: &impl AgentClient,
 ) -> Result<PlanOutcome> {
-    let mut task = load_task(task_path)?;
+    let task = load_task(task_path)?;
 
     // Hint reflects the effective ceiling (not the legacy 600s) so the agent
     // plans against its real budget instead of self-scoping early.
@@ -1026,8 +1053,10 @@ pub async fn plan_task(
     };
 
     let plan_path = write_plan(config, task_path, &result.recap)?;
-    task.set_plan(plan_path.display().to_string());
-    write_task(&task)?;
+    crate::task::update_task_locked(&task.path, |fresh| {
+        fresh.set_plan(plan_path.display().to_string());
+        Ok(true)
+    })?;
 
     Ok(PlanOutcome { plan_path })
 }
@@ -1111,14 +1140,7 @@ fn is_bare_shell(agent: &crate::config::AgentConfig) -> bool {
         Some(command) => (command, agent.interactive_args.as_deref().unwrap_or_default()),
         None => (agent.command.as_str(), agent.args.as_slice()),
     };
-    let program = Path::new(command)
-        .file_stem()
-        .and_then(|n| n.to_str())
-        .unwrap_or(command);
-    let shell = ["sh", "bash", "zsh", "dash", "ash", "fish", "pwsh", "powershell", "cmd"]
-        .iter()
-        .any(|s| program.eq_ignore_ascii_case(s));
-    shell && args.is_empty()
+    crate::config::is_shell_command(command) && args.is_empty()
 }
 
 /// Minimal, non-LLM-produced recap used in place of the interpreter pass when
@@ -1673,6 +1695,40 @@ mod tests {
         .expect_err("empty output should retain the budget verdict");
         assert!(synthesized.requires_user);
         assert!(synthesized.recap.starts_with("# Operation Budget Reached"));
+    }
+
+    #[test]
+    fn run_checkpoints_and_settlement_preserve_a_new_routing_pin() {
+        let root = std::env::temp_dir().join(format!("varda-run-routing-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("task.md");
+        fs::write(&path, "---\nstatus: ready\nassignee: old\n---\n\n# Task\n").unwrap();
+        let mut run = load_task(&path).unwrap();
+        let mut stale = run.clone();
+        let log = root.join("session.log");
+        start_run(&mut run, "first", &log).unwrap();
+        assert!(start_run(&mut stale, "second", &log).is_err());
+        crate::task::update_task_locked(&path, |fresh| {
+            fresh.set_assignee("next");
+            Ok(true)
+        })
+        .unwrap();
+        run.frontmatter.agent_session_ids.push("session".to_owned());
+        persist_run_progress(&run).unwrap();
+        let checkpoint = load_task(&path).unwrap();
+        assert_eq!(checkpoint.frontmatter.assignee.as_deref(), Some("next"));
+        assert_eq!(
+            checkpoint.frontmatter.agent_session_ids,
+            ["first", "session"]
+        );
+        run.set_status(TaskStatus::Review);
+        run.set_recap("recap");
+        persist_settled_task(&mut run).unwrap();
+        let settled = load_task(&path).unwrap();
+        assert_eq!(settled.frontmatter.assignee.as_deref(), Some("next"));
+        assert_eq!(settled.frontmatter.status, TaskStatus::Review);
+        assert_eq!(settled.frontmatter.recaps, ["recap"]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

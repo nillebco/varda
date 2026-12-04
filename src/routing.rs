@@ -266,14 +266,10 @@ fn resolve_selection(config: &Config, name: &str) -> (String, Option<String>, Op
     }
 }
 
-/// Refuse a pin that headless dispatch cannot run, AT SET TIME (task #1576).
-/// `name` may be an agent or a role; it must resolve to a configured agent
-/// with non-empty headless `args`. An interactive-only entry (e.g.
-/// `command = "sh"` with only `interactive_args`) used to be accepted by
-/// `task update --set-agent` / `task add --agent` and fail only at dispatch,
-/// where the task brief is piped into the bare shell ("sh: 1: You: not
-/// found"). Callers that pin an assignee for a headless run invoke this
-/// before writing anything.
+/// Validate an explicit pin for a headless run. ACP launches the configured
+/// command as a subprocess, so a standalone stdin-driven command can use zero
+/// arguments, even if it has a separate interactive command. Bare shells
+/// and supported interactive CLIs require arguments for headless use.
 pub fn ensure_headless_agent(config: &Config, name: &str) -> Result<()> {
     let backend = resolve_backend(config, name);
     let Some(agent) = config.agents.get(backend) else {
@@ -282,7 +278,10 @@ pub fn ensure_headless_agent(config: &Config, name: &str) -> Result<()> {
              add an `[agents.{name}]` entry (or a role pointing at one) before pinning it"
         );
     };
-    if agent.args.is_empty() {
+    if agent.args.is_empty()
+        && (crate::config::is_shell_command(&agent.command)
+            || crate::config::agent_cli_kind(&agent.command, &agent.args).is_some())
+    {
         bail!(
             "agent '{name}' is interactive-only: [agents.{backend}] has no headless `args`, \
              so a headless dispatch would pipe the task brief into `{}`. \
@@ -492,6 +491,26 @@ mod tests {
         let error = ensure_headless_agent(&config, "dev-lead")
             .expect_err("a role with an interactive-only backend must be refused");
         assert!(error.to_string().contains("interactive-only"), "{error}");
+    }
+
+    #[test]
+    fn ensure_headless_agent_accepts_a_zero_argument_subprocess_from_an_include() {
+        let root = std::env::temp_dir().join(format!("varda-agent-pin-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            "include = [\"agents.toml\"]\nrequires_commands = [\"varda-pr20-missing-runtime-tool\"]\n[defaults]\ntimeout_seconds = 600\noperations_dir = \"operations\"\n[roles.reader]\nbackend = \"stdin-agent\"\n",
+        ).unwrap();
+        fs::write(
+            root.join("agents.toml"),
+            "[agents.stdin-agent]\nkind = \"acp\"\ncommand = \"/bin/cat\"\ninteractive_command = \"/bin/sh\"\n",
+        ).unwrap();
+        let config = crate::config::resolve_config_for_task_update(&config_path).unwrap();
+        assert!(crate::config::resolve_config(&config_path).is_err());
+        ensure_headless_agent(&config, "stdin-agent").unwrap();
+        ensure_headless_agent(&config, "reader").unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
