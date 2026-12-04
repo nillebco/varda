@@ -357,8 +357,8 @@ fn parse_task_raw(path: &Path) -> Result<TaskDocument> {
 }
 
 /// If `task` is a home STATE file (i.e. NOT itself sitting inside a repo-local
-/// DEFINITION store) whose project carries a `.varda/tasks/<id>-*.md` DEFINITION
-/// with a matching id, replace `task.body` with that definition's CURRENT body.
+/// DEFINITION store) whose project carries a definition named `<id>-*.md` or
+/// `<id>.md` with a matching id, replace `task.body` with its current body.
 /// This is what makes a post-creation edit to the repo file visible without a
 /// re-sync step: the home copy written at materialization time is treated as a
 /// one-shot seed, never the read authority for content, once a live definition
@@ -373,9 +373,9 @@ fn parse_task_raw(path: &Path) -> Result<TaskDocument> {
 /// with a matching id, or `task.path` is already inside the definition store
 /// (the doc being loaded IS the definition, so its body is already live).
 ///
-/// Returns `Err` if the store exists but can't be enumerated, a candidate
-/// definition file can't be parsed, or multiple definition files claim the
-/// same id (see [`find_definition_document`]) — never silently swallowed.
+/// Warns and skips stores that can't be located and definitions whose id
+/// doesn't match their filename. Returns `Err` if the store can't be
+/// enumerated, a candidate can't be parsed, or multiple definitions match.
 fn overlay_repo_definition_body(task: &mut TaskDocument) -> Result<()> {
     if let Some(doc) = definition_document_for_task(task)? {
         task.body = doc.body;
@@ -464,35 +464,37 @@ pub fn sync_definition_fields_from_repo(task: &mut TaskDocument) -> Result<()> {
 /// `.varda/` directory, no definition store yet, or `task.path` is already
 /// inside the definition store (the doc being loaded IS the definition, so
 /// there's nothing to overlay it with).
-fn definition_store_for(task: &TaskDocument) -> Result<Option<(PathBuf, u64)>> {
-    let Some(id) = task.frontmatter.id else {
-        return Ok(None);
-    };
-    let Some(project) = task.frontmatter.policy_project() else {
-        return Ok(None);
-    };
-    Ok(existing_repo_task_store(Path::new(project))?
+fn definition_store_for(task: &TaskDocument) -> Option<(PathBuf, u64)> {
+    let id = task.frontmatter.id?;
+    let project = task.frontmatter.policy_project()?;
+    existing_repo_task_store(Path::new(project))
         .filter(|store| !path_is_within(&task.path, store))
-        .map(|store| (store, id)))
+        .map(|store| (store, id))
 }
 
-fn existing_repo_task_store(project: &Path) -> Result<Option<PathBuf>> {
+fn existing_repo_task_store(project: &Path) -> Option<PathBuf> {
     let varda_dir = project.join(REPO_VARDA_DIRNAME);
-    match fs::metadata(&varda_dir) {
-        Ok(metadata) if !metadata.is_dir() => return Ok(None),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to inspect {}", varda_dir.display()));
+    let store = varda_dir.join(REPO_TASKS_DIRNAME);
+    for path in [&varda_dir, &store] {
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) if path == &varda_dir => return None,
+            Ok(_) => {
+                eprintln!("warning: task store {} is not a directory", path.display());
+                return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                eprintln!("warning: failed to inspect {}: {error}", path.display());
+                return None;
+            }
         }
     }
-    let store = varda_dir.join(REPO_TASKS_DIRNAME);
-    Ok(store.try_exists()?.then_some(store))
+    Some(store)
 }
 
 fn definition_document_for_task(task: &TaskDocument) -> Result<Option<TaskDocument>> {
-    let Some((store, id)) = definition_store_for(task)? else {
+    let Some((store, id)) = definition_store_for(task) else {
         return Ok(None);
     };
     find_definition_document(&store, id)
@@ -501,36 +503,30 @@ fn definition_document_for_task(task: &TaskDocument) -> Result<Option<TaskDocume
 /// Whether `path` lives inside `ancestor`, comparing canonicalized paths when
 /// possible (falling back to the raw paths if either cannot be canonicalized,
 /// e.g. because `path` does not exist).
-fn path_is_within(path: &Path, ancestor: &Path) -> bool {
+pub(crate) fn path_is_within(path: &Path, ancestor: &Path) -> bool {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let ancestor = ancestor.canonicalize().unwrap_or_else(|_| ancestor.to_path_buf());
     path.starts_with(&ancestor)
 }
 
-/// Find the definition in the repo store. Standard filenames narrow the
-/// parse to one file. Legacy filenames are matched by frontmatter.
+/// Find the definition in the repo store by its numeric filename prefix.
 fn find_definition_document(store: &Path, id: u64) -> Result<Option<TaskDocument>> {
     let mut candidates = Vec::new();
-    let mut legacy = Vec::new();
-    collect_definition_candidates(store, id, &mut candidates, &mut legacy)?;
+    collect_definition_candidates(store, id, &mut candidates)?;
     let mut documents = Vec::new();
     for path in candidates {
         let doc = parse_task_raw(&path)
             .with_context(|| format!("failed to parse task definition {}", path.display()))?;
         if doc.frontmatter.id != Some(id) {
-            bail!(
-                "task definition {} has a different id from its filename",
-                path.display()
+            eprintln!(
+                "warning: skipped task definition {}: expected id {id}, found {:?}",
+                path.display(),
+                doc.frontmatter.id
             );
+            continue;
         }
         documents.push(doc);
     }
-    documents.extend(
-        legacy
-            .iter()
-            .filter_map(|path| parse_task_raw(path).ok())
-            .filter(|doc| doc.frontmatter.id == Some(id)),
-    );
     match documents.len() {
         0 | 1 => Ok(documents.pop()),
         _ => bail!(
@@ -544,7 +540,6 @@ fn collect_definition_candidates(
     path: &Path,
     id: u64,
     candidates: &mut Vec<PathBuf>,
-    legacy: &mut Vec<PathBuf>,
 ) -> Result<()> {
     for entry in fs::read_dir(path)
         .with_context(|| format!("failed to read task directory {}", path.display()))?
@@ -557,7 +552,7 @@ fn collect_definition_candidates(
             .with_context(|| format!("failed to inspect {}", entry_path.display()))?;
 
         if file_type.is_dir() {
-            collect_definition_candidates(&entry_path, id, candidates, legacy)?;
+            collect_definition_candidates(&entry_path, id, candidates)?;
             continue;
         }
 
@@ -573,10 +568,8 @@ fn collect_definition_candidates(
             .and_then(|name| name.to_str())
             .unwrap_or("");
         let prefix = stem.split_once('-').map_or(stem, |(prefix, _)| prefix);
-        match prefix.parse::<u64>() {
-            Ok(candidate_id) if candidate_id == id => candidates.push(entry_path),
-            Ok(_) => {}
-            Err(_) => legacy.push(entry_path),
+        if prefix.bytes().all(|byte| byte.is_ascii_digit()) && prefix.parse::<u64>() == Ok(id) {
+            candidates.push(entry_path);
         }
     }
 
@@ -926,7 +919,7 @@ fn write_definition(store: &Path, slug: &str, task: &TaskDocument) -> Result<Pat
 /// Persist a validated CLI secret selection in the repo definition, since
 /// resume reloads definition-owned bounds before launching.
 pub fn write_definition_secret_selection(task: &TaskDocument) -> Result<()> {
-    if let Some((store, id)) = definition_store_for(task)?
+    if let Some((store, id)) = definition_store_for(task)
         && let Some(definition) = find_definition_document(&store, id)?
         && definition.frontmatter.bounds.secrets != task.frontmatter.bounds.secrets
     {
@@ -1257,38 +1250,31 @@ fn write_task_and_definition_body_with(
         let content = fs::read_to_string(&definition.path).with_context(|| {
             format!("failed to read task definition {}", definition.path.display())
         })?;
-        let head_end = frontmatter_block_end(&content).with_context(|| {
+        let updated = replace_definition_body(&content, &task.body).with_context(|| {
             format!(
                 "definition {} has missing or unterminated frontmatter",
                 definition.path.display()
             )
         })?;
-        let head = &content[..head_end];
-        let updated = if head.ends_with('\n') {
-            let eol = if head.ends_with("\r\n") { "\r\n" } else { "\n" };
-            format!("{head}{eol}{}", task.body.trim_start())
-        } else {
-            // Closing fence at EOF has no terminator: infer the newline style
-            // from the first frontmatter line, and supply the fence terminator
-            // plus the blank-line separator ourselves.
-            let first_line = content.split('\n').next().unwrap_or("");
-            let eol = if first_line.ends_with('\r') { "\r\n" } else { "\n" };
-            format!("{head}{eol}{eol}{}", task.body.trim_start())
-        };
         definition_update = Some((definition.path, updated));
     }
     publish_task_update(&task.path, &home_text, definition_update)
 }
 
-/// A DEFINITION-owned routing field a setter commits through
-/// [`write_task_and_definition_routing`]. These are exactly the fields
+/// A DEFINITION-owned frontmatter field a setter commits through
+/// [`write_task_and_definition_routing`]. These are exactly the scalar fields
 /// [`sync_definition_fields_from_repo`] lets the DEFINITION win at dispatch,
 /// so a setter that wrote only the operations copy would be silently reverted
-/// on the next run (task #1576).
+/// on the next run (task #1576). The M10 cooperative bounds are included so the
+/// broker's `update_task` (task #1579) can re-bound a task durably.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutingField {
     Assignee,
     Sandbox,
+    IdleTimeout,
+    MaxSeconds,
+    MaxContinuations,
+    MaxToolCalls,
 }
 
 impl RoutingField {
@@ -1296,13 +1282,48 @@ impl RoutingField {
         match self {
             Self::Assignee => "assignee",
             Self::Sandbox => "sandbox",
+            Self::IdleTimeout => "idle_timeout",
+            Self::MaxSeconds => "max_seconds",
+            Self::MaxContinuations => "max_continuations",
+            Self::MaxToolCalls => "max_tool_calls",
         }
     }
 
-    fn value<'a>(self, frontmatter: &'a TaskFrontmatter) -> Option<&'a str> {
+    /// The field's value as YAML, `None` when unset.
+    fn value(self, frontmatter: &TaskFrontmatter) -> Option<serde_yaml::Value> {
+        let bounds = &frontmatter.bounds;
+        let value = match self {
+            Self::Assignee => serde_yaml::to_value(&frontmatter.assignee),
+            Self::Sandbox => serde_yaml::to_value(&frontmatter.sandbox),
+            Self::IdleTimeout => serde_yaml::to_value(bounds.idle_timeout),
+            Self::MaxSeconds => serde_yaml::to_value(&bounds.max_seconds),
+            Self::MaxContinuations => serde_yaml::to_value(bounds.max_continuations),
+            Self::MaxToolCalls => serde_yaml::to_value(bounds.max_tool_calls),
+        }
+        .ok()?;
+        (!value.is_null()).then_some(value)
+    }
+
+    /// The field's value as display text (strings unquoted), `None` when unset.
+    fn value_text(self, frontmatter: &TaskFrontmatter) -> Option<String> {
+        self.value(frontmatter).map(|value| match value {
+            serde_yaml::Value::String(text) => text,
+            serde_yaml::Value::Number(number) => number.to_string(),
+            other => serde_yaml::to_string(&other)
+                .map(|text| text.trim_end().to_owned())
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Copy this field from `from` onto `to`.
+    fn copy(self, from: &TaskFrontmatter, to: &mut TaskFrontmatter) {
         match self {
-            Self::Assignee => frontmatter.assignee.as_deref(),
-            Self::Sandbox => frontmatter.sandbox.as_deref(),
+            Self::Assignee => to.assignee = from.assignee.clone(),
+            Self::Sandbox => to.sandbox = from.sandbox.clone(),
+            Self::IdleTimeout => to.bounds.idle_timeout = from.bounds.idle_timeout,
+            Self::MaxSeconds => to.bounds.max_seconds = from.bounds.max_seconds.clone(),
+            Self::MaxContinuations => to.bounds.max_continuations = from.bounds.max_continuations,
+            Self::MaxToolCalls => to.bounds.max_tool_calls = from.bounds.max_tool_calls,
         }
     }
 }
@@ -1315,6 +1336,28 @@ pub fn update_task_fields(
     field: Option<RoutingField>,
     update: impl FnOnce(&mut TaskDocument) -> Result<()>,
 ) -> Result<(Vec<PathBuf>, Option<String>)> {
+    let fields: Vec<RoutingField> = field.into_iter().collect();
+    let mut previous = None;
+    let paths = update_task_definition_fields(config, path, &fields, false, |doc| {
+        previous = field.and_then(|field| field.value_text(&doc.frontmatter));
+        update(doc)
+    })?;
+    Ok((paths, previous))
+}
+
+/// Like [`update_task_fields`], for several DEFINITION-owned `fields` at once
+/// and, when `write_body` is set, the task BODY too (task #1579). The edit sees
+/// the effective document (definition fields synced, definition body overlaid)
+/// so an appended body addendum extends the live brief rather than a stale
+/// operations snapshot; both are then written through to the definition and the
+/// operations copy in one staged publish. Returns every path written.
+pub fn update_task_definition_fields(
+    config: &Config,
+    path: &Path,
+    fields: &[RoutingField],
+    write_body: bool,
+    update: impl FnOnce(&mut TaskDocument) -> Result<()>,
+) -> Result<Vec<PathBuf>> {
     let seed = if let Some((definition, repo_root)) = repo_definition_location(config, path)? {
         let doc = parse_task_raw(&definition)?;
         let id = doc
@@ -1349,6 +1392,8 @@ pub fn update_task_fields(
     } else {
         None
     };
+    let state_store = Path::new(&config.defaults.operations_dir).join("tasks");
+    let is_operations_state = seed.is_some() || path_is_within(path, &state_store);
     let home = seed.as_ref().map_or(path, |doc| doc.path.as_path());
     let _lock = TaskLock::acquire(home, TASK_LOCK_TIMEOUT)?;
     let mut doc = if seed.is_some() && !home.try_exists()? {
@@ -1372,22 +1417,29 @@ pub fn update_task_fields(
         doc
     };
 
-    let Some(field) = field else {
+    if fields.is_empty() && !write_body {
         update(&mut doc)?;
         write_task(&doc)?;
-        return Ok((vec![doc.path], None));
-    };
+        return Ok(vec![doc.path]);
+    }
     let mut effective = doc.clone();
     sync_definition_fields_from_repo(&mut effective)?;
-    let previous = field.value(&effective.frontmatter).map(str::to_owned);
+    if write_body {
+        overlay_repo_definition_body(&mut effective)?;
+    }
     update(&mut effective)?;
     doc.frontmatter.status = effective.frontmatter.status;
-    match field {
-        RoutingField::Assignee => doc.frontmatter.assignee = effective.frontmatter.assignee,
-        RoutingField::Sandbox => doc.frontmatter.sandbox = effective.frontmatter.sandbox,
+    for field in fields {
+        field.copy(&effective.frontmatter, &mut doc.frontmatter);
+        if *field == RoutingField::Sandbox && is_operations_state {
+            doc.frontmatter.operator_secret_sandbox =
+                effective.frontmatter.operator_secret_sandbox.clone();
+        }
     }
-    let paths = write_task_and_definition_routing(&doc, &[field])?;
-    Ok((paths, previous))
+    if write_body {
+        doc.body = effective.body;
+    }
+    write_task_and_definition(&doc, fields, write_body)
 }
 
 fn repo_definition_location(config: &Config, path: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
@@ -1437,9 +1489,21 @@ pub fn task_brief_path(config: &Config, path: &Path) -> Result<PathBuf> {
 /// definition failure (read-only mount, parse error) leaves the operations copy
 /// untouched and the caller gets a loud error — never a "success" dispatch will
 /// revert. Returns every path written (home file first).
+#[cfg(test)]
 fn write_task_and_definition_routing(
     task: &TaskDocument,
     fields: &[RoutingField],
+) -> Result<Vec<PathBuf>> {
+    write_task_and_definition(task, fields, false)
+}
+
+/// [`write_task_and_definition_routing`] that can also replace the
+/// definition's BODY with `task.body` (as [`write_task_and_definition_body`]
+/// does) in the same staged publish.
+fn write_task_and_definition(
+    task: &TaskDocument,
+    fields: &[RoutingField],
+    write_body: bool,
 ) -> Result<Vec<PathBuf>> {
     let home_text = render_task_document(task)?;
     let mut definition_update = None;
@@ -1449,7 +1513,7 @@ fn write_task_and_definition_routing(
         })?;
         let mut updated = content;
         for field in fields {
-            updated = set_definition_routing_field(
+            updated = set_definition_field(
                 &updated,
                 field.key(),
                 field.value(&task.frontmatter),
@@ -1480,9 +1544,35 @@ fn write_task_and_definition_routing(
                 );
             }
         }
+        if write_body {
+            updated = replace_definition_body(&updated, &task.body).with_context(|| {
+                format!(
+                    "definition {} has missing or unterminated frontmatter",
+                    definition.path.display()
+                )
+            })?;
+        }
         definition_update = Some((definition.path.clone(), updated));
     }
     publish_task_update(&task.path, &home_text, definition_update)
+}
+
+/// `content` with everything after its frontmatter block replaced by `body`,
+/// keeping the frontmatter bytes and newline style. `None` when `content` has
+/// no complete frontmatter block.
+fn replace_definition_body(content: &str, body: &str) -> Option<String> {
+    let head_end = frontmatter_block_end(content)?;
+    let head = &content[..head_end];
+    Some(if head.ends_with('\n') {
+        let eol = if head.ends_with("\r\n") { "\r\n" } else { "\n" };
+        format!("{head}{eol}{}", body.trim_start())
+    } else {
+        // Closing fence at EOF has no terminator: infer the newline style from
+        // the first frontmatter line and supply the terminator plus separator.
+        let first_line = content.split('\n').next().unwrap_or("");
+        let eol = if first_line.ends_with('\r') { "\r\n" } else { "\n" };
+        format!("{head}{eol}{eol}{}", body.trim_start())
+    })
 }
 
 /// Stage both replacements before publishing either. If the second rename
@@ -1511,7 +1601,20 @@ fn publish_task_update(
 
 /// Rewrite a scalar in a block mapping. Check the entire mapping afterwards so
 /// unsupported YAML layouts and edits that affect aliases fail before publication.
+#[cfg(test)]
 fn set_definition_routing_field(content: &str, key: &str, value: Option<&str>) -> Result<String> {
+    set_definition_field(
+        content,
+        key,
+        value.map(|value| serde_yaml::Value::String(value.to_owned())),
+    )
+}
+
+fn set_definition_field(
+    content: &str,
+    key: &str,
+    value: Option<serde_yaml::Value>,
+) -> Result<String> {
     let head_end = frontmatter_block_end(content).context("missing or unterminated frontmatter")?;
     let head_start = content
         .find('\n')
@@ -1527,8 +1630,8 @@ fn set_definition_routing_field(content: &str, key: &str, value: Option<&str>) -
         serde_yaml::from_str(yaml).context("expected a YAML frontmatter mapping")?;
     let yaml_key = serde_yaml::Value::String(key.to_owned());
     let present = expected.remove(&yaml_key).is_some();
-    if let Some(value) = value {
-        expected.insert(yaml_key, serde_yaml::Value::String(value.to_owned()));
+    if let Some(value) = &value {
+        expected.insert(yaml_key, value.clone());
     }
 
     let indent = yaml
@@ -1558,7 +1661,7 @@ fn set_definition_routing_field(content: &str, key: &str, value: Option<&str>) -
         };
         found = true;
         let eol = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
-        if let Some(value) = value {
+        if let Some(value) = &value {
             rewritten.push_str(&render_routing_line(indent, key, value, eol)?);
         }
         let block_indent = old_value
@@ -1592,7 +1695,7 @@ fn set_definition_routing_field(content: &str, key: &str, value: Option<&str>) -
     if present && !found {
         bail!("unsupported YAML syntax for routing key `{key}`");
     }
-    if !found && let Some(value) = value {
+    if !found && let Some(value) = &value {
         let fence = &content[fence_start..head_end];
         let eol = if fence.ends_with("\r\n")
             || (!fence.ends_with('\n') && content[..fence_start].ends_with("\r\n"))
@@ -1615,7 +1718,12 @@ fn set_definition_routing_field(content: &str, key: &str, value: Option<&str>) -
     ))
 }
 
-fn render_routing_line(indent: usize, key: &str, value: &str, eol: &str) -> Result<String> {
+fn render_routing_line(
+    indent: usize,
+    key: &str,
+    value: &serde_yaml::Value,
+    eol: &str,
+) -> Result<String> {
     let yaml = serde_yaml::to_string(value).context("failed to serialize routing field value")?;
     let scalar = yaml.strip_suffix('\n').unwrap_or(&yaml);
     let scalar = if scalar.contains(['\n', '\r']) {
@@ -1719,7 +1827,7 @@ pub fn resolve_task_reference_without_materializing(
     task_ref: &Path,
 ) -> Result<PathBuf> {
     resolve_task_reference_with(config, task_ref, |_, id, root| {
-        let Some(store) = existing_repo_task_store(root)? else {
+        let Some(store) = existing_repo_task_store(root) else {
             return Ok(None);
         };
         Ok(find_definition_document(&store, id)?.map(|doc| doc.path))
@@ -1787,7 +1895,7 @@ fn materialize_from_repo_definition(
     id: u64,
     repo_root: &Path,
 ) -> Result<Option<PathBuf>> {
-    let Some(store) = existing_repo_task_store(repo_root)? else {
+    let Some(store) = existing_repo_task_store(repo_root) else {
         return Ok(None);
     };
     let Some(definition) = find_definition_document(&store, id)? else {
@@ -3205,6 +3313,7 @@ Body.
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -3267,6 +3376,7 @@ requires_user: false
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -3307,6 +3417,7 @@ requires_user: false
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -3348,6 +3459,7 @@ requires_user: false
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         }
     }
@@ -4017,6 +4129,7 @@ requires_user: false
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -4068,6 +4181,7 @@ requires_user: false
             include: Vec::new(),
             requires_commands: Vec::new(),
             requires_secrets: Vec::new(),
+            notify: Default::default(),
             trackers: Vec::new(),
         };
 
@@ -4956,35 +5070,73 @@ requires_user: false
     }
 
     #[test]
-    fn legacy_definition_edit_and_materialization_keep_the_saved_state() {
-        let text = "---\nid: 5\nassignee: old\n---\n\n# Brief\n";
-        let (root, _, definition) = definition_body_fixture("routing-legacy-name", text);
+    fn load_task_ignores_non_numeric_definition_filenames() {
+        let (root, doc, definition) =
+            definition_body_fixture("notes", "---\nid: 5\nassignee: stray\n---\n\n# Notes\n");
+        write_task(&doc).unwrap();
+        let notes = definition.with_file_name("notes.md");
+        fs::rename(&definition, &notes).unwrap();
+
+        let mut loaded = load_task(&doc.path).unwrap();
+        assert_eq!(loaded.body, load_task_raw(&doc.path).unwrap().body);
+        sync_definition_fields_from_repo(&mut loaded).unwrap();
+        assert_eq!(loaded.frontmatter.assignee, None);
         let config = test_config(&root.join("operations"));
-        let renamed = definition.with_file_name("brief.md");
-        fs::rename(definition, &renamed).unwrap();
-        let (paths, _) =
-            update_task_fields(&config, &renamed, Some(RoutingField::Assignee), |task| {
-                task.set_assignee("next");
-                task.set_status(TaskStatus::Review);
-                Ok(())
-            })
-            .unwrap();
         assert_eq!(
             materialize_from_repo_definition(&config, 5, &root.join("proj")).unwrap(),
-            Some(paths[0].clone()),
+            None
         );
-        let state = load_task_raw(&paths[0]).unwrap();
-        assert_eq!(state.frontmatter.status, TaskStatus::Review);
-        assert_eq!(state.frontmatter.assignee.as_deref(), Some("next"));
-        assert_eq!(
-            fs::read_to_string(&renamed).unwrap(),
-            text.replace("old", "next")
-        );
-        fs::write(&renamed, "---\ninvalid: [\n---\n").unwrap();
-        assert_eq!(
-            task_brief_path(&config, &renamed).unwrap(),
-            renamed.canonicalize().unwrap()
-        );
+
+        let numeric = definition.with_file_name("5.md");
+        fs::write(&numeric, "---\nid: 5\n---\n\n# Real brief\n").unwrap();
+        assert!(load_task(&doc.path).unwrap().body.contains("Real brief"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn load_task_skips_definitions_with_mismatched_or_missing_id() {
+        let (root, doc, definition) =
+            definition_body_fixture("invalid-id", "---\nid: 6\n---\n\n# Wrong id\n");
+        write_task(&doc).unwrap();
+        fs::write(
+            definition.with_file_name("5-missing.md"),
+            "---\nassignee: stray\n---\n\n# Missing id\n",
+        )
+        .unwrap();
+        let mut loaded = load_task(&doc.path).unwrap();
+        assert_eq!(loaded.body, load_task_raw(&doc.path).unwrap().body);
+        sync_definition_fields_from_repo(&mut loaded).unwrap();
+        assert_eq!(loaded.frontmatter.assignee, None);
+
+        fs::write(
+            definition.with_file_name("5-valid.md"),
+            "---\nid: 5\n---\n\n# Real brief\n",
+        )
+        .unwrap();
+        assert!(load_task(&doc.path).unwrap().body.contains("Real brief"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_task_falls_back_when_definition_store_probe_fails() {
+        use std::os::unix::fs::symlink;
+
+        let (root, doc, definition) =
+            definition_body_fixture("store-probe", "---\nid: 5\n---\n\n# Repo brief\n");
+        write_task(&doc).unwrap();
+        let store = definition.parent().unwrap();
+        let varda_dir = store.parent().unwrap();
+        let state_body = load_task_raw(&doc.path).unwrap().body;
+
+        // A self-referential symlink reliably causes a metadata error even as root.
+        for path in [store, varda_dir] {
+            fs::remove_dir_all(path).unwrap();
+            symlink(path, path).unwrap();
+            assert!(fs::metadata(path).is_err());
+            assert_eq!(load_task(&doc.path).unwrap().body, state_body);
+            fs::remove_file(path).unwrap();
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -77,6 +77,8 @@ Credentials are named, not embedded: config references a host env var or a secre
 
 API keys can stay out of the box entirely: `varda task add --secret NAME` starts a per-task credential injector on the host. The box gets `NAME_BASE_URL` (reverse mode), or a placeholder and a per-task CA for clients with a fixed host (MITM mode: gh, git, uv). The injector adds the real value to requests for the secret's declared hosts only. It works with microsandbox, docker and processcontainer. See [task secrets](docs/sandboxing.md#task-secrets-credential-injector).
 
+A sandbox can also start per-session **sidecars** from the central config: host processes (e.g. a git/GitHub broker) the box reaches on a loopback port with a per-session bearer token, killed when the session ends.
+
 ### Windows without admin rights
 
 `primitive = "processcontainer"` runs the agent in a Windows MXC BaseContainer, built on `mxc-sdk` 1.0.1. It needs no administrator rights, no Hyper-V, no Docker and no WSL, so it works on managed corporate laptops and Cloud PCs. Egress goes through a host-side proxy that enforces the same hostname allowlist as the other providers. A host service such as a local MCP broker can be allowed by naming it, e.g. `"127.0.0.1:8765"`.
@@ -120,7 +122,7 @@ varda task dashboard --web --all # kanban board, every project
 varda plan                       # a reviewable plan of ready work
 varda task inspect <task>        # agent, route, live processes
 varda task doctor <task>         # probe the last run
-varda task resume <task>         # continue a needs_user task
+varda task resume <task>         # continue a needs_user task, or answer its request_user question
 ```
 
 → [Tasks](docs/tasks.md) · [Git behavior](docs/git.md)

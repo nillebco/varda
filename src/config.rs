@@ -93,12 +93,23 @@ agents = ["codex"]
 #       push, no exfil), and NO push credential
 #       (nothing that lets the box authenticate `git push` to a remote)
 #   G7  broker caps bound the worker fan-out (see [routes.orchestration] below)
-# Pushing back out is a separate, human-gated step performed on the HOST.
+# Pushing back out happens on the HOST: by hand, or through the optional `git`
+# sidecar below (gcp-broker runs on the host with your git/gh credentials; the box
+# only gets a per-session bearer token and the git_push / gh_pr_* MCP tools;
+# protected branches are refused and merges are approved on the host).
 #
 # [sandboxes.orchestration]
 # image = "your-dev-image:latest"
 # primitive = "microsandbox"    # strict egress enforcement — NEVER "local"; docker may only be used with egress = []
 # egress = ["api.anthropic.com", "platform.claude.com"]  # resident agent's exact LLM endpoints ONLY — no wildcard/github.com
+#
+# [[sandboxes.orchestration.sidecars]]   # optional: resident GitHub access (docs/orchestration.md)
+# name = "git"
+# command = ["gcp-broker", "serve", "--git-only", "--repo", "{mother_project}", "--port", "{port}"]
+# token_env = "GCP_BROKER_BEARER_TOKEN"
+# url_path = "/mcp"
+# mcp = true                    # registered with a Claude resident via --mcp-config
+# ready_timeout_secs = 30
 #
 # [[routes]]
 # glob = "/path/to/orchestration/workspace/**"
@@ -277,6 +288,8 @@ pub struct Config {
     pub roles: BTreeMap<String, RoleConfig>,
     #[serde(default)]
     pub git: GitConfig,
+    #[serde(default, skip_serializing_if = "NotifyConfig::is_empty")]
+    pub notify: NotifyConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sandboxes: BTreeMap<String, SandboxConfig>,
     /// Credential-injector secret catalog (`[secrets.NAME]`): host resolvers,
@@ -313,6 +326,19 @@ pub struct Config {
     /// Validated at load by [`validate_trackers`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trackers: Vec<TrackerConfig>,
+}
+
+/// Host-only delivery settings for interactive notifications.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotifyConfig {
+    #[serde(default)]
+    pub command: Vec<String>,
+}
+
+impl NotifyConfig {
+    fn is_empty(&self) -> bool {
+        self.command.is_empty()
+    }
 }
 
 /// One entry in `Config::include`: either a bare path string, or a
@@ -713,6 +739,12 @@ pub fn primitive_needs_tcp_broker(primitive: &str) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SandboxConfig {
+    /// Before a docker/microsandbox launch for a project with a `Cargo.lock`,
+    /// vendor its crates on the host (cached per lockfile hash) and mount them
+    /// read-only with a source replacement so offline `cargo` builds work
+    /// (docs/sandboxing.md, "Offline cargo builds"). Central config only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cargo_vendor: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     /// Path to a Dockerfile to build the sandbox image from. When set, the
@@ -808,6 +840,14 @@ pub struct SandboxConfig {
     /// memory, not a reservation. Keep it well under `memory`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tmpfs: Vec<String>,
+    /// Per-session HOST processes (`[[sandboxes.X.sidecars]]`) varda starts
+    /// before the sandbox and kills with it — e.g. a git/GitHub broker the box
+    /// reaches over loopback without holding the credential. Trusted central
+    /// config only: an inline `.varda` or an included fragment may not declare
+    /// one, and a sandbox selected by an untrusted origin runs without them.
+    /// See [`crate::sidecar`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidecars: Vec<SidecarConfig>,
     /// Provenance, NOT a TOML field (never (de)serialized — set only by
     /// [`resolve_includes`] after merge). `true` when this sandbox was declared by
     /// an included, less-trusted fragment rather than the central config. Mirrors
@@ -816,6 +856,124 @@ pub struct SandboxConfig {
     /// cannot bind a fnox secret through its own `env` map.
     #[serde(skip)]
     pub untrusted: bool,
+}
+
+/// One `[[sandboxes.X.sidecars]]` entry: a host process started per session.
+///
+/// Varda picks a free loopback port and mints a random bearer token, starts
+/// `command` (placeholders `{port}`, `{project}`, `{mother_project}`,
+/// `{session}`) with the token in the `token_env` environment variable (never
+/// on argv), waits until the port accepts connections, and hands the box
+/// `<NAME>_URL` / `<NAME>_TOKEN`. The process group is killed when the session
+/// ends; its output goes to `operations/runs/<session>.<name>.log`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SidecarConfig {
+    /// `[a-z_][a-z0-9_-]*`, unique per sandbox. Upper-cased (`-` → `_`) for the
+    /// guest env names and used as the MCP server name. The first character is
+    /// restricted so the env prefix is always a valid shell identifier (the
+    /// guest sources `export <PREFIX>_URL=…` from a staged file).
+    pub name: String,
+    /// Host argv. The first element is the program.
+    pub command: Vec<String>,
+    /// Environment variable the sidecar reads its bearer token from.
+    pub token_env: String,
+    /// Path appended to `<NAME>_URL` (e.g. `"/mcp"`). Empty by default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url_path: String,
+    /// Also register the sidecar as an HTTP MCP server for the agent: varda
+    /// stages an MCP config (token included) in the box, exports its path as
+    /// `VARDA_SIDECAR_MCP_CONFIG`, and passes it to a Claude agent via
+    /// `--mcp-config`.
+    #[serde(default)]
+    pub mcp: bool,
+    /// How long to wait for the port to accept connections. Default 20s, max 120s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_timeout_secs: Option<u64>,
+}
+
+impl SidecarConfig {
+    /// Guest env prefix: the name upper-cased with `-` mapped to `_`.
+    pub fn env_prefix(&self) -> String {
+        self.name.to_ascii_uppercase().replace('-', "_")
+    }
+}
+
+/// Primitives a sidecar can be reached from. docker needs a sidecar network
+/// and processcontainer a loopback grant; neither is wired yet.
+pub const SIDECAR_PRIMITIVES: &[&str] = &["local", "microsandbox"];
+
+/// Upper bound on `ready_timeout_secs`.
+pub const SIDECAR_MAX_READY_SECS: u64 = 120;
+
+/// Validate one sandbox's sidecars: names, argv, token env, origin, primitive.
+pub fn validate_sidecars(sandbox_name: &str, sandbox: &SandboxConfig) -> Result<()> {
+    if sandbox.sidecars.is_empty() {
+        return Ok(());
+    }
+    if sandbox.untrusted {
+        bail!(
+            "sandbox '{sandbox_name}' comes from an included fragment and declares sidecars; \
+             sidecars start host processes and are central-config only"
+        );
+    }
+    if !SIDECAR_PRIMITIVES.contains(&sandbox.primitive.as_str()) {
+        bail!(
+            "sandbox '{sandbox_name}' declares sidecars but uses primitive '{}'; \
+             sidecars are supported on {} only",
+            sandbox.primitive,
+            SIDECAR_PRIMITIVES.join(", ")
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    for sidecar in &sandbox.sidecars {
+        let name = &sidecar.name;
+        // First char `[a-z_]`: a leading digit or `-` would upper-case into an
+        // invalid shell identifier (`export 1GIT_URL=…` / `export -GIT_URL=…`),
+        // which the guest's sourced env file cannot carry — refuse at load.
+        let mut name_bytes = name.bytes();
+        let name_valid = name_bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+            && name_bytes
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !name_valid {
+            bail!(
+                "sandbox '{sandbox_name}' sidecar name '{name}' must match [a-z_][a-z0-9_-]*"
+            );
+        }
+        if !seen.insert(sidecar.env_prefix()) {
+            bail!("sandbox '{sandbox_name}' declares sidecar '{name}' twice");
+        }
+        if sidecar.command.first().is_none_or(|program| program.trim().is_empty()) {
+            bail!("sandbox '{sandbox_name}' sidecar '{name}' has an empty `command`");
+        }
+        let token_env = &sidecar.token_env;
+        let mut chars = token_env.chars();
+        let valid = chars
+            .next()
+            .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+            && chars.all(|c| c == '_' || c.is_ascii_alphanumeric());
+        if !valid {
+            bail!(
+                "sandbox '{sandbox_name}' sidecar '{name}' `token_env` '{token_env}' is not a \
+                 valid environment variable name"
+            );
+        }
+        if !sidecar.url_path.is_empty() && !sidecar.url_path.starts_with('/') {
+            bail!("sandbox '{sandbox_name}' sidecar '{name}' `url_path` must start with '/'");
+        }
+        if sidecar
+            .ready_timeout_secs
+            .is_some_and(|secs| secs == 0 || secs > SIDECAR_MAX_READY_SECS)
+        {
+            bail!(
+                "sandbox '{sandbox_name}' sidecar '{name}' `ready_timeout_secs` must be \
+                 between 1 and {SIDECAR_MAX_READY_SECS}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Default isolation primitive when a `[sandboxes.<name>]` entry omits one.
@@ -923,6 +1081,9 @@ pub fn validate_trackers(trackers: &[TrackerConfig]) -> Result<()> {
 /// value — the config surface carries only fnox entry NAMES.
 fn validate_config_secrets(config: &mut Config) -> Result<()> {
     crate::secrets::validate_secrets(&mut config.secrets)?;
+    for (name, sandbox) in &config.sandboxes {
+        validate_sidecars(name, sandbox)?;
+    }
     for sandbox in config.sandboxes.values_mut() {
         crate::secrets::validate_secrets(&mut sandbox.secrets)?;
     }
@@ -940,6 +1101,19 @@ impl SandboxConfig {
             );
         }
         Ok(())
+    }
+
+    /// Drop the sidecars of a sandbox selected by an origin the operator did
+    /// not authorize (a repo pin, a `.varda` reference to another sandbox, a
+    /// fragment route): an untrusted selection must not start host processes.
+    pub(crate) fn restrict_sandbox_sidecars(&mut self, name: &str) {
+        if !self.sidecars.is_empty() {
+            eprintln!(
+                "sandbox: '{name}' sidecars not started: the sandbox was selected by an \
+                 untrusted origin (pin it from the operator or the central route)"
+            );
+            self.sidecars.clear();
+        }
     }
 
     pub(crate) fn restrict_sandbox_secrets(&mut self) -> Result<()> {
@@ -968,6 +1142,16 @@ fn reject_varda_central_fields(text: &str, varda_path: &Path) -> Result<()> {
                 varda_path.display()
             );
         }
+        if table
+            .get("sandbox")
+            .is_some_and(|sandbox| sandbox.get("sidecars").is_some())
+        {
+            bail!(
+                "`.varda` at {} declares sidecars; sidecars start host processes and are \
+                 central-config only (~/.varda/config.toml)",
+                varda_path.display()
+            );
+        }
         if table.contains_key("secrets_scope")
             || table
                 .get("sandbox")
@@ -976,6 +1160,20 @@ fn reject_varda_central_fields(text: &str, varda_path: &Path) -> Result<()> {
             bail!(
                 "`.varda` at {} declares `secrets_scope`, which only the trusted \
                  central config may set (it selects the fnox account a resolve uses)",
+                varda_path.display()
+            );
+        }
+        // `cargo_vendor` runs `cargo vendor` on the HOST against the project's
+        // manifest. A repo-committed `.varda` must not opt into it: the inline
+        // origin never sets `untrusted`, so the provider gate (which keys on
+        // `untrusted`) would let it through. Refuse it here, like `secrets_scope`.
+        if table
+            .get("sandbox")
+            .is_some_and(|sandbox| sandbox.get("cargo_vendor").is_some())
+        {
+            bail!(
+                "`.varda` at {} declares `cargo_vendor`, which only the trusted \
+                 central config may set (it runs `cargo vendor` on the host)",
                 varda_path.display()
             );
         }
@@ -1160,6 +1358,9 @@ impl Config {
             .or_else(|| self.defaults.sandbox.clone())
             .unwrap_or_else(|| DEFAULT_SANDBOX_PROVIDER.to_owned());
 
+        let central_sandbox_authorized =
+            !route.is_some_and(|route| route.untrusted && route.sandbox.is_some());
+
         // A task pin controls placement. Sandbox secret grants require an
         // operator pin, and repo restrictions still apply to a repo pin.
         if let Some((name, operator_selected)) = pinned {
@@ -1172,6 +1373,7 @@ impl Config {
             let mut config = self.sandbox_config_by_name(name);
             if !operator_selected {
                 config.restrict_sandbox_secrets()?;
+                config.restrict_sandbox_sidecars(name);
             }
             let mut secrets = self.trusted_secrets_for(&config, agent)?;
             if !operator_selected && let Some(path) = find_nearest_varda(project_path, routing_root)
@@ -1198,8 +1400,9 @@ impl Config {
 
         let Some(varda_path) = find_nearest_varda(project_path, routing_root) else {
             let mut config = self.sandbox_config_by_name(&central_name);
-            if route.is_some_and(|route| route.untrusted && route.sandbox.is_some()) {
+            if !central_sandbox_authorized {
                 config.restrict_sandbox_secrets()?;
+                config.restrict_sandbox_sidecars(&central_name);
             }
             let secrets = self.trusted_secrets_for(&config, agent)?;
             let env = merge_static_env(&config.env, &route_env, &BTreeMap::new());
@@ -1220,25 +1423,28 @@ impl Config {
         };
 
         let parsed = read_varda_policy(&varda_path)?;
-        let baseline = self.trusted_secrets_for(&SandboxConfig::default(), agent)?;
-        let secrets = narrow_varda_secrets(&baseline, &parsed, &varda_path)?;
         let varda_dir = varda_path
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
 
-        match parsed.sandbox {
+        match &parsed.sandbox {
             VardaSandbox::Reference(name) => {
-                let mut config = self.sandbox_config_by_name(&name);
+                let mut config = self.sandbox_config_by_name(name);
                 self.enforce_varda_primitive_floor(&config.primitive, &varda_path)?;
-                config.restrict_sandbox_secrets()?;
+                if name != &central_name || !central_sandbox_authorized {
+                    config.restrict_sandbox_secrets()?;
+                    config.restrict_sandbox_sidecars(name);
+                }
+                let baseline = self.trusted_secrets_for(&config, agent)?;
+                let secrets = narrow_varda_secrets(&baseline, &parsed, &varda_path)?;
                 let env = merge_static_env(&config.env, &route_env, &BTreeMap::new());
                 let varda_env_keys = union_keys(
                     untrusted_env_keys_if(&config.env, config.untrusted),
                     route_untrusted_keys.clone(),
                 );
                 Ok(ResolvedSandbox {
-                    name,
+                    name: name.clone(),
                     config,
                     route_mounts,
                     varda_mounts: Vec::new(),
@@ -1249,6 +1455,8 @@ impl Config {
                 })
             }
             VardaSandbox::Inline(config) => {
+                let baseline = self.trusted_secrets_for(&SandboxConfig::default(), agent)?;
+                let secrets = narrow_varda_secrets(&baseline, &parsed, &varda_path)?;
                 self.enforce_varda_primitive_floor(&config.primitive, &varda_path)?;
                 if !config.task_mounts.is_empty() {
                     bail!(
@@ -1274,7 +1482,7 @@ impl Config {
                     mounts: Vec::new(),
                     env: BTreeMap::new(),
                     secrets: BTreeMap::new(),
-                    ..config
+                    ..config.clone()
                 };
                 Ok(ResolvedSandbox {
                     name: "inline".to_owned(),
@@ -1447,6 +1655,7 @@ impl Config {
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
+            cargo_vendor: false,
             image: None,
             build: None,
             image_from: None,
@@ -1463,6 +1672,7 @@ impl Default for SandboxConfig {
             memory: None,
             cpus: None,
             tmpfs: Vec::new(),
+            sidecars: Vec::new(),
             untrusted: false,
         }
     }
@@ -1603,6 +1813,16 @@ pub struct AgentConfig {
     /// `false`, so existing agents keep running the interpreter pass unchanged.
     #[serde(default, skip_serializing_if = "is_false")]
     pub skip_recap: bool,
+    /// Which agent HARNESS (CLI) this agent runs — `claude` (Claude Code),
+    /// `codex`, `opencode`, `pi` or `copilot` — independent of the model backend
+    /// it talks to. Selects the resident LLM endpoint family
+    /// ([`resident_egress_allowlist_for_agent`]) and base-URL key
+    /// ([`resident_base_url_host`]) instead of inferring them from the agent
+    /// NAME. Unset ⇒ the legacy name-substring inference applies. Trusted
+    /// central config only: a fragment-sourced agent may not set it, and
+    /// [`AgentConfig::trusted_harness`] ignores it on an untrusted agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<AgentHarness>,
     /// Provenance, NOT a TOML field (never (de)serialized — set only by
     /// [`resolve_includes`] after merge). `true` when this agent was declared by an
     /// included, less-trusted fragment rather than the central config. Consulted by
@@ -1620,6 +1840,42 @@ pub struct AgentConfig {
 #[serde(rename_all = "lowercase")]
 pub enum AgentKind {
     Acp,
+}
+
+/// The agent HARNESS — the CLI that drives the session — declared by
+/// `[agents.<name>].harness`. Orthogonal to the model backend: a `claude`
+/// harness may talk to Anthropic or to an Anthropic-compatible gateway via
+/// `ANTHROPIC_BASE_URL`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentHarness {
+    Claude,
+    Codex,
+    Opencode,
+    Pi,
+    Copilot,
+}
+
+impl AgentHarness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentHarness::Claude => "claude",
+            AgentHarness::Codex => "codex",
+            AgentHarness::Opencode => "opencode",
+            AgentHarness::Pi => "pi",
+            AgentHarness::Copilot => "copilot",
+        }
+    }
+}
+
+impl AgentConfig {
+    /// The declared harness, honoured ONLY for a trusted (central-config) agent.
+    /// A fragment-sourced agent is refused at load if it sets `harness`; this is
+    /// the defense-in-depth half, so an untrusted agent can never steer the
+    /// resident endpoint family through it.
+    pub fn trusted_harness(&self) -> Option<AgentHarness> {
+        if self.untrusted { None } else { self.harness }
+    }
 }
 
 /// Which underlying CLI an agent invocation ultimately execs, whether it's called
@@ -2012,69 +2268,138 @@ pub fn credential_enables_push(cred: &CredentialConfig) -> bool {
     }
 }
 
-/// Return the resident egress allowlist for one backend agent.
+/// The LLM endpoint family a sandboxed resident belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResidentEndpointFamily {
+    /// Anthropic endpoints + `ANTHROPIC_BASE_URL`.
+    Anthropic,
+    /// OpenAI endpoints + `OPENAI_BASE_URL`.
+    OpenAi,
+    /// Copilot — fails closed while its endpoint set is empty.
+    Copilot,
+}
+
+const COPILOT_RESIDENT_UNSUPPORTED: &str = "Copilot resident sandbox egress is unsupported until exact non-push Copilot auth/API endpoints are known; \
+     do not add blanket `github.com` to resident egress. Use Claude/Codex for `varda orchestrate`, or run \
+     Copilot only as an ordinary worker sandbox with explicit route/user-approved egress.";
+
+/// Resolve the resident endpoint family of `agent`: from its declared, TRUSTED
+/// `harness` first (pass [`AgentConfig::trusted_harness`]), else by the legacy
+/// agent-NAME inference (`claude*` → Anthropic, `codex*`/`openai*` → OpenAI,
+/// `copilot*` → Copilot). `opencode`/`pi` harnesses have no known endpoint set
+/// and fail closed, as does an unrecognised name.
+pub fn resident_endpoint_family(
+    agent: &str,
+    harness: Option<AgentHarness>,
+) -> Result<ResidentEndpointFamily> {
+    if let Some(harness) = harness {
+        return match harness {
+            AgentHarness::Claude => Ok(ResidentEndpointFamily::Anthropic),
+            AgentHarness::Codex => Ok(ResidentEndpointFamily::OpenAi),
+            AgentHarness::Copilot => Ok(ResidentEndpointFamily::Copilot),
+            AgentHarness::Opencode | AgentHarness::Pi => bail!(
+                "resident endpoint policy for agent '{agent}' (harness '{}') is not configured; add exact LLM endpoints before using it as a sandboxed resident",
+                harness.as_str()
+            ),
+        };
+    }
+    // Legacy fallback: custom, operator-configured resident agents (trusted
+    // config) inherit the endpoint policy of the LLM family in their name, e.g.
+    // `claude-resident`. Copilot is checked first so it stays fail-closed.
+    let a = agent.to_ascii_lowercase();
+    if a.contains("copilot") {
+        Ok(ResidentEndpointFamily::Copilot)
+    } else if a.contains("claude") {
+        Ok(ResidentEndpointFamily::Anthropic)
+    } else if a.contains("codex") || a.contains("openai") {
+        Ok(ResidentEndpointFamily::OpenAi)
+    } else {
+        bail!(
+            "resident endpoint policy for agent '{a}' is not configured; set `harness` on the agent or add exact LLM endpoints before using it as a sandboxed resident"
+        )
+    }
+}
+
+/// Return the resident egress allowlist for one backend agent (family resolved by
+/// [`resident_endpoint_family`]).
 ///
 /// This is intentionally NOT a worker sandbox policy. Workers may use whatever
 /// egress their trusted route/user configuration permits. The long-lived resident
 /// is stricter because allowing broad GitHub domains there can create a push or
 /// exfiltration path from the orchestrator workspace.
-pub fn resident_egress_allowlist_for_agent(agent: &str) -> Result<&'static [&'static str]> {
-    let a = agent.to_ascii_lowercase();
-    match a.as_str() {
-        "claude" => Ok(CLAUDE_RESIDENT_EGRESS_ALLOWLIST),
-        "codex" | "openai" => Ok(CODEX_RESIDENT_EGRESS_ALLOWLIST),
-        "copilot" if !COPILOT_RESIDENT_EGRESS_ALLOWLIST.is_empty() => {
+pub fn resident_egress_allowlist_for_agent(
+    agent: &str,
+    harness: Option<AgentHarness>,
+) -> Result<&'static [&'static str]> {
+    match resident_endpoint_family(agent, harness)? {
+        ResidentEndpointFamily::Anthropic => Ok(CLAUDE_RESIDENT_EGRESS_ALLOWLIST),
+        ResidentEndpointFamily::OpenAi => Ok(CODEX_RESIDENT_EGRESS_ALLOWLIST),
+        ResidentEndpointFamily::Copilot if !COPILOT_RESIDENT_EGRESS_ALLOWLIST.is_empty() => {
             Ok(COPILOT_RESIDENT_EGRESS_ALLOWLIST)
         }
-        "copilot" => bail!(
-            "Copilot resident sandbox egress is unsupported until exact non-push Copilot auth/API endpoints are known; \
-             do not add blanket `github.com` to resident egress. Use Claude/Codex for `varda orchestrate`, or run \
-             Copilot only as an ordinary worker sandbox with explicit route/user-approved egress."
-        ),
-        // Custom, operator-configured resident agents (trusted config) inherit the
-        // endpoint policy of the LLM family in their name, e.g. `claude-resident`.
-        // Copilot stays fail-closed. (Follow-up: a config-declared endpoint set.)
-        _ if a.contains("copilot") => bail!(
-            "Copilot resident sandbox egress is unsupported until exact non-push Copilot auth/API endpoints are known."
-        ),
-        _ if a.contains("claude") => Ok(CLAUDE_RESIDENT_EGRESS_ALLOWLIST),
-        _ if a.contains("codex") || a.contains("openai") => Ok(CODEX_RESIDENT_EGRESS_ALLOWLIST),
-        other => bail!(
-            "resident endpoint policy for agent '{other}' is not configured; add exact LLM endpoints before using it as a sandboxed resident"
-        ),
+        ResidentEndpointFamily::Copilot => bail!("{COPILOT_RESIDENT_UNSUPPORTED}"),
     }
 }
 
 /// The extra LLM endpoint a resident is configured to talk to through its own
-/// base-URL override: the host of `ANTHROPIC_BASE_URL` for the Claude family, of
-/// `OPENAI_BASE_URL` for Codex/OpenAI (e.g. an OpenCode Go gateway).
+/// base-URL override: the host of `ANTHROPIC_BASE_URL` for the Anthropic family, of
+/// `OPENAI_BASE_URL` for OpenAI (e.g. an OpenCode Go gateway). The family comes
+/// from [`resident_endpoint_family`] (trusted `harness`, else the agent name).
 ///
 /// Read ONLY from the agent's central config env (`agent_env`), never from
 /// sandbox/route/`.varda` env, so a repo cannot widen the resident's egress. The
-/// endpoint already receives everything the resident sends, so allowing its host
-/// adds no exfiltration route. Only an `https://` URL with a plain host counts
-/// (no userinfo); GitHub hosts are never accepted, since they are push routes.
-pub fn resident_base_url_host(agent: &str, agent_env: &BTreeMap<String, String>) -> Option<String> {
-    let a = agent.to_ascii_lowercase();
-    let key = if a.contains("claude") {
-        "ANTHROPIC_BASE_URL"
-    } else if a.contains("codex") || a.contains("openai") {
-        "OPENAI_BASE_URL"
-    } else {
-        return None;
+/// sandbox must separately list the exact host in its egress policy. Only an
+/// HTTPS URL with an ASCII DNS-style host (never an IP literal, in any
+/// inet_aton spelling) and no userinfo counts. GitHub push and package
+/// endpoints are excluded.
+pub fn resident_base_url_host(
+    agent: &str,
+    harness: Option<AgentHarness>,
+    agent_env: &BTreeMap<String, String>,
+) -> Option<String> {
+    let key = match resident_endpoint_family(agent, harness).ok()? {
+        ResidentEndpointFamily::Anthropic => "ANTHROPIC_BASE_URL",
+        ResidentEndpointFamily::OpenAi => "OPENAI_BASE_URL",
+        ResidentEndpointFamily::Copilot => return None,
     };
-    let rest = agent_env.get(key)?.trim().strip_prefix("https://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains('@') {
+    let (scheme, rest) = agent_env.get(key)?.trim().split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(h, port)| if port.chars().all(|c| c.is_ascii_digit()) { h } else { authority })
-        .to_ascii_lowercase();
-    let valid = !host.is_empty()
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = if let Some((host, port)) = authority.rsplit_once(':') {
+        if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        port.parse::<u16>().ok()?;
+        host
+    } else {
+        authority
+    };
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let valid = host.len() <= 253
         && host.contains('.')
-        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+        // A DNS name's TLD is never a numeric IPv4 part: this rejects dotted-quad
+        // IPv4 literals (`140.82.112.3`, a GitHub IP) AND the inet_aton/WHATWG
+        // shorthand forms whose last label is decimal/octal (all digits) or hex
+        // (`0x…`) — `140.82.112.0x3`, `0x8e.0x52.0x70.0x03`, `127.1`. Every IPv4
+        // literal has a numeric last label, and resolvers (`getaddrinfo`) still
+        // turn these into a direct IP, so approving one would open direct-IP
+        // egress. `host` is already ASCII-lowercased, so `0X…` is covered too.
+        && host.rsplit('.').next().is_some_and(|tld| {
+            let decimal_or_octal = tld.bytes().all(|byte| byte.is_ascii_digit());
+            let hex = tld
+                .strip_prefix("0x")
+                .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            !decimal_or_octal && !hex
+        });
     let github = ["github.com", "githubusercontent.com", "ghcr.io"]
         .iter()
         .any(|g| host == *g || host.ends_with(&format!(".{g}")));
@@ -2477,6 +2802,7 @@ pub fn enforce_resident_launch(
     forward_ssh_agent: bool,
     orchestration: &crate::orchestration::OrchestrationPolicy,
     agent_env: &BTreeMap<String, String>,
+    resident_harness: Option<AgentHarness>,
 ) -> Result<()> {
     // G2 — isolating sandbox. A resident about to launch un-sandboxed is refused.
     if sandbox_name == DEFAULT_SANDBOX_PROVIDER || sandbox.primitive == "local" {
@@ -2519,8 +2845,8 @@ pub fn enforce_resident_launch(
     // exfiltration. An EMPTY egress still passes (fully offline is allowed). Matching
     // is a case-insensitive EXACT host comparison: no wildcard/suffix, so
     // `api.openai.com.attacker.com` is denied.
-    let resident_allowlist = resident_egress_allowlist_for_agent(resident_agent)?;
-    let base_url_host = resident_base_url_host(resident_agent, agent_env);
+    let resident_allowlist = resident_egress_allowlist_for_agent(resident_agent, resident_harness)?;
+    let base_url_host = resident_base_url_host(resident_agent, resident_harness, agent_env);
     for host in &sandbox.egress {
         let allowed = resident_allowlist
             .iter()
@@ -2849,6 +3175,15 @@ fn parse_and_process_fragment(
         if let Some(working_dir) = &agent.working_dir {
             agent.working_dir = Some(resolve_bundle_relative_command(working_dir, bundle_dir));
         }
+        // `harness` selects the resident LLM endpoint family; like agent env
+        // and credentials it is trusted central config only.
+        if let Some(harness) = agent.harness {
+            bail!(
+                "included config fragment {entry_path} sets `harness = \"{}\"` on an agent; \
+                 `harness` is trusted central config only — set it in ~/.varda/config.toml",
+                harness.as_str()
+            );
+        }
         // This agent comes from a less-trusted included fragment, not the
         // central config — `resolve_agent_credentials` (main.rs) refuses to
         // mint any host credential for it. See the field doc on `untrusted`.
@@ -2896,6 +3231,7 @@ pub(crate) const SANDBOX_CONFIG_FIELDS: &[&str] = &[
     "tmpfs",
     "secrets",
     "secrets_scope",
+    "sidecars",
 ];
 pub(crate) const AGENT_CONFIG_FIELDS: &[&str] = &[
     "kind",
@@ -2914,6 +3250,7 @@ pub(crate) const AGENT_CONFIG_FIELDS: &[&str] = &[
     "resume_command_template",
     "interpreter_agent",
     "skip_recap",
+    "harness",
 ];
 pub(crate) const CREDENTIAL_CONFIG_FIELDS: &[&str] = &[
     "from_env",
@@ -3962,6 +4299,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         }
     }
 
@@ -4080,6 +4418,7 @@ mod tests {
                 resume_command_template: None,
                 interpreter_agent: None,
                 skip_recap: false,
+                harness: None,
             },
         );
 
@@ -4911,6 +5250,27 @@ mod m6b_tests {
     }
 
     #[test]
+    fn inline_varda_may_not_enable_cargo_vendor() {
+        let root = tmp("inline-cargo-vendor");
+        let proj = root.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let config = base_config();
+        // A repo-committed `.varda` must not be able to make the HOST run
+        // `cargo vendor` on an attacker-chosen manifest. `cargo_vendor` is
+        // central-config only; the inline origin never sets `untrusted`, so the
+        // provider gate alone does not catch it — it must be refused at parse.
+        fs::write(
+            proj.join(VARDA_FILE),
+            "[sandbox]\nprimitive = \"docker\"\nimage = \"x:1\"\ncargo_vendor = true\n",
+        )
+        .unwrap();
+
+        let err = config.resolve_sandbox_for(&proj, &root, None).unwrap_err();
+        assert!(err.to_string().contains("cargo_vendor"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn static_env_merges_agent_sandbox_route_varda_precedence_inputs() {
         let root = tmp("envmerge");
         let proj = root.join("proj");
@@ -5384,6 +5744,7 @@ mod resident_tests {
                 false,
                 &resident_policy(),
                 agent,
+                None,
             )
         };
         run(&agent_env, &agent_env).expect("the agent's own base-URL host is an approved endpoint");
@@ -5395,7 +5756,7 @@ mod resident_tests {
     #[test]
     fn resident_base_url_host_parsing() {
         let env = |v: &str| BTreeMap::from([("ANTHROPIC_BASE_URL".to_owned(), v.to_owned())]);
-        let host = |v: &str| resident_base_url_host("claude-resident", &env(v));
+        let host = |v: &str| resident_base_url_host("claude-resident", None, &env(v));
         assert_eq!(host("https://opencode.ai/inference/go/anthropic").as_deref(), Some("opencode.ai"));
         assert_eq!(host("https://Gateway.Example.com:8443").as_deref(), Some("gateway.example.com"));
         assert_eq!(host("http://opencode.ai"), None);
@@ -5403,9 +5764,174 @@ mod resident_tests {
         assert_eq!(host("https://github.com/x"), None);
         assert_eq!(host("https://raw.githubusercontent.com"), None);
         assert_eq!(host("https://localhost"), None);
-        assert_eq!(resident_base_url_host("codex", &env("https://opencode.ai")), None);
+        assert_eq!(
+            host(" HTTPS://Gateway.Example.com.?x ").as_deref(),
+            Some("gateway.example.com")
+        );
+        assert_eq!(
+            host("https://xn--bcher-kva.example").as_deref(),
+            Some("xn--bcher-kva.example")
+        );
+        for invalid in [
+            "https://GITHUB.COM./x",
+            "https://api.github.com.:443",
+            "https://raw.githubusercontent.com.",
+            "https://ghcr.io.",
+            "https://@gateway.example.com",
+            "https://gateway.example.com:",
+            "https://gateway.example.com:65536",
+            "https://gateway..example.com",
+            "https://gateway.example.com..",
+            "https://gateway .example.com",
+            "https://bücher.example",
+            "https://[2001:db8::1]:443",
+            "https://?x",
+            // IPv4 literals are not DNS hosts (direct-IP egress, e.g. a GitHub IP).
+            "https://140.82.112.3",
+            "https://140.82.112.3:443/v1",
+            "https://10.0.0.1.",
+            "https://gateway.example.123",
+            // inet_aton/WHATWG IPv4 shorthand whose LAST label is hex (or the
+            // whole host is hex/octal parts) still resolves to a direct IP, so it
+            // is an IP literal too — not a DNS host. `140.82.112.0x3` is GitHub.
+            "https://140.82.112.0x3",
+            "https://140.82.112.0x3:443/v1",
+            "https://127.0.0.0x1",
+            "https://0x8e.0x52.0x70.0x03",
+            "https://127.1",
+            "https://0x7f.1",
+            "https://gateway.example.0x1",
+        ] {
+            assert_eq!(host(invalid), None, "{invalid}");
+        }
+        // Numeric labels are fine anywhere but the TLD.
+        assert_eq!(host("https://1.example.com").as_deref(), Some("1.example.com"));
+        // A hex-looking NON-TLD label is still a DNS name (TLD is alphabetic).
+        assert_eq!(
+            host("https://0xdead.example.com").as_deref(),
+            Some("0xdead.example.com")
+        );
+        assert_eq!(resident_base_url_host("codex", None, &env("https://opencode.ai")), None);
         let openai = BTreeMap::from([("OPENAI_BASE_URL".to_owned(), "https://llm.example.org/v1".to_owned())]);
-        assert_eq!(resident_base_url_host("codex", &openai).as_deref(), Some("llm.example.org"));
+        assert_eq!(resident_base_url_host("codex", None, &openai).as_deref(), Some("llm.example.org"));
+    }
+
+    #[test]
+    fn harness_parses_from_agent_config() {
+        let agent: AgentConfig = toml::from_str(
+            "kind = \"acp\"\ncommand = \"claude\"\nharness = \"claude\"\n",
+        )
+        .unwrap();
+        assert_eq!(agent.harness, Some(AgentHarness::Claude));
+        assert_eq!(agent.trusted_harness(), Some(AgentHarness::Claude));
+        for (raw, want) in [
+            ("codex", AgentHarness::Codex),
+            ("opencode", AgentHarness::Opencode),
+            ("pi", AgentHarness::Pi),
+            ("copilot", AgentHarness::Copilot),
+        ] {
+            let agent: AgentConfig =
+                toml::from_str(&format!("kind = \"acp\"\ncommand = \"x\"\nharness = \"{raw}\"\n"))
+                    .unwrap();
+            assert_eq!(agent.harness, Some(want));
+            assert_eq!(want.as_str(), raw);
+        }
+        assert!(
+            toml::from_str::<AgentConfig>("kind = \"acp\"\ncommand = \"x\"\nharness = \"gemini\"\n")
+                .is_err(),
+            "an unknown harness must not parse"
+        );
+        let unset: AgentConfig = toml::from_str("kind = \"acp\"\ncommand = \"x\"\n").unwrap();
+        assert_eq!(unset.harness, None);
+    }
+
+    #[test]
+    fn untrusted_agent_harness_is_ignored() {
+        let mut agent: AgentConfig =
+            toml::from_str("kind = \"acp\"\ncommand = \"x\"\nharness = \"claude\"\n").unwrap();
+        agent.untrusted = true;
+        assert_eq!(agent.trusted_harness(), None);
+    }
+
+    #[test]
+    fn harness_wins_over_agent_name() {
+        // Name says OpenAI, harness says Claude Code: harness decides.
+        assert_eq!(
+            resident_egress_allowlist_for_agent("codex-gateway", Some(AgentHarness::Claude)).unwrap(),
+            CLAUDE_RESIDENT_EGRESS_ALLOWLIST
+        );
+        assert_eq!(
+            resident_egress_allowlist_for_agent("claude-worker", Some(AgentHarness::Codex)).unwrap(),
+            CODEX_RESIDENT_EGRESS_ALLOWLIST
+        );
+        let env = BTreeMap::from([
+            ("ANTHROPIC_BASE_URL".to_owned(), "https://anthropic-gw.example.com".to_owned()),
+            ("OPENAI_BASE_URL".to_owned(), "https://openai-gw.example.com".to_owned()),
+        ]);
+        assert_eq!(
+            resident_base_url_host("codex-gateway", Some(AgentHarness::Claude), &env).as_deref(),
+            Some("anthropic-gw.example.com")
+        );
+        assert_eq!(
+            resident_base_url_host("claude-worker", Some(AgentHarness::Codex), &env).as_deref(),
+            Some("openai-gw.example.com")
+        );
+    }
+
+    #[test]
+    fn harness_names_a_neutral_agent() {
+        // `ccgo-resident` = Claude Code harness on OpenCode Go: no family in the
+        // name, so only `harness` can place it.
+        let env = BTreeMap::from([(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            "https://opencode.ai/zen/go".to_owned(),
+        )]);
+        assert_eq!(
+            resident_egress_allowlist_for_agent("ccgo-resident", Some(AgentHarness::Claude)).unwrap(),
+            CLAUDE_RESIDENT_EGRESS_ALLOWLIST
+        );
+        assert_eq!(
+            resident_base_url_host("ccgo-resident", Some(AgentHarness::Claude), &env).as_deref(),
+            Some("opencode.ai")
+        );
+        // Without a harness the neutral name stays fail-closed, as before.
+        let err = resident_egress_allowlist_for_agent("ccgo-resident", None).unwrap_err();
+        assert!(err.to_string().contains("not configured"), "{err}");
+        assert_eq!(resident_base_url_host("ccgo-resident", None, &env), None);
+    }
+
+    #[test]
+    fn harness_name_fallback_is_unchanged() {
+        for (name, want) in [
+            ("claude", CLAUDE_RESIDENT_EGRESS_ALLOWLIST),
+            ("claude-resident", CLAUDE_RESIDENT_EGRESS_ALLOWLIST),
+            ("codex", CODEX_RESIDENT_EGRESS_ALLOWLIST),
+            ("openai", CODEX_RESIDENT_EGRESS_ALLOWLIST),
+            ("my-codex", CODEX_RESIDENT_EGRESS_ALLOWLIST),
+        ] {
+            assert_eq!(resident_egress_allowlist_for_agent(name, None).unwrap(), want, "{name}");
+        }
+        assert!(resident_egress_allowlist_for_agent("copilot", None).is_err());
+        assert!(resident_egress_allowlist_for_agent("claude-copilot", None).is_err());
+        assert!(resident_egress_allowlist_for_agent("gemini", None).is_err());
+    }
+
+    #[test]
+    fn harness_without_endpoint_set_fails_closed() {
+        for harness in [AgentHarness::Opencode, AgentHarness::Pi] {
+            // Even a name that WOULD infer a family does not override the harness.
+            let err = resident_egress_allowlist_for_agent("claude-x", Some(harness)).unwrap_err();
+            assert!(err.to_string().contains("not configured"), "{err}");
+            assert!(err.to_string().contains(harness.as_str()), "{err}");
+        }
+        let err =
+            resident_egress_allowlist_for_agent("claude-x", Some(AgentHarness::Copilot)).unwrap_err();
+        assert!(err.to_string().contains("Copilot"), "{err}");
+        let env = BTreeMap::from([(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            "https://opencode.ai".to_owned(),
+        )]);
+        assert_eq!(resident_base_url_host("claude-x", Some(AgentHarness::Pi), &env), None);
     }
 
     #[test]
@@ -5423,6 +5949,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .expect("a well-formed sandboxed-resident route must pass");
     }
@@ -5446,6 +5973,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("isolating sandbox"), "{err}");
@@ -5469,6 +5997,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
     }
 
@@ -5479,19 +6008,19 @@ mod resident_tests {
     #[test]
     fn resident_endpoint_inventory_is_agent_specific() {
         assert_eq!(
-            resident_egress_allowlist_for_agent("claude").unwrap(),
+            resident_egress_allowlist_for_agent("claude", None).unwrap(),
             CLAUDE_RESIDENT_EGRESS_ALLOWLIST
         );
         assert_eq!(
-            resident_egress_allowlist_for_agent("codex").unwrap(),
+            resident_egress_allowlist_for_agent("codex", None).unwrap(),
             CODEX_RESIDENT_EGRESS_ALLOWLIST
         );
         assert_eq!(
-            resident_egress_allowlist_for_agent("openai").unwrap(),
+            resident_egress_allowlist_for_agent("openai", None).unwrap(),
             CODEX_RESIDENT_EGRESS_ALLOWLIST
         );
         assert!(
-            resident_egress_allowlist_for_agent("copilot")
+            resident_egress_allowlist_for_agent("copilot", None)
                 .unwrap_err()
                 .to_string()
                 .contains("unsupported"),
@@ -5601,6 +6130,7 @@ mod resident_tests {
                 false,
                 &resident_policy(),
                 &no_env(),
+                None,
             )
             .unwrap_or_else(|e| panic!("docker proxy-enforced resident ({mode:?}) must pass: {e}"));
         }
@@ -5630,6 +6160,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("github.com"), "{err}");
@@ -5657,6 +6188,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -5698,6 +6230,7 @@ mod resident_tests {
             true,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("SSH agent"), "{err}");
@@ -5713,6 +6246,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("push credential"), "{err}");
@@ -5732,6 +6266,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("read-write"), "{err}");
@@ -5755,6 +6290,7 @@ mod resident_tests {
             false,
             &disabled,
             &no_env(),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -5775,6 +6311,7 @@ mod resident_tests {
             false,
             &allows_local,
             &no_env(),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -5834,6 +6371,7 @@ mod resident_tests {
                 false,
                 &resident_policy(),
                 &no_env(),
+                None,
             )
             .unwrap_err();
             assert!(
@@ -5853,6 +6391,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .expect("a benign env map must pass");
     }
@@ -5914,6 +6453,7 @@ mod resident_tests {
                 false,
                 &resident_policy(),
                 &no_env(),
+                None,
             )
             .unwrap_err();
             assert!(
@@ -5957,6 +6497,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -5989,6 +6530,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -6017,6 +6559,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -6051,6 +6594,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -6085,6 +6629,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -6118,6 +6663,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -6205,6 +6751,7 @@ mod resident_tests {
             false,
             &resident_policy(),
             &no_env(),
+            None,
         )
         .expect("a workspace with a clean, credential-free remote must pass");
     }
@@ -6456,6 +7003,23 @@ command = "codex"
         fs::remove_dir_all(&root).ok();
     }
 
+    /// #1593: `harness` selects the resident endpoint family, so it is trusted
+    /// central config only — an included fragment may not set it.
+    #[test]
+    fn parse_and_process_fragment_refuses_agent_harness() {
+        let root = temp_dir("fragment-harness");
+        let err = parse_and_process_fragment(
+            "[agents.frag_agent]\nkind = \"acp\"\ncommand = \"true\"\nharness = \"claude\"\n",
+            "frag.toml",
+            &root,
+        )
+        .expect_err("a fragment-declared harness must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("harness"), "{msg}");
+        assert!(msg.contains("central config"), "{msg}");
+        fs::remove_dir_all(&root).ok();
+    }
+
     /// #765 follow-up (task #812): guards against `resolve_includes`'s merge loop
     /// and `fragment_capability_summary` drifting apart. Both now call the same
     /// [`parse_and_process_fragment`] helper, so the capability surface a human
@@ -6659,7 +7223,23 @@ command = "codex"
         assert!(!routed.config.secrets_scope.is_empty());
 
         fs::write(root.join(VARDA_FILE), "sandbox = 'worker'\n").unwrap();
-        for pin in [None, Some(("worker", false))] {
+        let restated = config.resolve_sandbox_for(&root, &root, None).unwrap();
+        assert_eq!(restated.secrets, routed.secrets);
+        assert_eq!(restated.config.secrets_scope, routed.config.secrets_scope);
+
+        fs::write(root.join(VARDA_FILE), "sandbox = 'worker'\n[secrets.EXTRA]\n").unwrap();
+        let narrowed = config.resolve_sandbox_for(&root, &root, None).unwrap();
+        assert_eq!(narrowed.secrets.len(), 1);
+        assert_eq!(narrowed.secrets["EXTRA"], routed.secrets["EXTRA"]);
+
+        fs::write(root.join(VARDA_FILE), "sandbox = 'worker'\n").unwrap();
+        for (route_sandbox, untrusted, pin) in [
+            (None, false, None),
+            (Some("worker"), true, None),
+            (Some("worker"), false, Some(("worker", false))),
+        ] {
+            config.routes[0].sandbox = route_sandbox.map(str::to_owned);
+            config.routes[0].untrusted = untrusted;
             let resolved = config
                 .resolve_sandbox_for_task(&root, &root, pin, None)
                 .unwrap();
@@ -6675,7 +7255,8 @@ command = "codex"
             "sandbox = 'worker'\n[secrets.EXTRA]\n",
         )
         .unwrap();
-        for pin in [None, Some(("worker", false))] {
+        for (untrusted, pin) in [(true, None), (false, Some(("worker", false)))] {
+            config.routes[0].untrusted = untrusted;
             let error = config
                 .resolve_sandbox_for_task(&root, &root, pin, None)
                 .unwrap_err();
@@ -6687,6 +7268,108 @@ command = "codex"
             .unwrap();
         assert!(operator.secrets.contains_key("EXTRA"));
         assert!(!operator.config.secrets_scope.is_empty());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    const SIDECAR_SANDBOX_TOML: &str = "[sandboxes.orch]\nprimitive = 'microsandbox'\n\
+         [[sandboxes.orch.sidecars]]\nname = 'git'\n\
+         command = ['gcp-broker', 'serve', '--git-only', '--repo', '{mother_project}', '--port', '{port}']\n\
+         token_env = 'GCP_BROKER_BEARER_TOKEN'\nurl_path = '/mcp'\nmcp = true\n";
+
+    #[test]
+    fn sidecars_parse_and_validate() {
+        let config: Config =
+            toml::from_str(&format!("{}\n{SIDECAR_SANDBOX_TOML}", minimal_config_toml())).unwrap();
+        let sidecar = &config.sandboxes["orch"].sidecars[0];
+        assert_eq!(sidecar.env_prefix(), "GIT");
+        assert!(sidecar.mcp);
+        validate_sidecars("orch", &config.sandboxes["orch"]).unwrap();
+
+        let bad = |edit: &dyn Fn(&mut SandboxConfig), needle: &str| {
+            let mut sandbox = config.sandboxes["orch"].clone();
+            edit(&mut sandbox);
+            let error = validate_sidecars("orch", &sandbox).unwrap_err().to_string();
+            assert!(error.contains(needle), "{error}");
+        };
+        bad(&|s| s.sidecars[0].name = "Git!".into(), "[a-z_][a-z0-9_-]*");
+        // A leading digit or `-` would produce an invalid shell identifier in
+        // the guest env file (`export 1GIT_URL=…`); refuse at load.
+        bad(&|s| s.sidecars[0].name = "1git".into(), "[a-z_][a-z0-9_-]*");
+        bad(&|s| s.sidecars[0].name = "-git".into(), "[a-z_][a-z0-9_-]*");
+        bad(&|s| s.sidecars.push(s.sidecars[0].clone()), "twice");
+        bad(&|s| s.sidecars[0].command.clear(), "empty `command`");
+        bad(&|s| s.sidecars[0].token_env = "A B".into(), "token_env");
+        bad(&|s| s.sidecars[0].url_path = "mcp".into(), "url_path");
+        bad(&|s| s.sidecars[0].ready_timeout_secs = Some(0), "ready_timeout_secs");
+        bad(&|s| s.primitive = "docker".into(), "primitive 'docker'");
+        bad(&|s| s.untrusted = true, "central-config only");
+        // Unknown keys inside a sidecar are refused, not ignored.
+        assert!(
+            toml::from_str::<Config>(&format!(
+                "{}\n{SIDECAR_SANDBOX_TOML}token = 'x'\n",
+                minimal_config_toml()
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fragment_sandbox_cannot_declare_sidecars() {
+        let root = temp_dir("sidecar-fragment");
+        fs::write(root.join("frag.toml"), SIDECAR_SANDBOX_TOML).unwrap();
+        let mut config: Config = toml::from_str(&minimal_config_toml()).unwrap();
+        config.include = vec![IncludeEntry::Path("frag.toml".to_owned())];
+        resolve_includes(&root, &mut config, VerifyMode::Strict).unwrap();
+        let error = validate_config_secrets(&mut config).unwrap_err().to_string();
+        assert!(error.contains("central-config only"), "{error}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn untrusted_selection_drops_sidecars_and_inline_varda_is_refused() {
+        let root = temp_dir("sidecar-selection");
+        let mut config: Config =
+            toml::from_str(&format!("{}\n{SIDECAR_SANDBOX_TOML}", minimal_config_toml())).unwrap();
+
+        // Operator pin and the central route keep them.
+        let operator = config
+            .resolve_sandbox_for_task(&root, &root, Some(("orch", true)), None)
+            .unwrap();
+        assert_eq!(operator.config.sidecars.len(), 1);
+        config.routes[0].sandbox = Some("orch".into());
+        let routed = config.resolve_sandbox_for(&root, &root, None).unwrap();
+        assert_eq!(routed.config.sidecars.len(), 1);
+        // A `.varda` restating the route's own sandbox keeps them too.
+        fs::write(root.join(VARDA_FILE), "sandbox = 'orch'\n").unwrap();
+        let restated = config.resolve_sandbox_for(&root, &root, None).unwrap();
+        assert_eq!(restated.config.sidecars.len(), 1);
+
+        // A repo pin, a `.varda` picking another sandbox, a fragment route: none.
+        for (route_sandbox, untrusted, pin) in [
+            (None, false, None),
+            (Some("orch"), true, None),
+            (Some("orch"), false, Some(("orch", false))),
+        ] {
+            config.routes[0].sandbox = route_sandbox.map(str::to_owned);
+            config.routes[0].untrusted = untrusted;
+            let resolved = config
+                .resolve_sandbox_for_task(&root, &root, pin, None)
+                .unwrap();
+            assert_eq!(resolved.name, "orch");
+            assert!(resolved.config.sidecars.is_empty());
+        }
+
+        fs::write(
+            root.join(VARDA_FILE),
+            "[sandbox]\nprimitive = 'microsandbox'\n[[sandbox.sidecars]]\nname = 'x'\n\
+             command = ['nc', '-l', '{port}']\ntoken_env = 'T'\n",
+        )
+        .unwrap();
+        let error = config
+            .resolve_sandbox_for(&root, &root, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("declares sidecars"), "{error}");
         fs::remove_dir_all(&root).ok();
     }
 

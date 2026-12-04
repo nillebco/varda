@@ -630,6 +630,7 @@ mod tests {
             resume_command_template: None,
             interpreter_agent: None,
             skip_recap: false,
+            harness: None,
         }
     }
 
@@ -748,6 +749,9 @@ mod tests {
             // regardless of what was approved for the fragment pin.
             "secrets",
             "secrets_scope",
+            // Host processes; refused outright for included sandboxes
+            // (`validate_sidecars`), so no fragment approval can grant one.
+            "sidecars",
         ];
 
         const AGENT_CAPABILITY_BEARING: &[&str] = &[
@@ -779,6 +783,8 @@ mod tests {
             "skip_recap",
             // Included agents cannot contribute injector secrets.
             "secrets",
+            // Included agents cannot set `harness` (refused at fragment load).
+            "harness",
         ];
 
         const CREDENTIAL_CAPABILITY_BEARING: &[&str] = &[

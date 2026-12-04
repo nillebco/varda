@@ -1687,6 +1687,7 @@ mod host {
         let store = dir.0.join("store");
         std::fs::create_dir_all(&store).unwrap();
         let session = MicrosandboxSession {
+            cargo_vendor: None,
             image: "varda-agents:latest".to_owned(),
             // `/var` is a symlink on macOS; msb mounts the resolved path only.
             project_root: dir.0.canonicalize().unwrap(),

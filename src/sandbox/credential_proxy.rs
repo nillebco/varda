@@ -83,6 +83,14 @@ pub(crate) struct CredentialConfig {
     scope: SecretScope,
 }
 
+impl std::fmt::Debug for CredentialConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialConfig")
+            .field("selected", &self.selected.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
 impl CredentialConfig {
     pub(crate) fn new(
         mut catalog: BTreeMap<String, SecretConfig>,
