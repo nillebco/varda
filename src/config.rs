@@ -728,6 +728,12 @@ pub fn primitive_needs_tcp_broker(primitive: &str) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SandboxConfig {
+    /// Before a docker/microsandbox launch for a project with a `Cargo.lock`,
+    /// vendor its crates on the host (cached per lockfile hash) and mount them
+    /// read-only with a source replacement so offline `cargo` builds work
+    /// (docs/sandboxing.md, "Offline cargo builds"). Central config only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cargo_vendor: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     /// Path to a Dockerfile to build the sandbox image from. When set, the
@@ -991,6 +997,20 @@ fn reject_varda_central_fields(text: &str, varda_path: &Path) -> Result<()> {
             bail!(
                 "`.varda` at {} declares `secrets_scope`, which only the trusted \
                  central config may set (it selects the fnox account a resolve uses)",
+                varda_path.display()
+            );
+        }
+        // `cargo_vendor` runs `cargo vendor` on the HOST against the project's
+        // manifest. A repo-committed `.varda` must not opt into it: the inline
+        // origin never sets `untrusted`, so the provider gate (which keys on
+        // `untrusted`) would let it through. Refuse it here, like `secrets_scope`.
+        if table
+            .get("sandbox")
+            .is_some_and(|sandbox| sandbox.get("cargo_vendor").is_some())
+        {
+            bail!(
+                "`.varda` at {} declares `cargo_vendor`, which only the trusted \
+                 central config may set (it runs `cargo vendor` on the host)",
                 varda_path.display()
             );
         }
@@ -1469,6 +1489,7 @@ impl Config {
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
+            cargo_vendor: false,
             image: None,
             build: None,
             image_from: None,
@@ -4941,6 +4962,27 @@ mod m6b_tests {
 
         let err = config.resolve_sandbox_for(&proj, &root, None).unwrap_err();
         assert!(err.to_string().contains("task_mounts"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inline_varda_may_not_enable_cargo_vendor() {
+        let root = tmp("inline-cargo-vendor");
+        let proj = root.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let config = base_config();
+        // A repo-committed `.varda` must not be able to make the HOST run
+        // `cargo vendor` on an attacker-chosen manifest. `cargo_vendor` is
+        // central-config only; the inline origin never sets `untrusted`, so the
+        // provider gate alone does not catch it — it must be refused at parse.
+        fs::write(
+            proj.join(VARDA_FILE),
+            "[sandbox]\nprimitive = \"docker\"\nimage = \"x:1\"\ncargo_vendor = true\n",
+        )
+        .unwrap();
+
+        let err = config.resolve_sandbox_for(&proj, &root, None).unwrap_err();
+        assert!(err.to_string().contains("cargo_vendor"), "{err}");
         let _ = fs::remove_dir_all(&root);
     }
 

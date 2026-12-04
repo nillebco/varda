@@ -76,6 +76,9 @@ ENV PATH="/home/agent/.cargo/bin:${PATH}"
 # [sandboxes.worker].egress, so this warmed cache is the ONLY source of crates —
 # there is no network fallback. Copy only the manifests to keep this layer
 # reusable when application sources change.
+# This cache rots on every Cargo.lock change; it is now only a warm fallback.
+# Sandboxes with `cargo_vendor = true` get a host-prepared, per-lockfile vendor
+# tree instead (docs/sandboxing.md, "Offline cargo builds").
 WORKDIR /tmp/varda-deps
 COPY --chown=agent:agent Cargo.toml Cargo.lock ./
 # `cargo fetch` parses the manifest, and a manifest with no target is an error
