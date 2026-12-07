@@ -408,12 +408,7 @@ impl AcpSubprocessClient {
         // therefore its mounts — was known. Now that it is known, drop any such
         // flag whose path does not resolve inside THIS guest.
         if let Some(mount_targets) = session.mount_targets() {
-            let dropped = drop_unreachable_varda_add_dirs(&mut spec, &mount_targets);
-            log_dropped_add_dirs(
-                &dropped,
-                self.sandbox.name(),
-                request.session_log_path.as_deref(),
-            );
+            drop_unreachable_varda_add_dirs(&mut spec, &mount_targets);
         }
         // M11-ext — stage any file-target credentials as read-only guest files
         // before wrap bakes the argv. env-target credentials fold in via the
@@ -985,12 +980,7 @@ impl AcpSubprocessClient {
         // Same host-path-vs-guest-reachability check as the batch path — see the
         // comment at the equivalent call in `execute`.
         if let Some(mount_targets) = session.mount_targets() {
-            let dropped = drop_unreachable_varda_add_dirs(&mut spec, &mount_targets);
-            log_dropped_add_dirs(
-                &dropped,
-                self.sandbox.name(),
-                request.session_log_path.as_deref(),
-            );
+            drop_unreachable_varda_add_dirs(&mut spec, &mount_targets);
         }
 
         if let Some(log_path) = request.session_log_path.as_deref() {
@@ -1191,12 +1181,7 @@ impl AcpSubprocessClient {
         // M11-ext — stage file-target credentials (env targets fold in via env above).
         stage_identity_files(session, self.sandbox.name())?;
         if let Some(mount_targets) = session.mount_targets() {
-            let dropped = drop_unreachable_varda_add_dirs(&mut spec, &mount_targets);
-            log_dropped_add_dirs(
-                &dropped,
-                self.sandbox.name(),
-                request.session_log_path.as_deref(),
-            );
+            drop_unreachable_varda_add_dirs(&mut spec, &mount_targets);
         }
 
         let started_at = SystemTime::now();
@@ -1914,8 +1899,10 @@ fn expand_varda_project(value: &str) -> String {
 ///
 /// Handles both the argv-pair form (`["--add-dir", path]`, from `claude`/
 /// `codex` agents) and the shell-embedded form (`sh -c "copilot ... --add-dir
-/// path ..."`, from `copilot`-wrapping agents). Returns the dropped paths so
-/// the caller can log them instead of silently narrowing the agent.
+/// path ..."`, from `copilot`-wrapping agents). Dropping is silent: varda
+/// injected these flags itself, so an unmounted one is expected (every vadb
+/// box), not a narrowing of what the user configured. Returns the dropped
+/// paths for tests.
 fn drop_unreachable_varda_add_dirs(
     spec: &mut CommandSpec,
     mount_targets: &[PathBuf],
@@ -1974,20 +1961,6 @@ fn drop_unreachable_varda_add_dirs(
     }
 
     dropped
-}
-
-/// Log a `--add-dir` dropped by [`drop_unreachable_varda_add_dirs`] to stderr
-/// and (when available) the session log, so a narrowed agent is never silent.
-fn log_dropped_add_dirs(dropped: &[String], sandbox_name: &str, log_path: Option<&str>) {
-    for path in dropped {
-        let message = format!(
-            "dropped --add-dir {path}: not reachable inside '{sandbox_name}' sandbox\n"
-        );
-        eprintln!("warning: {}", message.trim_end());
-        if let Some(log_path) = log_path {
-            let _ = append_session_log(log_path, &message);
-        }
-    }
 }
 
 /// Host `$HOME` as the session-store root for un-sandboxed (interactive) runs,
