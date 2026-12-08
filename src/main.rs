@@ -7199,7 +7199,12 @@ async fn run_task_command_inner(
             apply_verification_gate(&task_path, &project, &route.verify, &mut outcome)?;
     }
 
-    if config.git.auto_commit && let Some(project) = task_document.frontmatter.project.as_deref() {
+    // `bare_result` prompts omit the `Files touched` contract, so an empty
+    // report is expected there and must not be flagged as under-reporting.
+    if config.git.auto_commit
+        && !task_document.frontmatter.bounds.bare_result
+        && let Some(project) = task_document.frontmatter.project.as_deref()
+    {
         flag_incomplete_files_touched(
             &task_path,
             project,
