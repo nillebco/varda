@@ -16,6 +16,7 @@ mod config;
 mod config_approval;
 mod doctor;
 mod host_doctor;
+mod import;
 mod git;
 mod mcp_transport;
 mod notify;
@@ -98,6 +99,11 @@ enum Command {
         #[command(subcommand)]
         command: TaskCommand,
     },
+    /// Attach an agent session that ran outside Varda to a task.
+    Import {
+        #[command(subcommand)]
+        command: ImportCommand,
+    },
     /// Manage Claude Code skills.
     Skill {
         #[command(subcommand)]
@@ -151,6 +157,32 @@ enum Command {
         /// Agent command line, passed verbatim to CreateProcessW.
         #[arg(long)]
         command_line: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ImportCommand {
+    /// Attach a Claude Code session (by id) to a task, so `varda task resume`
+    /// and the shell aliases continue that conversation. Without --task, creates
+    /// a backlog task for it in the session's directory.
+    Claude {
+        /// The Claude session id (the transcript's file name, as `claude --resume` takes it).
+        session_id: String,
+        /// Attach to this existing task (file or id) instead of creating one.
+        #[arg(long)]
+        task: Option<PathBuf>,
+        /// Project of the new task. Defaults to the directory the session ran in.
+        #[arg(long, conflicts_with = "task")]
+        project: Option<PathBuf>,
+        /// Agent to assign the new task to.
+        #[arg(long, conflicts_with = "task")]
+        agent: Option<String>,
+        /// Pin the new task to a named central sandbox.
+        #[arg(long, value_name = "NAME", conflicts_with = "task")]
+        sandbox: Option<String>,
+        /// Name of the new task. Defaults to the session's first prompt.
+        #[arg(long, conflicts_with = "task")]
+        name: Option<String>,
     },
 }
 
@@ -1286,6 +1318,39 @@ async fn run_cli() -> Result<()> {
                 TrackerCommand::Setup { .. } => unreachable!("handled above"),
             }
         }
+        Command::Import { command } => match command {
+            ImportCommand::Claude {
+                session_id,
+                task,
+                project,
+                agent,
+                sandbox,
+                name,
+            } => {
+                let config_path = config::config_file()?;
+                let config = config::resolve_config(&config_path)?;
+                let transcript =
+                    import::find_claude_transcript(&import::claude_config_dir(), &session_id)?;
+                let task_path = import::import_claude_session(
+                    &config,
+                    &transcript,
+                    &import::ImportOptions {
+                        task: task.as_deref(),
+                        project: project.as_deref(),
+                        agent: agent.as_deref(),
+                        sandbox: sandbox.as_deref(),
+                        name: name.as_deref(),
+                    },
+                )?;
+                let doc = task::load_task(&task_path)?;
+                let id = doc.frontmatter.id.map(|id| format!("#{id} ")).unwrap_or_default();
+                println!(
+                    "imported claude session {session_id} into task {id}{}",
+                    task_path.display()
+                );
+                println!("transcript: {}", transcript.path.display());
+            }
+        },
         Command::Skill { command } => match command {
             SkillCommand::Install { source, link } => {
                 skill_install_command(source.as_deref(), link)?;
@@ -7199,7 +7264,12 @@ async fn run_task_command_inner(
             apply_verification_gate(&task_path, &project, &route.verify, &mut outcome)?;
     }
 
-    if config.git.auto_commit && let Some(project) = task_document.frontmatter.project.as_deref() {
+    // `bare_result` prompts omit the `Files touched` contract, so an empty
+    // report is expected there and must not be flagged as under-reporting.
+    if config.git.auto_commit
+        && !task_document.frontmatter.bounds.bare_result
+        && let Some(project) = task_document.frontmatter.project.as_deref()
+    {
         flag_incomplete_files_touched(
             &task_path,
             project,
