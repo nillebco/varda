@@ -2107,8 +2107,17 @@ fn find_claude_transcript(
 }
 
 fn claude_project_dir(session_root: &Path, project: &str) -> Option<PathBuf> {
-    let slug = project.replace('/', "-");
-    Some(session_root.join(".claude/projects").join(slug))
+    Some(session_root.join(".claude/projects").join(claude_project_slug(project)))
+}
+
+/// The `projects/` subdirectory Claude Code files a session under: the cwd with
+/// every non-alphanumeric character replaced by `-`, not only `/`
+/// (`/Users/me/dev/my_app.v2` → `-Users-me-dev-my-app-v2`).
+fn claude_project_slug(project: &str) -> String {
+    project
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 pub(crate) fn append_session_log(path: &str, content: &str) -> Result<()> {
@@ -2173,6 +2182,14 @@ mod tests {
     /// #784: a `--add-dir <host varda path>` unreachable in the guest (empty
     /// `mount_targets`) is stripped from an argv-pair form arg list, leaving
     /// unrelated args intact.
+    #[test]
+    fn claude_project_slug_replaces_every_non_alphanumeric_character() {
+        assert_eq!(
+            claude_project_slug("/Users/me/dev/my_app.v2"),
+            "-Users-me-dev-my-app-v2"
+        );
+    }
+
     #[test]
     fn drop_unreachable_varda_add_dirs_strips_argv_pairs_when_not_mounted() {
         let varda_project = env!("CARGO_MANIFEST_DIR").to_owned();
