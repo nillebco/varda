@@ -580,7 +580,7 @@ fn open_and_clear_operator_inbox(path: &Path) -> std::io::Result<String> {
     Ok(content)
 }
 
-fn remove_empty_prompt_slot(template: &str) -> String {
+pub(crate) fn remove_empty_prompt_slot(template: &str) -> String {
     template
         .replace("\"{prompt}\"", "")
         .replace("{prompt}", "")

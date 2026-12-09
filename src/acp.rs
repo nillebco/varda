@@ -1344,16 +1344,23 @@ impl AcpSubprocessClient {
         external_session_id: Option<&str>,
     ) -> Option<String> {
         let template = self.resume_command_template.as_deref()?;
-        let session_id = crate::capability::shell_single_quote(external_session_id?);
-        let project = crate::capability::shell_single_quote(
+        Some(expand_resume_template(
+            template,
+            external_session_id?,
             request.frontmatter.project.as_deref().unwrap_or(""),
-        );
-        Some(
-            expand_varda_project(template)
-                .replace("{external_session_id}", &session_id)
-                .replace("{project}", &project),
-        )
+        ))
     }
+}
+
+/// Fill a `resume_command_template` with the agent's session id and the
+/// project path, both shell-single-quoted.
+pub(crate) fn expand_resume_template(template: &str, session_id: &str, project: &str) -> String {
+    expand_varda_project(template)
+        .replace(
+            "{external_session_id}",
+            &crate::capability::shell_single_quote(session_id),
+        )
+        .replace("{project}", &crate::capability::shell_single_quote(project))
 }
 
 async fn record_claude_external_session(

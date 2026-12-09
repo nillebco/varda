@@ -125,6 +125,8 @@ varda task doctor <task>         # probe the last run
 varda task resume <task>         # continue a needs_user task, or answer its request_user question
 ```
 
+Started a conversation in plain `claude` that turned into real work? `varda import claude <session-id>` makes it a task (or `--task <id>` attaches it to one): Varda records the session id, transcript and resume command, so `varda task resume` continues that conversation.
+
 → [Tasks](docs/tasks.md) · [Git behavior](docs/git.md)
 
 ## Claude Code skill
