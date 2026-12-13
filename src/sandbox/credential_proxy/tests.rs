@@ -167,6 +167,28 @@ fn drops_wildcards_whose_suffix_is_a_secret_host() {
     );
 }
 
+/// A first-label glob survives (it is not a malformed host) unless it matches a
+/// secret host, which must only be reachable through the injector.
+#[test]
+fn keeps_label_globs_unless_they_match_a_secret_host() {
+    let config = config(&["pkgs.dev.azure.com", "abcvsblobprodsea9.blob.core.windows.net"]);
+    let entries = ["*vsblobprodsea*.blob.core.windows.net", "*artprod*.artifacts.visualstudio.com"]
+        .map(str::to_owned);
+    assert_eq!(
+        config.restrict_egress(&entries),
+        ["*artprod*.artifacts.visualstudio.com"]
+    );
+    let config = config_without_blob();
+    assert_eq!(
+        config.restrict_egress(&entries[..1]),
+        ["*vsblobprodsea*.blob.core.windows.net"]
+    );
+}
+
+fn config_without_blob() -> CredentialConfig {
+    config(&["pkgs.dev.azure.com"])
+}
+
 #[test]
 fn rejects_conflicting_secret_env_names_and_unsupported_modes() {
     let config = config(&["example.com"]);

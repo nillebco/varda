@@ -1949,6 +1949,65 @@ fn split_egress_host(entry: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// An egress host with a glob inside its FIRST label, e.g.
+/// `*vsblobprodsea*.blob.core.windows.net`: Azure Artifacts redirects downloads to
+/// random storage accounts of that shape, and `*.blob.core.windows.net` would admit
+/// every account (an exfiltration route). The label keeps at least 4 literal
+/// characters and the suffix at least two labels. Docker's forward proxy only.
+pub(crate) fn label_glob(host: &str) -> Option<(&str, &str)> {
+    if host.starts_with("*.") {
+        return None;
+    }
+    let (label, suffix) = host.split_once('.')?;
+    let literal = label.bytes().filter(|byte| *byte != b'*').count();
+    let well_formed = label.contains('*')
+        && literal >= 4
+        && label
+            .bytes()
+            .all(|byte| byte == b'*' || byte.is_ascii_alphanumeric() || byte == b'-')
+        && suffix.split('.').count() >= 2
+        && suffix.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        });
+    well_formed.then_some((label, suffix))
+}
+
+/// Whether `host` matches a [`label_glob`] (`*` = any run of `[a-z0-9-]` in the first label).
+pub(crate) fn label_glob_matches(label: &str, suffix: &str, host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let Some((first, rest)) = host.split_once('.') else {
+        return false;
+    };
+    if !rest.eq_ignore_ascii_case(suffix) {
+        return false;
+    }
+    let label = label.to_ascii_lowercase();
+    let parts: Vec<&str> = label.split('*').collect();
+    let mut at = 0;
+    for (i, part) in parts.iter().enumerate() {
+        if i == 0 {
+            if !first.starts_with(part) {
+                return false;
+            }
+            at = part.len();
+        } else if i == parts.len() - 1 {
+            if first.len() < at + part.len() || !first[at..].ends_with(part) {
+                return false;
+            }
+            at = first.len();
+        } else {
+            match first[at..].find(part) {
+                Some(found) => at += found + part.len(),
+                None => return false,
+            }
+        }
+    }
+    at == first.len()
+        && first
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
 /// Build the tinyproxy config that default-denies and allow-lists exactly `hosts`.
 /// `FilterDefaultDeny Yes` + a per-host anchored regex means a non-allow-listed
 /// CONNECT/GET is refused at the proxy — real enforcement, not just DNS breakage.
@@ -1960,9 +2019,18 @@ fn tinyproxy_filter(hosts: &[String]) -> String {
         .iter()
         .map(|h| split_egress_host(h).0)
         .filter(|h| seen.insert(h.to_owned()))
-        .map(|h| match h.strip_prefix("*.") {
-            Some(suffix) => format!("^[^.]+\\.{}$", suffix.replace('.', "\\.")),
-            None => format!("^{}$", h.replace('.', "\\.")),
+        .map(|h| {
+            if let Some((label, suffix)) = label_glob(h) {
+                return format!(
+                    "^{}\\.{}$",
+                    label.to_ascii_lowercase().replace('*', "[a-z0-9-]*"),
+                    suffix.replace('.', "\\.")
+                );
+            }
+            match h.strip_prefix("*.") {
+                Some(suffix) => format!("^[^.]+\\.{}$", suffix.replace('.', "\\.")),
+                None => format!("^{}$", h.replace('.', "\\.")),
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -8765,6 +8833,35 @@ mod tests {
     fn tinyproxy_filter_wildcard_matches_one_subdomain_label() {
         let filter = tinyproxy_filter(&["*.blob.core.windows.net".to_owned()]);
         assert_eq!(filter, "^[^.]+\\.blob\\.core\\.windows\\.net$\n");
+    }
+
+    #[test]
+    fn tinyproxy_filter_label_glob_stays_inside_the_first_label() {
+        let filter = tinyproxy_filter(&["*vsblobprodsea*.blob.core.windows.net".to_owned()]);
+        assert_eq!(
+            filter,
+            "^[a-z0-9-]*vsblobprodsea[a-z0-9-]*\\.blob\\.core\\.windows\\.net$\n"
+        );
+    }
+
+    #[test]
+    fn label_glob_shape_and_matching() {
+        let (label, suffix) = label_glob("*vsblobprodsea*.blob.core.windows.net").unwrap();
+        for host in ["ykgvsblobprodsea156.blob.core.windows.net", "vsblobprodsea1.blob.core.windows.net"] {
+            assert!(label_glob_matches(label, suffix, host), "{host}");
+        }
+        for host in [
+            "attacker.blob.core.windows.net",
+            "x.vsblobprodsea1.blob.core.windows.net",
+            "ykgvsblobprodsea156.blob.core.windows.net.evil.com",
+            "vsblobprodsea1.blob.core.windows.org",
+        ] {
+            assert!(!label_glob_matches(label, suffix, host), "{host}");
+        }
+        // Too broad or malformed: not a label glob.
+        for entry in ["*.blob.core.windows.net", "*ab*.blob.core.windows.net", "*vsblob*.net", "a*b.c*d.com", "plain.host.com"] {
+            assert!(label_glob(entry).is_none(), "{entry}");
+        }
     }
 
     fn ctx_for_task<'a>(

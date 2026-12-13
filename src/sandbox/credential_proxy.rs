@@ -182,7 +182,11 @@ impl CredentialConfig {
             .filter_map(|entry| {
                 let (host, port) = split_egress_host(entry.trim());
                 let host = host.trim_end_matches('.').to_ascii_lowercase();
-                let domain = host.strip_prefix("*.").unwrap_or(&host);
+                let glob = super::label_glob(&host).map(|(label, suffix)| (label.to_owned(), suffix.to_owned()));
+                let domain = match &glob {
+                    Some((_, suffix)) => suffix.as_str(),
+                    None => host.strip_prefix("*.").unwrap_or(&host),
+                };
                 if domain.parse::<IpAddr>().is_ok()
                     || !domain.split('.').all(|label| {
                         !label.is_empty()
@@ -198,7 +202,9 @@ impl CredentialConfig {
                 // (verified live, msb 0.6.14), so a wildcard whose suffix IS a
                 // secret host overlaps it too, not only one covering a subdomain.
                 let overlaps = hosts.iter().any(|upstream| {
-                    host == *upstream
+                    glob.as_ref().is_some_and(|(label, suffix)| {
+                        super::label_glob_matches(label, suffix, upstream)
+                    }) || host == *upstream
                         || (host.starts_with("*.")
                             && (*upstream == domain
                                 || upstream
