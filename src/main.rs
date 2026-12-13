@@ -3655,6 +3655,24 @@ impl LaunchPlan {
 /// Resolve the effective launch request (see [`LaunchPlan`]). Pure over config,
 /// the task overrides and the project's `.varda`; no credential is resolved here.
 #[allow(clippy::too_many_arguments)]
+/// The task's `--secret` selection plus the agent's `always` secrets (its own
+/// LLM login). Those apply to sandboxed runs only: a local run has no injector.
+fn effective_secret_selection(
+    agent_config: &config::AgentConfig,
+    primitive: &str,
+    selected: &[String],
+) -> Vec<String> {
+    let mut names = selected.to_vec();
+    if primitive != "local" {
+        for (name, secret) in &agent_config.secrets {
+            if secret.always && !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
+}
+
 fn plan_launch(
     config: &config::Config,
     agent_config: &config::AgentConfig,
@@ -3688,9 +3706,14 @@ fn plan_launch(
                 pinned_sandbox,
                 Some(agent_config),
             )?;
+            let effective = effective_secret_selection(
+                agent_config,
+                &resolved.config.primitive,
+                selected_secrets,
+            );
             let credentials = sandbox::credential_proxy::CredentialConfig::new(
                 std::mem::take(&mut resolved.secrets),
-                selected_secrets,
+                &effective,
                 resolved.config.secrets_scope.clone(),
             )?;
             apply_egress_override(&mut resolved.config, egress_override)?;
@@ -3731,15 +3754,17 @@ fn plan_launch(
         }
         None => {
             let mut credentials = None;
-            if !selected_secrets.is_empty() {
-                let mut sandbox = config.sandbox_config_by_name(sandbox_name);
+            let mut sandbox = config.sandbox_config_by_name(sandbox_name);
+            let effective =
+                effective_secret_selection(agent_config, &sandbox.primitive, selected_secrets);
+            if !effective.is_empty() {
                 if route_untrusted {
                     sandbox.restrict_sandbox_secrets()?;
                 }
                 let catalog = config.trusted_secrets_for(&sandbox, Some(agent_config))?;
                 credentials = sandbox::credential_proxy::CredentialConfig::new(
                     catalog,
-                    selected_secrets,
+                    &effective,
                     sandbox.secrets_scope,
                 )?;
             }
@@ -8459,6 +8484,24 @@ fn skill_install_command(source: Option<&Path>, link: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn always_secrets_join_the_selection_on_sandboxed_runs_only() {
+        let agent: config::AgentConfig = toml::from_str(
+            "kind = \"acp\"\ncommand = \"claude\"\n\
+             [secrets.LLM]\ncommand = \"mint\"\nhosts = [\"api.anthropic.com\"]\nmode = \"mitm\"\nalways = true\n\
+             [secrets.GH]\nfnox = \"GH\"\nhosts = [\"api.github.com\"]\n",
+        )
+        .unwrap();
+        // The login joins without `--secret`; an ordinary agent secret does not.
+        assert_eq!(effective_secret_selection(&agent, "microsandbox", &[]), ["LLM"]);
+        assert_eq!(
+            effective_secret_selection(&agent, "docker", &["GH".to_owned(), "LLM".to_owned()]),
+            ["GH", "LLM"]
+        );
+        // A local run has no injector: nothing is added.
+        assert!(effective_secret_selection(&agent, "local", &[]).is_empty());
+    }
 
     #[test]
     fn recap_body_strips_write_recap_header() {
