@@ -1082,6 +1082,37 @@ pub fn validate_trackers(trackers: &[TrackerConfig]) -> Result<()> {
     Ok(())
 }
 
+/// A glob inside an egress host's first label (`*vsblobprodsea*.blob.core.windows.net`)
+/// compiles to a regex only in docker's forward proxy: msb, processcontainer and
+/// DNS-pin take hostnames, so there it is refused instead of silently mismatching.
+fn validate_label_globs(name: &str, sandbox: &SandboxConfig) -> Result<()> {
+    let globs: Vec<&String> = sandbox
+        .egress
+        .iter()
+        .filter(|entry| entry.split(':').next().is_some_and(|host| !host.starts_with("*.") && host.contains('*')))
+        .collect();
+    if globs.is_empty() {
+        return Ok(());
+    }
+    for entry in &globs {
+        let host = entry.split(':').next().unwrap_or(entry);
+        if crate::sandbox::label_glob(host).is_none() {
+            bail!(
+                "sandbox '{name}': egress '{entry}' has a `*` outside the first label or too few \
+                 literal characters (at least 4); use `*.domain` or an exact host"
+            );
+        }
+    }
+    if sandbox.primitive != "docker" || sandbox.egress_mode == EgressMode::DnsPin {
+        bail!(
+            "sandbox '{name}': egress pattern(s) {} need `primitive = \"docker\"` with its forward \
+             proxy (not dns-pin)",
+            globs.iter().map(|entry| entry.as_str()).collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// `always` selects a secret without `--secret`: only an agent's own login may do that.
 fn refuse_always_secrets(
     secrets: &BTreeMap<String, crate::secrets::SecretConfig>,
@@ -1097,6 +1128,9 @@ fn refuse_always_secrets(
 /// at config-load time. Errors name the secret and the offending field, never a
 /// value — the config surface carries only fnox entry NAMES.
 fn validate_config_secrets(config: &mut Config) -> Result<()> {
+    for (name, sandbox) in &config.sandboxes {
+        validate_label_globs(name, sandbox)?;
+    }
     crate::secrets::validate_secrets(&mut config.secrets)?;
     refuse_always_secrets(&config.secrets, "[secrets]")?;
     for (name, sandbox) in &config.sandboxes {
@@ -4389,6 +4423,16 @@ fn default_auto_commit() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn egress_label_globs_need_the_docker_proxy() {
+        let sandbox = |toml_text: &str| toml::from_str::<super::SandboxConfig>(toml_text).unwrap();
+        let glob = "egress = [\"*vsblobprodsea*.blob.core.windows.net\"]";
+        assert!(super::validate_label_globs("d", &sandbox(&format!("primitive = \"docker\"\negress_mode = \"proxy\"\n{glob}"))).is_ok());
+        assert!(super::validate_label_globs("m", &sandbox(&format!("primitive = \"microsandbox\"\n{glob}"))).is_err());
+        assert!(super::validate_label_globs("p", &sandbox(&format!("primitive = \"docker\"\negress_mode = \"dns-pin\"\n{glob}"))).is_err());
+        assert!(super::validate_label_globs("b", &sandbox("primitive = \"docker\"\negress = [\"*ab*.windows.net\"]")).is_err());
+    }
+
     #[test]
     fn always_is_refused_outside_agent_secrets() {
         let secrets = std::collections::BTreeMap::from([(
