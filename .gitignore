@@ -6,3 +6,4 @@ fnox.toml
 .varda/*
 !.varda/WORKFLOW.md
 target-resident/
+__pycache__/
