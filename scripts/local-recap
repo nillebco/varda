@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""local-recap — varda interpreter agent backed by a LOCAL OpenAI-compatible model.
+
+Wire it as `interpreter_agent` for an agent whose post-session recap is too
+expensive on a hosted model:
+
+    [agents.local-recap]
+    kind = "acp"
+    command = "/path/to/varda/scripts/local-recap"
+
+    [agents.adb-copilot]
+    interpreter_agent = "local-recap"
+
+varda pipes the interpreter prompt on stdin (task body + session log + a raw
+96 KiB JSONL tail of each external transcript) and reads the recap on stdout.
+This script runs on the HOST (the interpreter pass is never sandboxed), so it
+re-reads each `events.jsonl` in full and condenses it to messages + tool calls,
+which is both smaller and more complete than the raw tail. The model answers
+against a JSON schema; the script renders varda's recap contract (Files touched
+heading, `requires_user:` marker) and embeds the payload as a ```json block.
+
+Env:
+    VARDA_RECAP_BASE_URL  default http://127.0.0.1:1234/v1 (LM Studio)
+    VARDA_RECAP_MODEL     default qwen/qwen4-35b-a3b
+    VARDA_RECAP_BUDGET    max chars of condensed transcript, default 120000
+    VARDA_RECAP_DUMP      if set, write the condensed prompt to this path
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+BASE_URL = os.environ.get("VARDA_RECAP_BASE_URL", "http://127.0.0.1:1234/v1").rstrip("/")
+MODEL = os.environ.get("VARDA_RECAP_MODEL", "qwen/qwen4-35b-a3b")
+BUDGET = int(os.environ.get("VARDA_RECAP_BUDGET", "120000"))
+EDIT_TOOLS = {"edit", "create", "write", "str_replace_editor", "apply_patch", "multiedit"}
+
+SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "outcome", "summary", "completed", "files_touched", "blocked_commands",
+        "follow_ups", "requires_user", "requires_user_reason", "suggested_agent",
+    ],
+    "properties": {
+        "outcome": {"type": "string", "enum": ["completed", "partial", "blocked", "failed", "no_work"]},
+        "summary": {"type": "string", "description": "2-4 sentences: what the user asked and what was achieved."},
+        "completed": {"type": "array", "items": {"type": "string"}, "description": "Concrete things done, one per item."},
+        "files_touched": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths the agent created or modified. Empty if none."},
+        "blocked_commands": {"type": "array", "items": {"type": "string"}, "description": "Commands/tools denied by the sandbox or permissions."},
+        "follow_ups": {"type": "array", "items": {"type": "string"}, "description": "Open items left for the next session."},
+        "requires_user": {"type": "boolean", "description": "True only if the work cannot continue without a human decision, credential or access."},
+        "requires_user_reason": {"type": "string"},
+        "suggested_agent": {"type": ["string", "null"]},
+    },
+}
+
+SYSTEM = """You summarize a finished interactive coding-agent session for the Varda task tracker.
+You are given the original task, varda's session log, and a condensed transcript of the agent's
+messages and tool calls. Do not invent work: report only what the transcript shows. Tool results
+are truncated; failed tool calls are marked [FAILED]. Answer with JSON matching the schema.
+`files_touched` lists only files the agent actually wrote (edits, creates, redirects); never files it only read.
+`follow_ups` should capture anything left open: PRs awaiting review/merge, checks or tests not run,
+workarounds taken (e.g. --no-verify), errors that were worked around rather than fixed.
+`requires_user` is true only when progress is blocked on the human; an interactive session that simply
+ended after the user got their answer is `requires_user: false`."""
+
+
+def clip(text, n):
+    text = text if isinstance(text, str) else json.dumps(text, ensure_ascii=False)
+    return text if len(text) <= n else text[:n] + f"… [+{len(text) - n} chars]"
+
+
+def between(text, start, end):
+    """Text between the LAST `start` marker and the next `end` marker. The task body
+    and the prepended project instructions carry their own `## ` headings, so stop
+    only at varda's own section markers."""
+    i = text.rfind(start)
+    if i < 0:
+        return ""
+    i += len(start)
+    j = text.find(end, i)
+    return text[i:j if j >= 0 else len(text)].strip()
+
+
+PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
+
+
+def tool_args(raw):
+    """Tool arguments as a dict. Newer Copilot CLIs (seen on 1.0.90) sometimes log
+    them as a JSON-encoded string, or as a bare string for freeform tools such as
+    apply_patch; the latter is kept under "input"."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+        return parsed if isinstance(parsed, dict) else {"input": raw}
+    return {}
+
+
+def condense_copilot(path, touched):
+    lines, first_user = [], True
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            try:
+                ev = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            t, d = ev.get("type"), ev.get("data") or {}
+            if t == "user.message":
+                # The first user message is varda's own long preamble; its tail holds the ask.
+                content = d.get("content", "")
+                lines.append("USER: " + (("…" + content[-1500:]) if first_user and len(content) > 1500 else clip(content, 4000)))
+                first_user = False
+            elif t == "assistant.message":
+                if d.get("content"):
+                    lines.append("AGENT: " + clip(d["content"], 3000))
+            elif t == "tool.execution_start":
+                name, args = d.get("toolName", "?"), tool_args(d.get("arguments"))
+                if name in EDIT_TOOLS:
+                    p = args.get("path") or args.get("file_path")
+                    if p:
+                        touched.add(p)
+                    # apply_patch-style tools carry a raw patch, not a path field.
+                    touched.update(PATCH_FILE_RE.findall(args.get("input", "")))
+                shown = args.get("command") or args.get("path") or args.get("pattern") or args.get("input") or args
+                lines.append(f"  → {name}: {clip(shown, 400)}")
+            elif t == "tool.execution_complete":
+                res = d.get("result") or {}
+                body = res.get("content") if isinstance(res, dict) else res
+                tag = "" if d.get("success", True) else "[FAILED] "
+                if body or tag:
+                    lines.append(f"    ← {tag}{clip(body or d.get('error', ''), 400)}")
+            elif t in ("permission.requested", "system.notification"):
+                lines.append(f"  [{t}] {clip(d, 300)}")
+    return "\n".join(lines)
+
+
+def condense_generic(path):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def fit(text, budget):
+    if len(text) <= budget:
+        return text
+    head = budget // 3
+    return text[:head] + f"\n\n[… {len(text) - budget} chars of the middle elided …]\n\n" + text[-(budget - head):]
+
+
+def build_prompt(stdin):
+    task = between(stdin, "## Original task body\n", "\n## Session log\n\nPath: ")
+    log = between(stdin, "\n## Session log\n\nPath: ", "\n## External transcript\n")
+    touched, transcripts = set(), []
+    for path in dict.fromkeys(re.findall(r"^Path: (\S+)$", stdin, re.M)):
+        if not path.endswith(".jsonl") or not os.path.isfile(path):
+            continue
+        try:
+            body = condense_copilot(path, touched) if "/.copilot/" in path else condense_generic(path)
+        except OSError as e:
+            body = f"(could not read: {e})"
+        transcripts.append(f"### {path}\n{body}")
+    if not transcripts:  # nothing readable on disk: fall back to what varda inlined
+        transcripts.append(stdin.split("## External transcript", 1)[-1] if "## External transcript" in stdin else "")
+    user = (
+        f"## Original task\n{clip(task, 6000)}\n\n## Varda session log\n{clip(log, 8000)}\n\n"
+        f"## Condensed transcript\n{fit(chr(10).join(transcripts), BUDGET)}"
+    )
+    return user, touched
+
+
+def ensure_server():
+    try:
+        urllib.request.urlopen(f"{BASE_URL}/models", timeout=3).read()
+        return
+    except (urllib.error.URLError, OSError):
+        pass
+    lms = shutil.which("lms") or os.path.expanduser("~/.lmstudio/bin/lms")
+    if "127.0.0.1:1234" in BASE_URL and os.path.exists(lms):
+        subprocess.run([lms, "server", "start"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        for _ in range(20):
+            try:
+                urllib.request.urlopen(f"{BASE_URL}/models", timeout=3).read()
+                return
+            except (urllib.error.URLError, OSError):
+                time.sleep(1)
+    raise SystemExit(f"local-recap: no OpenAI-compatible server at {BASE_URL}")
+
+
+def call_model(user):
+    body = {
+        "model": MODEL,
+        "temperature": 0.2,
+        "max_tokens": 4096,  # a grammar loop must not hang the session end
+        "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "varda_recap", "strict": True, "schema": SCHEMA}},
+    }
+    req = urllib.request.Request(
+        f"{BASE_URL}/chat/completions", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    started = time.time()
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        out = json.load(resp)
+    msg = out["choices"][0]["message"]
+    # LM Studio routes grammar-constrained output of thinking models (Qwen3.x) into
+    # `reasoning_content` and leaves `content` empty.
+    content = re.sub(r"^\s*<think>.*?</think>", "", msg.get("content") or "", flags=re.S).strip()
+    content = content or (msg.get("reasoning_content") or "").strip()
+    payload = json.loads(content)
+    payload["_meta"] = {"model": MODEL, "seconds": round(time.time() - started, 1), "usage": out.get("usage")}
+    return payload
+
+
+def render(p, detected):
+    files = sorted({f for f in (set(p["files_touched"]) | detected) if f.startswith("/") and os.path.exists(f)})
+    p["files_touched"] = files
+    bullets = lambda xs: "\n".join(f"- {x}" for x in xs) or "(none)"
+    out = [
+        "# Varda Recap", "", f"Outcome: **{p['outcome']}**", "", p["summary"], "",
+        "## Completed", "", bullets(p["completed"]), "",
+        "## Files touched", "", bullets(files), "",
+        "## Blocked commands", "", bullets(p["blocked_commands"]), "",
+        "## Follow-ups", "", bullets(p["follow_ups"]), "",
+    ]
+    if p["requires_user"]:
+        out += [f"User interaction required: yes — {p['requires_user_reason']}", ""]
+    if p.get("suggested_agent"):
+        out += [f"Suggested next agent: {p['suggested_agent']}", ""]
+    out += ["## Payload", "", "```json", json.dumps(p, indent=2, ensure_ascii=False), "```", ""]
+    out.append(f"requires_user: {'true' if p['requires_user'] else 'false'}")
+    return "\n".join(out)
+
+
+def main():
+    stdin = sys.stdin.read()
+    user, detected = build_prompt(stdin)
+    if os.environ.get("VARDA_RECAP_DUMP"):
+        with open(os.environ["VARDA_RECAP_DUMP"], "w") as fh:
+            fh.write(user)
+    ensure_server()
+    print(render(call_model(user), detected))
+
+
+if __name__ == "__main__":
+    main()
