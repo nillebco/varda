@@ -324,9 +324,7 @@ impl ProcessContainerProvider {
         }
         let mounts = mounts
             .iter()
-            .map(|(_, raw)| {
-                parse_host_mount(raw).with_context(|| format!("sandbox '{name}'"))
-            })
+            .map(|(_, raw)| parse_host_mount(raw).with_context(|| format!("sandbox '{name}'")))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             name: name.to_owned(),
@@ -488,7 +486,13 @@ impl ProcessContainerSession {
         let mut env = BTreeMap::new();
         env.insert("SYSTEMROOT".to_owned(), system_root.clone());
         env.insert("WINDIR".to_owned(), system_root.clone());
-        for name in ["PATHEXT", "COMSPEC", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS"] {
+        for name in [
+            "PATHEXT",
+            "COMSPEC",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "OS",
+        ] {
             if let Some(value) = Self::host_env(name) {
                 env.insert(name.to_owned(), value);
             }
@@ -505,7 +509,11 @@ impl ProcessContainerSession {
         }
         env.insert(
             "PATH".to_owned(),
-            container_path(self.env.get("PATH").map(String::as_str), extra_path, &system_root),
+            container_path(
+                self.env.get("PATH").map(String::as_str),
+                extra_path,
+                &system_root,
+            ),
         );
         let home = self.home.display().to_string();
         let tmp = self.home.join("tmp").display().to_string();
@@ -513,11 +521,19 @@ impl ProcessContainerSession {
         env.insert("HOME".to_owned(), home.clone());
         env.insert(
             "APPDATA".to_owned(),
-            self.home.join("AppData").join("Roaming").display().to_string(),
+            self.home
+                .join("AppData")
+                .join("Roaming")
+                .display()
+                .to_string(),
         );
         env.insert(
             "LOCALAPPDATA".to_owned(),
-            self.home.join("AppData").join("Local").display().to_string(),
+            self.home
+                .join("AppData")
+                .join("Local")
+                .display()
+                .to_string(),
         );
         env.insert("TEMP".to_owned(), tmp.clone());
         env.insert("TMP".to_owned(), tmp);
@@ -548,6 +564,9 @@ impl ProcessContainerSession {
 #[async_trait]
 impl SandboxSession for ProcessContainerSession {
     fn wrap(&self, spec: CommandSpec, mode: LaunchMode) -> Result<CommandSpec> {
+        // The project is granted read-write: it must not be (or contain) a credential store.
+        super::check_credential_denylist(&self.project_root)
+            .context("refusing the project folder")?;
         // Host paths reach the agent through `{project}`-style args, env values
         // and the cwd; give the container the plain form of all of them.
         let spec = CommandSpec {
@@ -609,7 +628,10 @@ impl SandboxSession for ProcessContainerSession {
         let inputs = RequestInputs {
             container_id: self.container_id.clone(),
             command_line: resolved.command_line,
-            cwd: spec.cwd.clone().unwrap_or_else(|| self.project_root.clone()),
+            cwd: spec
+                .cwd
+                .clone()
+                .unwrap_or_else(|| self.project_root.clone()),
             env,
             readwrite,
             readonly,
@@ -677,7 +699,8 @@ impl SandboxSession for ProcessContainerSession {
         // Stop the credential injector first (no new upstream request; its
         // resolver cache is wiped).
         drop(self.credential_proxy.take());
-        let files = std::mem::take(&mut *self.relay_files.lock().expect("relay_files mutex poisoned"));
+        let files =
+            std::mem::take(&mut *self.relay_files.lock().expect("relay_files mutex poisoned"));
         for file in files {
             let _ = std::fs::remove_file(file);
         }
@@ -694,12 +717,7 @@ pub const PTY_HOST_SUBCOMMAND: &str = "pty-host";
 /// varda executable, made readable inside the container) instead of the agent
 /// directly. See [`super::pty_host`].
 #[cfg_attr(not(windows), allow(dead_code))]
-fn wrap_for_pty_host(
-    mxc: &mut serde_json::Value,
-    exe: &Path,
-    rows: u16,
-    cols: u16,
-) -> Result<()> {
+fn wrap_for_pty_host(mxc: &mut serde_json::Value, exe: &Path, rows: u16, cols: u16) -> Result<()> {
     let original = mxc["process"]["commandLine"]
         .as_str()
         .context("relay request has no process.commandLine")?
@@ -791,8 +809,7 @@ mod relay {
     }
 
     fn run_pipes(json: &str) -> Result<i32> {
-        let mut process =
-            mxc_sdk::__ffi::spawn_container_json(json, false).map_err(mxc_error)?;
+        let mut process = mxc_sdk::__ffi::spawn_container_json(json, false).map_err(mxc_error)?;
         for warning in process.warnings() {
             eprintln!("warning: MXC: {warning}");
         }
@@ -897,8 +914,7 @@ mod relay {
         super::wrap_for_pty_host(&mut mxc, &exe, rows, cols)?;
         let json = serde_json::to_string(&mxc)?;
 
-        let mut process =
-            mxc_sdk::__ffi::spawn_container_json(&json, false).map_err(mxc_error)?;
+        let mut process = mxc_sdk::__ffi::spawn_container_json(&json, false).map_err(mxc_error)?;
         for warning in process.warnings() {
             eprintln!("warning: MXC: {warning}");
         }
@@ -1035,10 +1051,15 @@ mod tests {
                 .with_root_certificates(rustls::RootCertStore::empty())
                 .with_no_client_auth(),
         );
-        let proxy =
-            CredentialProxy::start_for_test(&config, Reach::Chained, Some(3), &root.join("a.log"), tls)
-                .await
-                .unwrap();
+        let proxy = CredentialProxy::start_for_test(
+            &config,
+            Reach::Chained,
+            Some(3),
+            &root.join("a.log"),
+            tls,
+        )
+        .await
+        .unwrap();
         let injector = proxy.addr();
         let session = ProcessContainerSession {
             project_root: root.clone(),
@@ -1069,7 +1090,10 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("stale-raw-value"), "{text}");
         let request: RelayRequest = serde_json::from_str(&text).unwrap();
-        assert!(request.egress.is_empty(), "the secret host left the allow-list");
+        assert!(
+            request.egress.is_empty(),
+            "the secret host left the allow-list"
+        );
         assert_eq!(request.credential_injector, Some(injector));
         assert_eq!(request.mxc["network"]["ingress"]["hostLoopback"], "allow");
         let env: Vec<&str> = request.mxc["process"]["env"]
@@ -1079,9 +1103,10 @@ mod tests {
             .map(|value| value.as_str().unwrap())
             .collect();
         assert!(
-            env.iter().any(|e| e.starts_with(
-                "FEED_BASE_URL=http://credentials.varda.internal/"
-            ) && e.ends_with("/FEED")),
+            env.iter().any(
+                |e| e.starts_with("FEED_BASE_URL=http://credentials.varda.internal/")
+                    && e.ends_with("/FEED")
+            ),
             "{env:?}"
         );
         assert!(!env.iter().any(|e| e.starts_with("FEED=")), "{env:?}");
@@ -1108,7 +1133,10 @@ mod tests {
 
     #[test]
     fn verbatim_prefixes_are_stripped() {
-        assert_eq!(strip_verbatim(r"\\?\C:\Users\IB7\proj"), r"C:\Users\IB7\proj");
+        assert_eq!(
+            strip_verbatim(r"\\?\C:\Users\IB7\proj"),
+            r"C:\Users\IB7\proj"
+        );
         assert_eq!(strip_verbatim(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
         assert_eq!(strip_verbatim(r"C:\plain"), r"C:\plain");
         assert_eq!(strip_verbatim("--add-dir"), "--add-dir");
@@ -1122,7 +1150,10 @@ mod tests {
         assert_eq!(quote_windows_arg("two words"), "\"two words\"");
         assert_eq!(quote_windows_arg(""), "\"\"");
         assert_eq!(quote_windows_arg(r#"say "hi""#), r#""say \"hi\"""#);
-        assert_eq!(quote_windows_arg(r"C:\dir with space\"), r#""C:\dir with space\\""#);
+        assert_eq!(
+            quote_windows_arg(r"C:\dir with space\"),
+            r#""C:\dir with space\\""#
+        );
     }
 
     #[test]
@@ -1154,7 +1185,10 @@ mod tests {
             find_on_path("node", "/npm;/node", ';', &[".exe".to_owned()], &is_file),
             Some(PathBuf::from("/node").join("node.exe"))
         );
-        assert_eq!(find_on_path("missing", "/npm", ';', &pathext, &is_file), None);
+        assert_eq!(
+            find_on_path("missing", "/npm", ';', &pathext, &is_file),
+            None
+        );
     }
 
     #[test]
@@ -1173,7 +1207,11 @@ mod tests {
             Some(PathBuf::from(r"C:\Program Files\nodejs\node.exe")),
         );
         assert!(exe.command_line.starts_with('"'), "{}", exe.command_line);
-        assert!(exe.command_line.ends_with("node.exe\""), "{}", exe.command_line);
+        assert!(
+            exe.command_line.ends_with("node.exe\""),
+            "{}",
+            exe.command_line
+        );
         let unresolved = resolve_program("gh", &[], None);
         assert_eq!(unresolved.command_line, "cmd.exe /d /c gh");
     }
@@ -1228,10 +1266,18 @@ mod tests {
         let exe = PathBuf::from(r"C:\Users\me\AppData\Local\varda\bin").join("varda.exe");
         wrap_for_pty_host(&mut mxc, &exe, 40, 120).unwrap();
         let line = mxc["process"]["commandLine"].as_str().unwrap();
-        assert!(line.contains(" pty-host --rows 40 --cols 120 --command-line "), "{line}");
+        assert!(
+            line.contains(" pty-host --rows 40 --cols 120 --command-line "),
+            "{line}"
+        );
         assert!(line.ends_with("\"cmd.exe /d /c copilot\""), "{line}");
         let readonly = mxc["filesystem"]["readonlyPaths"].as_array().unwrap();
-        assert!(readonly.iter().any(|p| p.as_str().unwrap().ends_with("bin")), "{readonly:?}");
+        assert!(
+            readonly
+                .iter()
+                .any(|p| p.as_str().unwrap().ends_with("bin")),
+            "{readonly:?}"
+        );
     }
 
     #[test]
@@ -1245,7 +1291,10 @@ mod tests {
             credential_hosts: Vec::new(),
         };
         let json = serde_json::to_string(&request).unwrap();
-        assert_eq!(serde_json::from_str::<RelayRequest>(&json).unwrap(), request);
+        assert_eq!(
+            serde_json::from_str::<RelayRequest>(&json).unwrap(),
+            request
+        );
     }
 
     #[test]

@@ -19,8 +19,8 @@ use crate::config::{
     AgentKind, EgressMode, SandboxConfig, docker_uses_egress_proxy, egress_is_enforced,
 };
 
-pub(crate) mod credential_proxy;
 mod cargo_vendor;
+pub(crate) mod credential_proxy;
 use cargo_vendor::CargoVendor;
 
 pub mod egress_proxy;
@@ -82,13 +82,16 @@ fn mounts_with_project_varda(
     let writable_alias_mask = automatic.as_ref().and_then(|_| {
         let resolved_source = resolve_symlinks(&source);
         let resolved_project = resolve_symlinks(project_root);
-        resolved_source.strip_prefix(&resolved_project).ok().map(|suffix| {
-            let guest_target = project_root.join(suffix);
-            (
-                MountOrigin::ProjectVarda,
-                format!("{}:{}:ro", source.display(), guest_target.display()),
-            )
-        })
+        resolved_source
+            .strip_prefix(&resolved_project)
+            .ok()
+            .map(|suffix| {
+                let guest_target = project_root.join(suffix);
+                (
+                    MountOrigin::ProjectVarda,
+                    format!("{}:{}:ro", source.display(), guest_target.display()),
+                )
+            })
     });
     writable_alias_mask
         .into_iter()
@@ -266,6 +269,15 @@ fn check_control_plane_denylist_with(
                 plane.display()
             );
         }
+        // A parent of the control plane (e.g. `$HOME`, `/`) mounts it too.
+        if denied.starts_with(resolved) {
+            bail!(
+                "refusing mount source '{}': it contains the varda control plane '{}' \
+                 (Orchestration M8 invariant 2: never mount `~/.varda`, nor a folder above it)",
+                source.display(),
+                plane.display()
+            );
+        }
     }
     Ok(())
 }
@@ -287,6 +299,15 @@ pub fn check_credential_denylist(source: &Path) -> Result<()> {
                 "refusing mount source '{}': it resolves into the credential/identity store '{}' \
                  (denylisted for ALL origins — mounting it leaks live tokens and cross-project history; \
                  use `defaults.identity_context` for a curated read-only identity file instead)",
+                source.display(),
+                home.join(entry).display()
+            );
+        }
+        // A parent of the store (`$HOME`, `/Users`, `/`) hands it over just the same.
+        if denied.starts_with(&resolved) {
+            bail!(
+                "refusing mount source '{}': it contains the credential/identity store '{}' \
+                 (denylisted for ALL origins; mount a project folder, not a folder above your home dotdirs)",
                 source.display(),
                 home.join(entry).display()
             );
@@ -720,13 +741,23 @@ fn ensure_worktree_gitdir_visible(
     let commondir_file = gitdir.join("commondir");
     let commondir = if commondir_file.is_file() {
         let raw = std::fs::read_to_string(&commondir_file).with_context(|| {
-            format!("failed to read worktree common-dir pointer {}", commondir_file.display())
+            format!(
+                "failed to read worktree common-dir pointer {}",
+                commondir_file.display()
+            )
         })?;
         let raw = PathBuf::from(raw.trim());
-        let path = if raw.is_absolute() { raw } else { gitdir.join(raw) };
+        let path = if raw.is_absolute() {
+            raw
+        } else {
+            gitdir.join(raw)
+        };
         let path = normalize_absolute_path(&path);
         if !path.is_dir() {
-            bail!("worktree common directory {} does not exist", path.display());
+            bail!(
+                "worktree common directory {} does not exist",
+                path.display()
+            );
         }
         Some(path)
     } else {
@@ -1679,7 +1710,8 @@ impl SandboxProvider for DockerProvider {
     }
 
     async fn prepare(&self, ctx: &SandboxContext<'_>) -> Result<Box<dyn SandboxSession>> {
-        let cargo_vendor = CargoVendor::prepare(self.cargo_vendor, self.cargo_vendor_git, ctx).await;
+        let cargo_vendor =
+            CargoVendor::prepare(self.cargo_vendor, self.cargo_vendor_git, ctx).await;
         // Non-empty egress is enforced one of two ways. `strict`/`proxy` route the
         // box through an allow-listing forward-proxy sidecar (real enforcement,
         // works with apps that do their own DNS); the raw hostnames go to the proxy
@@ -2193,7 +2225,10 @@ async fn setup_egress_proxy(
 /// (tinyproxy's own denial is `403 Filtered`, an unreachable upstream a 5xx), and
 /// a bearer-less request is refused before any secret is resolved.
 async fn probe_credential_chain(engine: &str, container: &str) -> Result<()> {
-    let url = format!("http://{}/varda-readiness-probe", credential_proxy::CHAINED_ALIAS);
+    let url = format!(
+        "http://{}/varda-readiness-probe",
+        credential_proxy::CHAINED_ALIAS
+    );
     let proxy = format!("http_proxy=http://127.0.0.1:{EGRESS_PROXY_PORT}");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut last = String::new();
@@ -2350,7 +2385,10 @@ fn sweep_stale_stage_files(dir: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        let stale = entry.file_name().to_string_lossy().starts_with("varda-stage-")
+        let stale = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("varda-stage-")
             && entry
                 .metadata()
                 .and_then(|m| m.modified())
@@ -2403,7 +2441,12 @@ pub(crate) fn out_of_band_teardown(
 ) -> Vec<(Vec<String>, bool)> {
     let handle = sanitize_session_handle(session_id);
     let name = format!("varda-sbx-{handle}");
-    let argv = |parts: &[&str]| parts.iter().map(|part| (*part).to_owned()).collect::<Vec<_>>();
+    let argv = |parts: &[&str]| {
+        parts
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect::<Vec<_>>()
+    };
     match primitive {
         "microsandbox" => vec![
             (argv(&["msb", "stop", &name]), false),
@@ -2412,8 +2455,14 @@ pub(crate) fn out_of_band_teardown(
         "docker" => vec![
             (argv(&[engine, "rm", "-f", &name]), true),
             (argv(&[engine, "volume", "rm", "-f", &name]), false),
-            (argv(&[engine, "rm", "-f", &egress_proxy_container(&handle)]), false),
-            (argv(&[engine, "network", "rm", &egress_proxy_network(&handle)]), false),
+            (
+                argv(&[engine, "rm", "-f", &egress_proxy_container(&handle)]),
+                false,
+            ),
+            (
+                argv(&[engine, "network", "rm", &egress_proxy_network(&handle)]),
+                false,
+            ),
         ],
         _ => Vec::new(),
     }
@@ -2421,7 +2470,11 @@ pub(crate) fn out_of_band_teardown(
 
 /// The command that reports a session box's lifecycle state, for
 /// [`parse_box_state`]. `None` for a primitive without a box (`local`).
-pub(crate) fn box_state_command(primitive: &str, engine: &str, box_name: &str) -> Option<Vec<String>> {
+pub(crate) fn box_state_command(
+    primitive: &str,
+    engine: &str,
+    box_name: &str,
+) -> Option<Vec<String>> {
     match primitive {
         "microsandbox" => Some(vec!["msb".to_owned(), "ls".to_owned()]),
         "docker" => Some(vec![
@@ -2454,7 +2507,9 @@ pub(crate) fn parse_box_state(
         "docker" if stderr.to_ascii_lowercase().contains("no such") => Ok(None),
         _ => Err(format!(
             "box state probe failed: {}",
-            Some(stderr.trim()).filter(|text| !text.is_empty()).unwrap_or("non-zero exit")
+            Some(stderr.trim())
+                .filter(|text| !text.is_empty())
+                .unwrap_or("non-zero exit")
         )),
     }
 }
@@ -2710,6 +2765,9 @@ impl SandboxSession for DockerSession {
             vendor.apply_env(&mut spec.env);
         }
         ensure_worktree_gitdir_visible(&self.project_root, &self.mounts)?;
+        // The project is mounted read-write: it must not be (or contain) a credential store
+        // or the control plane, e.g. a session started from `$HOME`.
+        check_credential_denylist(&self.project_root).context("refusing the project folder")?;
         // Mount the project at the SAME absolute path inside the container so
         // that `{project}`-style path expansions stay valid, and run there.
         let proj = self.project_root.display().to_string();
@@ -3351,7 +3409,8 @@ impl SandboxProvider for MicrosandboxProvider {
     }
 
     async fn prepare(&self, ctx: &SandboxContext<'_>) -> Result<Box<dyn SandboxSession>> {
-        let cargo_vendor = CargoVendor::prepare(self.cargo_vendor, self.cargo_vendor_git, ctx).await;
+        let cargo_vendor =
+            CargoVendor::prepare(self.cargo_vendor, self.cargo_vendor_git, ctx).await;
         // Host-side dir the guest session store is `msb cp`-ed into after the run
         // (never a bind mount — the microVM guest HOME lives in VM storage).
         // Keyed on task identity (not `session_id`), same as `DockerProvider` —
@@ -3518,6 +3577,9 @@ impl SandboxSession for MicrosandboxSession {
             vendor.apply_env(&mut spec.env);
         }
         ensure_worktree_gitdir_visible(&self.project_root, &self.mounts)?;
+        // The project is mounted read-write: it must not be (or contain) a credential store
+        // or the control plane, e.g. a session started from `$HOME`.
+        check_credential_denylist(&self.project_root).context("refusing the project folder")?;
         // Mount the project at the SAME absolute path inside the guest so
         // `{project}`-style expansions stay valid, and run there.
         let proj = self.project_root.display().to_string();
@@ -3629,8 +3691,7 @@ impl SandboxSession for MicrosandboxSession {
         // same source — e.g. the resident gate's required `{workspace}:/workspace:rw`
         // where project == workspace — is REDUNDANT and must be skipped (dedup by
         // source, in addition to target). The single rw project bind serves it.
-        let mut seen_sources: std::collections::HashSet<PathBuf> =
-            std::collections::HashSet::new();
+        let mut seen_sources: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         seen_sources.insert(project_target);
         // Per-lockfile vendored crates (`cargo_vendor`), read-only.
         for (source, target) in self.cargo_vendor.iter().flat_map(CargoVendor::mounts) {
@@ -4163,10 +4224,13 @@ mod tests {
     #[cfg(unix)]
     fn assert_credential_dir_is_private(host_temp: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = host_temp.parent().expect("staged credential has a parent dir");
+        let dir = host_temp
+            .parent()
+            .expect("staged credential has a parent dir");
         let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(
-            mode, 0o700,
+            mode,
+            0o700,
             "credential stage dir {} must be private, got {mode:o}",
             dir.display()
         );
@@ -4436,9 +4500,12 @@ mod tests {
             cwd: None,
         };
         let wrapped = session.wrap(spec, LaunchMode::Batch).unwrap();
-        assert!(!wrapped.args.iter().any(|a| a == "--memory"
-            || a == "--memory-swap"
-            || a == "--cpus"));
+        assert!(
+            !wrapped
+                .args
+                .iter()
+                .any(|a| a == "--memory" || a == "--memory-swap" || a == "--cpus")
+        );
     }
 
     #[tokio::test]
@@ -4605,10 +4672,14 @@ mod tests {
 
     /// M2 mount allow-list: an explicit extra mount is bind-mounted read-only.
     fn vendor_for_test(tag: &str) -> (PathBuf, CargoVendor) {
-        let entry = std::env::temp_dir().join(format!("varda-vendor-wrap-{tag}-{}", uuid::Uuid::new_v4()));
+        let entry =
+            std::env::temp_dir().join(format!("varda-vendor-wrap-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&entry).unwrap();
         let lease = std::fs::File::create(entry.join(".lease")).unwrap();
-        (entry.clone(), CargoVendor::ready_for_test(entry, "abc123", lease))
+        (
+            entry.clone(),
+            CargoVendor::ready_for_test(entry, "abc123", lease),
+        )
     }
 
     #[test]
@@ -4620,7 +4691,10 @@ mod tests {
             image: "img".to_owned(),
             project_root: PathBuf::from("/srv/app"),
             // A configured mount at the same guest target must not shadow it.
-            mounts: vec![(MountOrigin::Sandbox, "/elsewhere:/opt/cargo-vendor".to_owned())],
+            mounts: vec![(
+                MountOrigin::Sandbox,
+                "/elsewhere:/opt/cargo-vendor".to_owned(),
+            )],
             egress_pins: vec![],
             egress_hosts: vec![],
             credential_proxy: None,
@@ -4663,8 +4737,14 @@ mod tests {
             ]
         );
         let env = after("-e");
-        assert!(env.contains(&"CARGO_NET_OFFLINE=true".to_owned()), "{env:?}");
-        assert!(env.contains(&"VARDA_CARGO_VENDOR=abc123".to_owned()), "{env:?}");
+        assert!(
+            env.contains(&"CARGO_NET_OFFLINE=true".to_owned()),
+            "{env:?}"
+        );
+        assert!(
+            env.contains(&"VARDA_CARGO_VENDOR=abc123".to_owned()),
+            "{env:?}"
+        );
         // The agent command itself is not rewritten.
         assert_eq!(wrapped.args.last().map(String::as_str), Some("sh"));
         drop(session);
@@ -4714,8 +4794,14 @@ mod tests {
             ]
         );
         let env = after("--env");
-        assert!(env.contains(&"CARGO_NET_OFFLINE=true".to_owned()), "{env:?}");
-        assert!(env.contains(&"VARDA_CARGO_VENDOR=abc123".to_owned()), "{env:?}");
+        assert!(
+            env.contains(&"CARGO_NET_OFFLINE=true".to_owned()),
+            "{env:?}"
+        );
+        assert!(
+            env.contains(&"VARDA_CARGO_VENDOR=abc123".to_owned()),
+            "{env:?}"
+        );
         drop(session);
         std::fs::remove_dir_all(entry).unwrap();
     }
@@ -4762,10 +4848,11 @@ mod tests {
                 untrusted,
                 ..Default::default()
             };
-            let err = match provider_from_config("w", &config, Vec::new(), &SandboxIdentity::default()) {
-                Ok(provider) => panic!("expected refusal, got '{}'", provider.name()),
-                Err(err) => err,
-            };
+            let err =
+                match provider_from_config("w", &config, Vec::new(), &SandboxIdentity::default()) {
+                    Ok(provider) => panic!("expected refusal, got '{}'", provider.name()),
+                    Err(err) => err,
+                };
             assert!(err.to_string().contains("cargo_vendor"), "{err}");
         }
     }
@@ -5559,7 +5646,10 @@ mod tests {
 
         let filter = tinyproxy_filter(&hosts);
         assert!(filter.contains("^host\\.docker\\.internal$"), "{filter}");
-        assert!(!filter.contains("8765"), "filter must match host only: {filter}");
+        assert!(
+            !filter.contains("8765"),
+            "filter must match host only: {filter}"
+        );
 
         // A bare host list opens nothing beyond the defaults.
         let bare = tinyproxy_conf(&["api.github.com".to_owned()], None);
@@ -5594,7 +5684,10 @@ mod tests {
     /// compatibility mode does not try to resolve "host:8765" as a hostname.
     #[test]
     fn split_egress_host_splits_only_numeric_ports() {
-        assert_eq!(split_egress_host("api.github.com"), ("api.github.com", None));
+        assert_eq!(
+            split_egress_host("api.github.com"),
+            ("api.github.com", None)
+        );
         assert_eq!(
             split_egress_host("host.docker.internal:8765"),
             ("host.docker.internal", Some("8765"))
@@ -5800,7 +5893,9 @@ mod tests {
             "error must name the removed primitive; got: {message}"
         );
         assert!(
-            message.contains("local") && message.contains("docker") && message.contains("microsandbox"),
+            message.contains("local")
+                && message.contains("docker")
+                && message.contains("microsandbox"),
             "error must name the valid primitives; got: {message}"
         );
     }
@@ -5836,7 +5931,9 @@ mod tests {
              removed-primitive refusal, not the generic egress-enforcement error; got: {message}"
         );
         assert!(
-            message.contains("local") && message.contains("docker") && message.contains("microsandbox"),
+            message.contains("local")
+                && message.contains("docker")
+                && message.contains("microsandbox"),
             "error must name the valid primitives; got: {message}"
         );
     }
@@ -6242,7 +6339,9 @@ mod tests {
         let ws_mounts: Vec<&String> = wrapped
             .args
             .windows(2)
-            .filter(|w| w[0] == "--mount-dir" && parse_mount(&w[1]).unwrap().target == PathBuf::from("/ws"))
+            .filter(|w| {
+                w[0] == "--mount-dir" && parse_mount(&w[1]).unwrap().target == PathBuf::from("/ws")
+            })
             .map(|w| &w[1])
             .collect();
         assert_eq!(
@@ -6381,10 +6480,8 @@ mod tests {
             image: "varda-agents:latest".to_owned(),
             project_root: PathBuf::from("/ws"),
             mounts: Vec::new(),
-            egress: config.restrict_egress(&[
-                "pkg.example.com".to_owned(),
-                "api.anthropic.com".to_owned(),
-            ]),
+            egress: config
+                .restrict_egress(&["pkg.example.com".to_owned(), "api.anthropic.com".to_owned()]),
             session_store: PathBuf::from("/host/store"),
             sandbox: "varda-sbx-cred".to_owned(),
             home: "/home/agent".to_owned(),
@@ -6419,9 +6516,10 @@ mod tests {
             .map(|w| w[1].as_str())
             .collect();
         assert!(
-            envs.iter().any(|e| e.starts_with(
-                "FEED_BASE_URL=http://host.microsandbox.internal:"
-            ) && e.ends_with("/FEED")),
+            envs.iter().any(
+                |e| e.starts_with("FEED_BASE_URL=http://host.microsandbox.internal:")
+                    && e.ends_with("/FEED")
+            ),
             "{envs:?}"
         );
         assert!(!envs.iter().any(|e| e.starts_with("FEED=")), "{envs:?}");
@@ -6489,7 +6587,10 @@ mod tests {
             staged_files: std::sync::Mutex::new(Vec::new()),
             credential_proxy: None,
         };
-        assert!(make().prompt_via_file(), "msb must deliver batch prompt by file");
+        assert!(
+            make().prompt_via_file(),
+            "msb must deliver batch prompt by file"
+        );
 
         let cmd_tail = |wrapped: &CommandSpec| -> Vec<String> {
             let sep = wrapped
@@ -6536,7 +6637,10 @@ mod tests {
             cwd: None,
         };
         let wrapped = make().wrap(spec, LaunchMode::Batch).unwrap();
-        assert_eq!(cmd_tail(&wrapped), vec!["claude".to_owned(), "-p".to_owned()]);
+        assert_eq!(
+            cmd_tail(&wrapped),
+            vec!["claude".to_owned(), "-p".to_owned()]
+        );
 
         // Interactive with VARDA_PROMPT_FILE -> NOT wrapped (its command reads the
         // file itself); the batch redirect must be batch-only.
@@ -6553,7 +6657,10 @@ mod tests {
             cwd: None,
         };
         let wrapped = make().wrap(spec, LaunchMode::Interactive).unwrap();
-        assert_eq!(cmd_tail(&wrapped), vec!["sh".to_owned(), "-c".to_owned(), inner]);
+        assert_eq!(
+            cmd_tail(&wrapped),
+            vec!["sh".to_owned(), "-c".to_owned(), inner]
+        );
     }
 
     /// #535 iteration 2 regression: the live-captured failure was TWO `--mount-dir`
@@ -6600,7 +6707,9 @@ mod tests {
         let ws_source_mounts: Vec<&String> = wrapped
             .args
             .windows(2)
-            .filter(|w| w[0] == "--mount-dir" && parse_mount(&w[1]).unwrap().source == PathBuf::from("/ws"))
+            .filter(|w| {
+                w[0] == "--mount-dir" && parse_mount(&w[1]).unwrap().source == PathBuf::from("/ws")
+            })
             .map(|w| &w[1])
             .collect();
         assert_eq!(
@@ -7220,10 +7329,9 @@ mod tests {
             "root",
             NoopLauncher,
         ));
-        let (addr, listener) =
-            crate::mcp_transport::bind_tcp(std::net::Ipv4Addr::LOCALHOST.into())
-                .await
-                .unwrap();
+        let (addr, listener) = crate::mcp_transport::bind_tcp(std::net::Ipv4Addr::LOCALHOST.into())
+            .await
+            .unwrap();
         let server = tokio::spawn(async move {
             let _ = crate::mcp_transport::serve_tcp(listener, "root".to_owned(), broker).await;
         });
@@ -7331,7 +7439,12 @@ mod tests {
         }
         let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
         for f in [&old, &other] {
-            std::fs::File::options().write(true).open(f).unwrap().set_modified(two_days_ago).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(two_days_ago)
+                .unwrap();
         }
         sweep_stale_stage_files(&dir);
         assert!(!old.exists());
@@ -7424,7 +7537,9 @@ mod tests {
         )
         .unwrap();
 
-        let image = resolve_devcontainer_image("docker", "dc", &root).await.unwrap();
+        let image = resolve_devcontainer_image("docker", "dc", &root)
+            .await
+            .unwrap();
         assert_eq!(image, "busybox:1.36");
     }
 
@@ -7438,7 +7553,9 @@ mod tests {
         )
         .unwrap();
 
-        let image = resolve_devcontainer_image("docker", "dc", &root).await.unwrap();
+        let image = resolve_devcontainer_image("docker", "dc", &root)
+            .await
+            .unwrap();
         assert_eq!(image, "alpine:3.20");
     }
 
@@ -7473,7 +7590,9 @@ mod tests {
         .unwrap();
         assert_eq!(source.image.as_deref(), Some("busybox"));
 
-        let image = resolve_devcontainer_image("docker", "dc", &root).await.unwrap();
+        let image = resolve_devcontainer_image("docker", "dc", &root)
+            .await
+            .unwrap();
         assert_eq!(image, "busybox");
     }
 
@@ -7519,7 +7638,9 @@ mod tests {
     #[tokio::test]
     async fn devcontainer_missing_file_errors_clearly() {
         let root = devc_root("missing");
-        let err = resolve_devcontainer_image("docker", "dc", &root).await.unwrap_err();
+        let err = resolve_devcontainer_image("docker", "dc", &root)
+            .await
+            .unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("devcontainer.json"),
@@ -8197,6 +8318,45 @@ mod tests {
     }
 
     #[test]
+    fn credential_denylist_rejects_folders_above_the_stores() {
+        // A session started from `$HOME` mounted the whole home read-write: every dotdir
+        // under it went along. The home itself, its parents and `/` are refused.
+        let home = PathBuf::from(std::env::var("HOME").expect("HOME set in tests"));
+        let mut refused = vec![home.clone(), PathBuf::from("/")];
+        refused.extend(home.parent().map(Path::to_path_buf));
+        for src in refused {
+            let err = check_credential_denylist(&src).expect_err("expected a refusal");
+            assert!(
+                format!("{err:#}").contains("contains"),
+                "{} must be refused as a folder above a store: {err:#}",
+                src.display()
+            );
+        }
+        // A sibling folder under the home (a project) is still allowed.
+        assert!(check_credential_denylist(&home.join("dev/some-project")).is_ok());
+    }
+
+    #[test]
+    fn control_plane_denylist_rejects_folders_above_the_plane() {
+        let plane = PathBuf::from("/srv/varda/operations");
+        for src in ["/srv/varda", "/srv", "/"] {
+            assert!(
+                check_control_plane_denylist_with(Path::new(src), Path::new(src), &[plane.clone()])
+                    .is_err(),
+                "{src} contains the control plane and must be refused"
+            );
+        }
+        assert!(
+            check_control_plane_denylist_with(
+                Path::new("/srv/other"),
+                Path::new("/srv/other"),
+                &[plane]
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn control_plane_denylist_rejects_docker_socket_all_paths_and_basenames() {
         // Invariant 1: the well-known daemon sockets are refused.
         for sock in DOCKER_SOCKET_PATHS {
@@ -8235,7 +8395,11 @@ mod tests {
         // `$HOME/.varda`, so `/srv/varda/operations` was mountable rw.
         let srv = std::env::temp_dir().join(format!("varda-srv-{}", uuid::Uuid::new_v4()));
         let planes = [srv.clone()];
-        for source in [srv.clone(), srv.join("operations"), srv.join("operations/x.json")] {
+        for source in [
+            srv.clone(),
+            srv.join("operations"),
+            srv.join("operations/x.json"),
+        ] {
             assert!(
                 check_control_plane_denylist_with(&source, &resolve_symlinks(&source), &planes)
                     .is_err(),
@@ -8437,9 +8601,15 @@ mod tests {
                 "api.anthropic.com".to_owned(),
             ],
         );
-        assert_eq!(hosts, ["api.anthropic.com", credential_proxy::CHAINED_ALIAS]);
+        assert_eq!(
+            hosts,
+            ["api.anthropic.com", credential_proxy::CHAINED_ALIAS]
+        );
         let filter = tinyproxy_filter(&hosts);
-        assert!(filter.contains("^credentials\\.varda\\.internal$"), "{filter}");
+        assert!(
+            filter.contains("^credentials\\.varda\\.internal$"),
+            "{filter}"
+        );
         assert!(!filter.contains("pkg"), "{filter}");
         let chain = CredentialChain {
             port: 40123,
@@ -8525,13 +8695,20 @@ mod tests {
             .map(|w| w[1].as_str())
             .collect();
         assert!(
-            envs.iter().any(|e| e.starts_with(
-                "FEED_BASE_URL=http://credentials.varda.internal/"
-            ) && e.ends_with("/FEED")),
+            envs.iter().any(
+                |e| e.starts_with("FEED_BASE_URL=http://credentials.varda.internal/")
+                    && e.ends_with("/FEED")
+            ),
             "{envs:?}"
         );
-        assert!(envs.contains(&"HTTP_PROXY=http://egress-proxy:8888"), "{envs:?}");
-        assert!(envs.contains(&"NO_PROXY=localhost,127.0.0.1,egress-proxy"), "{envs:?}");
+        assert!(
+            envs.contains(&"HTTP_PROXY=http://egress-proxy:8888"),
+            "{envs:?}"
+        );
+        assert!(
+            envs.contains(&"NO_PROXY=localhost,127.0.0.1,egress-proxy"),
+            "{envs:?}"
+        );
         assert!(!envs.iter().any(|e| e.starts_with("FEED=")), "{envs:?}");
         assert!(!wrapped.args.iter().any(|a| a.contains("stale-raw-value")));
         let _ = std::fs::remove_dir_all(audit.parent().unwrap());
@@ -9032,11 +9209,26 @@ mod tests {
     #[test]
     fn out_of_band_teardown_mirrors_each_session_teardown() {
         let msb = out_of_band_teardown("microsandbox", "docker", "s/1");
-        assert_eq!(msb[1], (vec!["msb".into(), "rm".into(), "-f".into(), "varda-sbx-s-1".into()], true));
+        assert_eq!(
+            msb[1],
+            (
+                vec![
+                    "msb".into(),
+                    "rm".into(),
+                    "-f".into(),
+                    "varda-sbx-s-1".into()
+                ],
+                true
+            )
+        );
         let docker = out_of_band_teardown("docker", "podman", "s1");
         assert_eq!(docker[0].0, ["podman", "rm", "-f", "varda-sbx-s1"]);
         assert!(docker[0].1);
-        assert!(docker.iter().any(|(argv, required)| argv.contains(&"varda-eproxy-s1".to_owned()) && !required));
+        assert!(
+            docker
+                .iter()
+                .any(|(argv, required)| argv.contains(&"varda-eproxy-s1".to_owned()) && !required)
+        );
         assert!(out_of_band_teardown("local", "docker", "s1").is_empty());
         assert_eq!(session_box_name("s/1"), "varda-sbx-s-1");
     }
@@ -9044,11 +9236,23 @@ mod tests {
     #[test]
     fn parse_box_state_distinguishes_state_absent_and_probe_failure() {
         let listing = "NAME IMAGE STATUS\nvarda-sbx-a img running\n";
-        assert_eq!(parse_box_state("microsandbox", "varda-sbx-a", true, listing, ""), Ok(Some("running".into())));
-        assert_eq!(parse_box_state("microsandbox", "varda-sbx-b", true, listing, ""), Ok(None));
+        assert_eq!(
+            parse_box_state("microsandbox", "varda-sbx-a", true, listing, ""),
+            Ok(Some("running".into()))
+        );
+        assert_eq!(
+            parse_box_state("microsandbox", "varda-sbx-b", true, listing, ""),
+            Ok(None)
+        );
         assert!(parse_box_state("microsandbox", "varda-sbx-a", false, "", "msb down").is_err());
-        assert_eq!(parse_box_state("docker", "x", true, "exited\n", ""), Ok(Some("exited".into())));
-        assert_eq!(parse_box_state("docker", "x", false, "", "Error: No such object: x"), Ok(None));
+        assert_eq!(
+            parse_box_state("docker", "x", true, "exited\n", ""),
+            Ok(Some("exited".into()))
+        );
+        assert_eq!(
+            parse_box_state("docker", "x", false, "", "Error: No such object: x"),
+            Ok(None)
+        );
         assert!(parse_box_state("docker", "x", false, "", "daemon unreachable").is_err());
         assert_eq!(box_state_command("local", "docker", "x"), None);
     }
