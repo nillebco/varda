@@ -1082,13 +1082,26 @@ pub fn validate_trackers(trackers: &[TrackerConfig]) -> Result<()> {
     Ok(())
 }
 
+/// `always` selects a secret without `--secret`: only an agent's own login may do that.
+fn refuse_always_secrets(
+    secrets: &BTreeMap<String, crate::secrets::SecretConfig>,
+    origin: &str,
+) -> Result<()> {
+    if let Some((name, _)) = secrets.iter().find(|(_, secret)| secret.always) {
+        bail!("{origin} secret '{name}' sets `always`, which only `[agents.X.secrets.*]` may set");
+    }
+    Ok(())
+}
+
 /// Validate every `[secrets.*]` table (central catalog, per-sandbox, per-agent)
 /// at config-load time. Errors name the secret and the offending field, never a
 /// value — the config surface carries only fnox entry NAMES.
 fn validate_config_secrets(config: &mut Config) -> Result<()> {
     crate::secrets::validate_secrets(&mut config.secrets)?;
+    refuse_always_secrets(&config.secrets, "[secrets]")?;
     for (name, sandbox) in &config.sandboxes {
         validate_sidecars(name, sandbox)?;
+        refuse_always_secrets(&sandbox.secrets, &format!("[sandboxes.{name}.secrets]"))?;
     }
     for sandbox in config.sandboxes.values_mut() {
         crate::secrets::validate_secrets(&mut sandbox.secrets)?;
@@ -4376,6 +4389,19 @@ fn default_auto_commit() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn always_is_refused_outside_agent_secrets() {
+        let secrets = std::collections::BTreeMap::from([(
+            "LLM".to_owned(),
+            toml::from_str::<crate::secrets::SecretConfig>(
+                "command = 'mint'\nhosts = ['api.anthropic.com']\nalways = true",
+            )
+            .unwrap(),
+        )]);
+        let err = super::refuse_always_secrets(&secrets, "[secrets]").unwrap_err();
+        assert!(format!("{err}").contains("only `[agents.X.secrets.*]`"));
+    }
+
     use super::*;
 
     fn agent_with_credentials(credentials: Vec<CredentialConfig>) -> AgentConfig {

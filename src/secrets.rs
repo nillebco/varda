@@ -114,6 +114,11 @@ pub struct SecretConfig {
     /// [`DEFAULT_PLACEHOLDER_PREFIX`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder_prefix: Option<String>,
+    /// Agent-level only: selected on every sandboxed run of the agent, without
+    /// `--secret`. For the agent's own LLM login, which every run needs and an
+    /// orchestrated worker cannot select.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always: bool,
 }
 
 impl SecretConfig {
@@ -383,6 +388,9 @@ pub fn narrow_secrets(
             && mode != base.effective_mode()
         {
             bail!("{origin} changes the `mode` of secret '{name}'; only narrowing is allowed");
+        }
+        if entry.always && !base.always {
+            bail!("{origin} sets `always` on secret '{name}'; only the trusted central config may");
         }
         let paths = match &entry.paths {
             None => base.paths.clone(),
@@ -675,6 +683,7 @@ mod tests {
                 mode: None,
                 scope: SecretScope::default(),
                 placeholder_prefix: None,
+                always: false,
             },
         )])
     }
@@ -790,6 +799,7 @@ mod tests {
                 mode: None,
                 scope: SecretScope::default(),
                 placeholder_prefix: None,
+                always: false,
             },
         )]);
         let err = narrow_secrets(&trusted, &unknown, "origin").expect_err("must refuse add");
@@ -1191,6 +1201,19 @@ mod tests {
             config.paths = Some(vec![path.to_owned()]);
             assert!(config.validate("EXAMPLE").is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn repo_cannot_set_always() {
+        let trusted = BTreeMap::from([(
+            "GH".to_owned(),
+            toml::from_str::<SecretConfig>("fnox = 'GH'\nhosts = ['api.github.com']").unwrap(),
+        )]);
+        let repo = BTreeMap::from([(
+            "GH".to_owned(),
+            toml::from_str::<SecretConfig>("always = true").unwrap(),
+        )]);
+        assert!(narrow_secrets(&trusted, &repo, "repo").is_err());
     }
 
     #[test]

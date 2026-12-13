@@ -362,6 +362,12 @@ placeholder_prefix = "github_pat_" # optional: for clients that check the token 
 varda task add --secret EXAMPLE --secret GH "…"
 ```
 
+An agent's own LLM login can be marked `always = true` under `[agents.X.secrets.NAME]` (central
+config only): it is then selected on every sandboxed run of that agent without `--secret`,
+including orchestrated workers and the resident, which cannot select secrets themselves. A local
+run gets nothing (there is no injector), and `always` is refused on `[secrets.*]` and
+`[sandboxes.X.secrets.*]`.
+
 The value is resolved lazily on the host (on the first matching request), cached for the task and
 wiped at task end. It never appears in the box env, argv, files, logs or error bodies. If an
 upstream echoes it back in a response, the echo is masked with `*`. A repo `.varda` may only narrow

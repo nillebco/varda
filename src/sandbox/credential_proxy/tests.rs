@@ -15,6 +15,7 @@ fn config(hosts: &[&str]) -> CredentialConfig {
         mode: None,
         scope: SecretScope::default(),
         placeholder_prefix: None,
+        always: false,
     };
     CredentialConfig::new(
         BTreeMap::from([
@@ -208,6 +209,7 @@ fn mitm_config(feed_hosts: &[&str]) -> CredentialConfig {
         mode: Some(SecretMode::Mitm),
         scope: SecretScope::default(),
         placeholder_prefix: None,
+        always: false,
     };
     CredentialConfig::new(
         BTreeMap::from([
@@ -1641,6 +1643,7 @@ mod host {
             mode: Some(mode),
             scope: SecretScope::default(),
             placeholder_prefix: None,
+            always: false,
         };
         let names = ["FEED", "OTHER", "REV", "BYPASS"].map(str::to_owned);
         let config = CredentialConfig::new(
