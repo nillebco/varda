@@ -222,6 +222,7 @@ These are the main config knobs that shape execution. The shipped default config
 | Knob | One-line example |
 |---|---|
 | Interactive interpreter agent | `interpreter_agent = "codex"` on `[agents.claude]` makes Codex produce the post-interactive Varda recap. |
+| Sandboxed-only agent | `requires_sandbox = true` on an agent refuses any launch that resolves to `local` (no pin, `--sandbox local`, a route without a sandbox). Set it on agents whose args skip every permission prompt (`bypassPermissions`, `--dangerously-bypass-approvals-and-sandbox`): the box is their only boundary. |
 | Skip interpreter/recap pass | `skip_recap = true` on `[agents.shell]` (used by `vmsbsh`/`vdocksh`) skips the post-interactive interpreter pass entirely — no agent is invoked to interpret a bare shell session. |
 | Agent harness | `harness = "claude"` on `[agents.ccgo-resident]` selects the resident LLM endpoint family instead of inferring it from the agent name (central config only). |
 | Agent output streaming | `streams_output = true` is set for Codex; leave it unset or `false` for buffered print-mode agents. |

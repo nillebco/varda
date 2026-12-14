@@ -397,6 +397,7 @@ mod tests {
         interactive_args: Option<Vec<String>>,
     ) -> AgentConfig {
         AgentConfig {
+            requires_sandbox: false,
             untrusted: false,
             kind: AgentKind::Acp,
             command: command.to_owned(),
@@ -553,6 +554,7 @@ mod tests {
                 (
                     "codex".to_owned(),
                     AgentConfig {
+                        requires_sandbox: false,
                         secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
@@ -576,6 +578,7 @@ mod tests {
                 (
                     "fallback".to_owned(),
                     AgentConfig {
+                        requires_sandbox: false,
                         secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
@@ -650,6 +653,7 @@ mod tests {
                 (
                     "codex".to_owned(),
                     AgentConfig {
+                        requires_sandbox: false,
                         secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
@@ -673,6 +677,7 @@ mod tests {
                 (
                     "claude".to_owned(),
                     AgentConfig {
+                        requires_sandbox: false,
                         secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
@@ -696,6 +701,7 @@ mod tests {
                 (
                     "copilot".to_owned(),
                     AgentConfig {
+                        requires_sandbox: false,
                         secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
@@ -764,6 +770,7 @@ mod tests {
             agents: BTreeMap::from([(
                 "codex".to_owned(),
                 AgentConfig {
+                    requires_sandbox: false,
                     secrets: std::collections::BTreeMap::new(),
                     untrusted: false,
                     kind: AgentKind::Acp,
@@ -825,6 +832,7 @@ mod tests {
                 (
                     "small".to_owned(),
                     AgentConfig {
+                        requires_sandbox: false,
                         secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
@@ -848,6 +856,7 @@ mod tests {
                 (
                     "large".to_owned(),
                     AgentConfig {
+                        requires_sandbox: false,
                         secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
@@ -936,6 +945,7 @@ mod tests {
                 (
                     "small".to_owned(),
                     AgentConfig {
+                        requires_sandbox: false,
                         secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,
@@ -959,6 +969,7 @@ mod tests {
                 (
                     "large".to_owned(),
                     AgentConfig {
+                        requires_sandbox: false,
                         secrets: std::collections::BTreeMap::new(),
                         untrusted: false,
                         kind: AgentKind::Acp,

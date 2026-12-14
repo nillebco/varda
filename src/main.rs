@@ -3683,6 +3683,24 @@ fn effective_secret_selection(
     names
 }
 
+/// `[agents.X] requires_sandbox = true`: refuse a launch that resolved to no isolation.
+fn enforce_agent_requires_sandbox(
+    agent_config: &config::AgentConfig,
+    sandbox_name: &str,
+    primitive: &str,
+) -> Result<()> {
+    if agent_config.requires_sandbox
+        && (sandbox_name == config::DEFAULT_SANDBOX_PROVIDER || primitive == "local")
+    {
+        anyhow::bail!(
+            "this agent sets requires_sandbox = true, but the launch resolved to no isolation \
+             (sandbox '{sandbox_name}', primitive '{primitive}'): pin an isolating sandbox \
+             (`--sandbox <name>` or `varda task set-sandbox <name> <task>`)"
+        );
+    }
+    Ok(())
+}
+
 fn plan_launch(
     config: &config::Config,
     agent_config: &config::AgentConfig,
@@ -3716,6 +3734,7 @@ fn plan_launch(
                 pinned_sandbox,
                 Some(agent_config),
             )?;
+            enforce_agent_requires_sandbox(agent_config, &resolved.name, &resolved.config.primitive)?;
             let effective = effective_secret_selection(
                 agent_config,
                 &resolved.config.primitive,
@@ -3765,6 +3784,7 @@ fn plan_launch(
         None => {
             let mut credentials = None;
             let mut sandbox = config.sandbox_config_by_name(sandbox_name);
+            enforce_agent_requires_sandbox(agent_config, sandbox_name, &sandbox.primitive)?;
             let effective =
                 effective_secret_selection(agent_config, &sandbox.primitive, selected_secrets);
             if !effective.is_empty() {
@@ -8519,6 +8539,23 @@ mod tests {
     }
 
     #[test]
+    fn requires_sandbox_refuses_unisolated_launches_only() {
+        let strict: config::AgentConfig =
+            toml::from_str("kind = \"acp\"\ncommand = \"claude\"\nrequires_sandbox = true\n").unwrap();
+        let plain: config::AgentConfig =
+            toml::from_str("kind = \"acp\"\ncommand = \"claude\"\n").unwrap();
+        assert!(!plain.requires_sandbox, "off by default");
+        let err = enforce_agent_requires_sandbox(&strict, config::DEFAULT_SANDBOX_PROVIDER, "local")
+            .expect_err("a local launch of a requires_sandbox agent is refused");
+        assert!(err.to_string().contains("requires_sandbox"), "{err:#}");
+        assert!(enforce_agent_requires_sandbox(&strict, "box", "local").is_err());
+        enforce_agent_requires_sandbox(&strict, "varda-dev", "microsandbox").expect("an isolating box runs");
+        enforce_agent_requires_sandbox(&strict, "worker", "docker").expect("an isolating box runs");
+        enforce_agent_requires_sandbox(&plain, config::DEFAULT_SANDBOX_PROVIDER, "local")
+            .expect("an ordinary agent may still run locally");
+    }
+
+    #[test]
     fn recap_body_strips_write_recap_header() {
         let file = "---\ntask: /t/x.md\n---\n\nhi there\n";
         assert_eq!(recap_body(file), "hi there\n");
@@ -12809,6 +12846,7 @@ deny_sandboxes = ["local"]
     #[test]
     fn varda_env_floor_rejects_agent_env_and_credential_target_collisions() {
         let mut agent = config::AgentConfig {
+            requires_sandbox: false,
                 secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: config::AgentKind::Acp,
@@ -12850,6 +12888,7 @@ deny_sandboxes = ["local"]
 
     fn agent_for_credentials(credentials: Vec<config::CredentialConfig>) -> config::AgentConfig {
         config::AgentConfig {
+            requires_sandbox: false,
                 secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: config::AgentKind::Acp,
