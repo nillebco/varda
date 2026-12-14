@@ -2178,6 +2178,23 @@ impl orchestration::SubtaskLauncher for VardaSubtaskLauncher {
             );
         }
 
+        // Release gate: a human releases work by marking it ready. A `backlog` task was filed
+        // but not released (the resident ran #1755 straight from the backlog), and a `done`
+        // task is closed. Both are refused, untouched; the resident files its OWN new work
+        // with `create_task(status="ready")`. Other states (ready, failed, needs_user, review,
+        // a stale running) stay runnable so the resident can re-spin its own iterations.
+        match task_doc.frontmatter.status {
+            task::TaskStatus::Backlog => anyhow::bail!(
+                "cannot run subtask '{subtask_id}': it is in the backlog, not released. A human \
+                 marks it ready (`varda task set-status ready {subtask_id}`); for new work of your \
+                 own, file it with create_task(status=\"ready\")."
+            ),
+            task::TaskStatus::Done => anyhow::bail!(
+                "cannot run subtask '{subtask_id}': it is done. File follow-up work as a new task."
+            ),
+            _ => {}
+        }
+
         // Sync DEFINITION-owned fields (assignee, sandbox, allow_commands,
         // bounds) from the repo-local `.varda/tasks/<id>-*.md` DEFINITION onto
         // the operations copy BEFORE route/sandbox/agent resolution reads them
@@ -2221,9 +2238,8 @@ impl orchestration::SubtaskLauncher for VardaSubtaskLauncher {
         // executing in this process — a second run would clobber its `JoinHandle`
         // and orphan the live child. A finished/leftover handle (or a task merely
         // marked `running` in frontmatter by a crashed prior run) is NOT live and
-        // may be re-run. Frontmatter status is otherwise irrelevant: it is
-        // normalized to `Ready` below, so the caller never needs a separate
-        // "prepare the task" tool — any state is runnable.
+        // may be re-run. Past the release gate above, the status is normalized to
+        // `Ready` below, so the caller never needs a separate "prepare the task" tool.
         if self.spawn_state.has_live_handle(&subtask_id) {
             anyhow::bail!(
                 "task '{subtask_id}' is already running in this session; refusing to double-run it"
@@ -11109,6 +11125,42 @@ args = []
         assert!(err.to_string().contains("cannot run"), "{err:#}");
         assert_task_untouched(&task_path, &project);
         assert_eq!(spawn_state.handle_count(), 0, "nothing may be launched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_existing_refuses_backlog_and_done_tasks_without_touching_them() {
+        use orchestration::SubtaskLauncher;
+        let root = std::env::temp_dir().join(format!("varda-release-gate-{}", uuid::Uuid::new_v4()));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let config = runnable_launcher_config(&root);
+        for (status, needle) in [
+            (task::TaskStatus::Backlog, "not released"),
+            (task::TaskStatus::Done, "it is done"),
+        ] {
+            let task_path = task::create_task(&config, &format!("Gate {}", status.as_str()), &project, Some("claude"), None, None)
+                .expect("task should be created");
+            let mut doc = task::load_task(&task_path).expect("task should load");
+            doc.set_status(status);
+            task::write_task(&doc).expect("task should write");
+            let spawn_state = orchestration::SharedSpawnState::new();
+            let mut launcher = VardaSubtaskLauncher {
+                config: config.clone(),
+                project_path: project.clone(),
+                fallback_agent: "claude".to_owned(),
+                spawn_state: spawn_state.clone(),
+                worker_registry: orchestration::WorkerRegistry::new(),
+            };
+            let err = launcher
+                .run_existing(task_path.to_str().unwrap(), &orchestration::SpawnGrant { child_depth: 1 })
+                .expect_err("an unreleased or closed task must not run");
+            assert!(err.to_string().contains(needle), "{err:#}");
+            let after = task::load_task(&task_path).expect("task should reload");
+            assert_eq!(after.frontmatter.status, status, "a refused run must not rewrite the status");
+            assert_eq!(after.frontmatter.project.as_deref(), Some(project.to_str().unwrap()));
+            assert_eq!(spawn_state.handle_count(), 0, "nothing may be launched");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

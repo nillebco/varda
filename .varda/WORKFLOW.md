@@ -168,8 +168,10 @@ is read-only in the box, and the resident must not build):
   it returns `timed_out` if nobody answers. Prefer it to ending the session
   with a question buried in the recap.
 
-1. Prioritize the backlog into the next wave, selecting tasks whose expected
-   file footprints are disjoint enough to parallelize. Discover work via the
+1. Prioritize the READY tasks into the next wave, selecting tasks whose expected
+   file footprints are disjoint enough to parallelize. A `backlog` task was filed
+   but not released: `run_subtask` refuses it, and only a human marks it ready.
+   Propose backlog items in your status summary instead of running them. Discover work via the
    broker's `list_tasks`/`get_task` tools — the resident has no GitHub egress and
    no `varda` CLI inside the box (M8), so it must never chase an issue/PR
    number that has no corresponding task DEFINITION it can actually read.
@@ -183,8 +185,9 @@ is read-only in the box, and the resident must not build):
    while the state store had both `done`, then reasoned confidently from it. Use
    `get_task`, which merges home STATE over repo definitions and gives live status.
 2. Fan out one sandboxed worker per task with `run_subtask(task_id)`. Work that
-   has no task yet is filed first with `create_task` and then run by the returned
-   id — there is no create-and-run tool. Each worker runs on its own
+   has no task yet is filed first with `create_task(status="ready")` and then run
+   by the returned id — there is no create-and-run tool, and a task filed as
+   `backlog` (the default) cannot be run until a human releases it. Each worker runs on its own
    worktree/branch. Respect the depth-1, fanout, and budget caps (charged by
    `run_subtask`; `create_task` is free). Pin `assignee="claude-worker"` and
    `sandbox="worker"` explicitly on every `create_task` call — this is the
