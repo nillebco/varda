@@ -3255,6 +3255,7 @@ Help interactively.
             agents: BTreeMap::from([(
                 "codex".to_owned(),
                 AgentConfig {
+                    requires_sandbox: false,
                     secrets: std::collections::BTreeMap::new(),
                     untrusted: false,
                     kind: AgentKind::Acp,

@@ -1860,6 +1860,13 @@ pub struct AgentConfig {
     /// that drove the interactive session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interpreter_agent: Option<String>,
+    /// When `true`, this agent never launches outside an isolating sandbox: a run that
+    /// resolves to `local` (no pin, a `--sandbox local`, a route without a sandbox) is
+    /// refused. For agents whose args skip every permission prompt
+    /// (`bypassPermissions`, `--dangerously-bypass-approvals-and-sandbox`): the box is
+    /// their only boundary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_sandbox: bool,
     /// When `true`, skip the post-interactive interpreter/recap pass entirely for
     /// this agent — no `interpreter_agent` (or fallback) is invoked, and the task
     /// closes with a minimal, non-LLM-produced note. Intended for bare interactive
@@ -4450,6 +4457,7 @@ mod tests {
 
     fn agent_with_credentials(credentials: Vec<CredentialConfig>) -> AgentConfig {
         AgentConfig {
+            requires_sandbox: false,
             secrets: std::collections::BTreeMap::new(),
             untrusted: false,
             kind: AgentKind::Acp,
@@ -4565,6 +4573,7 @@ mod tests {
         config.agents.insert(
             "adb-copilot".to_owned(),
             AgentConfig {
+                requires_sandbox: false,
                 secrets: std::collections::BTreeMap::new(),
                 untrusted: false,
                 kind: AgentKind::Acp,
