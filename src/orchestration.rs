@@ -2213,12 +2213,12 @@ impl<L: SubtaskLauncher> SpawnBroker<L> {
             "tools": [
                 {
                     "name": RUN_SUBTASK_TOOL,
-                    "description": "Request the host to run an EXISTING task (by id) in its own sibling sandbox. This is the only tool that launches work: to run something new, file it first with create_task, then run the returned id. Never re-describe an existing task into a new one — run it directly. Host-mediated and policy-gated (depth, fan-out and child budget are charged here); the task's own route/agent/sandbox are re-validated and its status is reset so any prior state is runnable. Returns the task id or a denial reason.",
+                    "description": "Request the host to run an EXISTING task (by id) in its own sibling sandbox. This is the only tool that launches work: to run something new, file it first with create_task, then run the returned id. Never re-describe an existing task into a new one — run it directly. Host-mediated and policy-gated (depth, fan-out and child budget are charged here); the task's own route/agent/sandbox are re-validated. A `backlog` task (filed, not released by a human) or a `done` task is refused; file your own new work with create_task(status=\"ready\"). Any other prior state is reset and runnable. Returns the task id or a denial reason.",
                     "inputSchema": {
                         "type": "object",
                         "required": ["task_id"],
                         "properties": {
-                            "task_id": {"type": "string", "description": "Id of an existing task to run, regardless of its current status."}
+                            "task_id": {"type": "string", "description": "Id of an existing task to run: ready, or a failed/needs_user/review/stale running one to re-run. Not backlog or done."}
                         }
                     }
                 },
