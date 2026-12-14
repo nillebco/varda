@@ -377,7 +377,7 @@ ready <span class="dim">&rarr;</span> running
     <div class="main cols2">
       <div>
         <pre class="term"><span class="dim">$</span> env | grep -E 'TOKEN|KEY|PASSWORD'
-<span class="bad">PROTON_PASS_PERSONAL_ACCESS_TOKEN=pst_&bull;&bull;&bull;&bull;&bull;&bull;</span>
+<span class="bad">VAULT_ACCESS_TOKEN=&bull;&bull;&bull;&bull;&bull;&bull;</span>
 <span class="bad">CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-&bull;&bull;&bull;&bull;&bull;&bull;</span>
 <span class="bad">UV_INDEX_FEED_PASSWORD=&bull;&bull;&bull;&bull;&bull;&bull;</span></pre>
         <p class="stampnote">Before. Illustration, real values masked. Now the Claude line reads <code>sk-ant-oat01-&lt;placeholder&gt;</code>.</p>
@@ -407,7 +407,7 @@ ready <span class="dim">&rarr;</span> running
     </div>
     <pre class="term" id="t-with"><span class="dim">$</span> env | grep -E 'KEY|TOKEN|PASS'
 <span class="good">ACME_API_KEY=vplaceholder_7k2q9x</span>
-<span class="dim"># a placeholder. no fnox, no pass-cli, no Proton session</span></pre>
+<span class="dim"># a placeholder. no fnox, no vault CLI, no vault session</span></pre>
     <pre class="term" id="t-without" hidden><span class="dim">$</span> env | grep -E 'KEY|TOKEN|PASS'
 <span class="bad">ACME_API_KEY=sk_&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</span>
 <span class="dim"># one prompt injection away from leaving</span></pre>
@@ -473,7 +473,7 @@ mode   = "mitm"   <span class="dim"># or "reverse"</span>
       <div class="col good"><span class="tag" style="color:var(--ok)">running</span>
         <ul class="list tight"><li>varda tasks, recaps, brokers</li><li>docker, msb and <b>Windows, tested live</b></li><li><b>The injector</b> on all three: customer keys and every box's LLM login</li><li>omnisess over five agents</li></ul></div>
       <div class="col warn"><span class="tag" style="color:var(--muted)">next</span>
-        <ul class="list tight"><li><code>pass-cli</code> shim: each vault read asks a host broker, allow-listed and notified</li><li>Then: no vault-wide token in any box</li><li>Package-feed password through the stamp</li></ul></div>
+        <ul class="list tight"><li>Vault CLI shim: each vault read asks a host broker, allow-listed and notified</li><li>Then: no vault-wide token in any box</li><li>Package-feed password through the stamp</li></ul></div>
       <div class="col bad"><span class="tag" style="color:var(--danger)">open</span>
         <ul class="list tight"><li>Native Linux docker untested</li><li>HTTP/2, WebSocket, gRPC</li><li>SSH keys, DB passwords</li></ul></div>
     </div>
