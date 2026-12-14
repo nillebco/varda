@@ -2097,38 +2097,32 @@ impl VardaSubtaskLauncher {
         Ok(sandbox)
     }
 
+    /// Give the worker its own checkout of `mother`. `Ok(None)` only when `mother` is not a
+    /// git repository (nothing to clone: the worker degrades to the shared mount). Any other
+    /// failure, a refused checkout root above all (#1757), fails the spawn: falling back to
+    /// the shared read-write mount would quietly drop the isolation the guard exists for.
     fn isolate_worker(
         &self,
         task_doc: &mut task::TaskDocument,
         mother: &Path,
         worktree_slug: &str,
-    ) -> Option<git::WorkerCheckout> {
-        match worker_checkout_path(&self.config, worktree_slug) {
-            Ok(checkout_path) => {
-                match git::create_worker_worktree(mother, worktree_slug, &checkout_path) {
-                    Ok(checkout) => {
-                        task_doc.frontmatter.project = Some(checkout.path.display().to_string());
-                        task_doc.frontmatter.mother_project = Some(mother.display().to_string());
-                        Some(checkout)
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "warning: worker isolation unavailable for '{}' \
-                             (falling back to the shared mount): {error:#}",
-                            mother.display()
-                        );
-                        None
-                    }
-                }
-            }
-            Err(error) => {
-                eprintln!(
-                    "warning: could not allocate a worker checkout path \
-                     (falling back to the shared mount): {error:#}"
-                );
-                None
-            }
+    ) -> anyhow::Result<Option<git::WorkerCheckout>> {
+        if git::repo_root_for_path(mother).is_err() {
+            eprintln!(
+                "warning: '{}' is not a git repository; the worker runs on the shared mount",
+                mother.display()
+            );
+            return Ok(None);
         }
+        let checkout_path = worker_checkout_path(&self.config, worktree_slug)
+            .context("cannot isolate the worker: no usable checkout path")?;
+        let checkout = git::create_worker_worktree(mother, worktree_slug, &checkout_path)
+            .with_context(|| {
+                format!("cannot isolate the worker: no checkout of '{}'", mother.display())
+            })?;
+        task_doc.frontmatter.project = Some(checkout.path.display().to_string());
+        task_doc.frontmatter.mother_project = Some(mother.display().to_string());
+        Ok(Some(checkout))
     }
 }
 
@@ -2236,7 +2230,7 @@ impl orchestration::SubtaskLauncher for VardaSubtaskLauncher {
 
         let short = uuid::Uuid::new_v4().to_string();
         let worktree_slug = format!("task-{subtask_id}-{}", &short[..8]);
-        let worker_checkout = self.isolate_worker(&mut task_doc, &mother, &worktree_slug);
+        let worker_checkout = self.isolate_worker(&mut task_doc, &mother, &worktree_slug)?;
 
         task_doc.set_status(task::TaskStatus::Ready);
         task::write_task(&task_doc)?;
@@ -10993,6 +10987,48 @@ hosts = ["pkg.example.com"]
     }
 
     #[test]
+    fn isolate_worker_fails_closed_on_a_refused_checkout_root() {
+        let root = std::env::temp_dir().join(format!(
+            "varda-isolate-fail-closed-{}-{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().to_string()[..8]
+        ));
+        let mother = root.join("repo");
+        let plain = root.join("plain");
+        let varda_home = root.join("home");
+        let _guard = EnvVarGuard::set(config::VARDA_HOME_ENV, &varda_home);
+        seed_git_repo(&mother);
+        fs::create_dir_all(&plain).expect("plain dir");
+
+        let mut config = launcher_test_config(&root);
+        // A root inside the control plane: config load refuses it, and so must the spawn.
+        config.defaults.worktree_root = Some(varda_home.join("worktrees").display().to_string());
+        let task_path = task::create_task(&config, "Refused Root", &mother, Some("claude"), None, None)
+            .expect("task should be created");
+        let mut task_doc = task::load_task(&task_path).expect("task should load");
+        let launcher = VardaSubtaskLauncher {
+            config,
+            project_path: mother.clone(),
+            fallback_agent: "claude".to_owned(),
+            spawn_state: orchestration::SharedSpawnState::new(),
+            worker_registry: orchestration::WorkerRegistry::new(),
+        };
+
+        let error = launcher
+            .isolate_worker(&mut task_doc, &mother, "refused-root")
+            .expect_err("a refused checkout root must fail the spawn, not degrade to the shared mount");
+        assert!(format!("{error:#}").contains("cannot isolate the worker"));
+        assert_eq!(task_doc.frontmatter.project.as_deref(), Some(mother.to_str().unwrap()));
+
+        // A mother that is not a git repository still degrades: there is nothing to clone.
+        let degraded = launcher
+            .isolate_worker(&mut task_doc, &plain, "not-a-repo")
+            .expect("a non-git mother degrades instead of failing");
+        assert!(degraded.is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn run_existing_worker_isolation_reruns_from_mother_not_prior_worktree() {
         let root = std::env::temp_dir().join(format!(
             "varda-run-existing-isolate-{}-{}",
@@ -11025,6 +11061,7 @@ hosts = ["pkg.example.com"]
 
         let first = launcher
             .isolate_worker(&mut task_doc, &mother, "existing-first")
+            .expect("isolation should not fail")
             .expect("first run should create an isolated worktree");
         // #1757: the checkout must be mountable — outside the control plane.
         sandbox::check_control_plane_denylist(&first.path)
@@ -11047,6 +11084,7 @@ hosts = ["pkg.example.com"]
         );
         let second = launcher
             .isolate_worker(&mut task_doc, &second_mother, "existing-second")
+            .expect("isolation should not fail")
             .expect("second run should create a fresh isolated worktree");
 
         assert_ne!(first.path, second.path);
