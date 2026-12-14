@@ -1,0 +1,598 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Glovebox</title>
+<meta name="description" content="Lightning talk: how varda, vsh, brokers, a secret injector and omnisess let AI agents work on customer projects without holding the keys.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%232f6fdb'/%3E%3Ctext x='50' y='70' font-size='60' text-anchor='middle' fill='white' font-family='system-ui' font-weight='700'%3EV%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700;800;900&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* Layout concept: a 16:9 stage that behaves like a lab bench poster. Every slide carries a small glovebox
+   diagram in the corner with the part being discussed lit up; below 760px the slides stack as a scroll. */
+:root{
+  --bg:#D6DFE3; --paper:#EDF2F3; --ink:#0F1E26; --muted:#4A6370; --rule:#B3C4CB;
+  --glass:#1B756F; --glass-soft:rgba(27,117,111,.13); --hazard:#F0AE1A; --danger:#BE3027; --ok:#1F7A4D;
+  --term-bg:#0F1E26; --term-fg:#D5E5EA; --term-dim:#7F9AA5; --term-bad:#FF8F82; --term-good:#7FE0A0;
+  --f-display:'Big Shoulders Display','Arial Narrow',Impact,sans-serif;
+  --f-body:'IBM Plex Sans',system-ui,-apple-system,'Segoe UI',sans-serif;
+  --f-mono:'IBM Plex Mono',ui-monospace,Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#060D10; --paper:#0E1A20; --ink:#E7F1F3; --muted:#93ABB5; --rule:#27414B;
+  --glass:#4CC3BA; --glass-soft:rgba(76,195,186,.14); --hazard:#F0AE1A; --danger:#FF7468; --ok:#62D294;
+  color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#060D10; --paper:#0E1A20; --ink:#E7F1F3; --muted:#93ABB5; --rule:#27414B;
+  --glass:#4CC3BA; --glass-soft:rgba(76,195,186,.14); --hazard:#F0AE1A; --danger:#FF7468; --ok:#62D294;
+  color-scheme:dark}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font-family:var(--f-body);overflow:hidden}
+*{box-sizing:border-box}
+button{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--hazard);outline-offset:2px}
+
+.deck{height:100%;display:flex;flex-direction:column;gap:12px;padding:16px}
+.view{flex:1;min-height:0;position:relative;overflow:hidden}
+.frame{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)}
+.stage{position:absolute;left:0;top:0;width:1280px;height:720px;transform-origin:0 0;font-size:22px;line-height:1.4;
+  background:var(--paper);border:1px solid var(--rule);overflow:hidden}
+
+.slide{position:absolute;inset:0;padding:40px 64px 58px;display:none;flex-direction:column;gap:22px;min-width:0}
+.slide.on{display:flex;animation:in .35s ease-out}
+@keyframes in{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.slide::after{content:"";position:absolute;left:0;right:0;bottom:0;height:12px;
+  background:repeating-linear-gradient(-45deg,var(--hazard) 0 14px,var(--ink) 14px 28px)}
+
+.head{display:flex;justify-content:space-between;align-items:flex-start;gap:24px}
+.kicker{font-family:var(--f-mono);font-size:.68em;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);padding-top:.4em}
+.kicker b{color:var(--glass);font-weight:500}
+.mini{width:7.4em;flex:none}
+.mini .gb{display:block;width:100%;height:auto}
+
+h1,h2{font-family:var(--f-display);text-transform:uppercase;margin:0;text-wrap:balance}
+h2{font-size:3.1em;line-height:.95;font-weight:800;letter-spacing:.005em;max-width:15em}
+h3{font-family:var(--f-display);text-transform:uppercase;font-size:1.55em;line-height:1;margin:0 0 .35em;font-weight:800;letter-spacing:.01em}
+p{margin:0}
+.lead{font-size:1.1em;color:var(--muted);max-width:34em}
+.main{flex:1;min-height:0;display:grid;gap:36px;align-content:start}
+.cols2{grid-template-columns:1fr 1fr}
+.cols3{grid-template-columns:repeat(3,1fr)}
+.cols2>*,.cols3>*{min-width:0}
+.tag{font-family:var(--f-mono);font-size:.62em;letter-spacing:.12em;text-transform:uppercase;color:var(--glass);display:block;margin-bottom:.6em}
+.col{border-top:5px solid var(--glass);padding-top:.8em}
+.col.warn{border-top-color:var(--hazard)}
+.col.bad{border-top-color:var(--danger)}
+.col.good{border-top-color:var(--ok)}
+.col p{font-size:.92em;color:var(--muted)}
+.list{list-style:none;margin:0;padding:0;display:grid;gap:.85em}
+.list li{padding-left:1.1em;position:relative;font-size:.95em;color:var(--muted)}
+.list li::before{content:"";position:absolute;left:0;top:.62em;width:.5em;height:.5em;background:var(--hazard);border:2px solid var(--ink)}
+.list b{color:var(--ink);font-weight:600}
+.list.tight{gap:.55em}.list.tight li{font-size:.86em}
+code,.mono{font-family:var(--f-mono);font-size:.84em}
+
+.term{background:var(--term-bg);color:var(--term-fg);font-family:var(--f-mono);font-size:.74em;line-height:1.6;
+  padding:1em 1.2em;margin:0;overflow-x:auto;white-space:pre;border-left:6px solid var(--hazard)}
+.term .dim{color:var(--term-dim)}.term .bad{color:var(--term-bad)}.term .good{color:var(--term-good)}
+
+.flow{display:flex;align-items:stretch;gap:0}
+.node{flex:1;min-width:0;border:3px solid var(--ink);padding:.8em 1em;background:var(--paper)}
+.node.glassy{border-color:var(--glass);background:var(--glass-soft)}
+.node.haz{border-color:var(--hazard)}
+.node .tag{margin-bottom:.35em}
+.node p{font-size:.85em;color:var(--muted)}
+.node .mono{display:block;color:var(--ink);margin-top:.35em}
+.arr{flex:none;display:grid;place-items:center;width:2.2em;font-family:var(--f-display);font-size:2em;color:var(--ink)}
+.arr::before{content:"\2192"}
+
+.lockers{display:flex;gap:14px}
+.locker{flex:1;min-width:0;border:4px solid var(--glass);background:var(--glass-soft);padding:.7em .8em;display:grid;gap:.5em}
+.locker span{font-family:var(--f-mono);font-size:.62em;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+.locker i{display:block;height:.7em;background:var(--hazard);width:var(--w)}
+.stripline{display:flex;flex-wrap:wrap;gap:8px}
+.stripline span{font-family:var(--f-mono);font-size:.64em;letter-spacing:.06em;text-transform:uppercase;padding:.4em .8em;background:var(--ink);color:var(--paper)}
+
+.seg{display:inline-flex;border:3px solid var(--ink);align-self:flex-start}
+.seg button{background:transparent;border:0;padding:.45em 1em;font-family:var(--f-mono);font-size:.68em;letter-spacing:.08em;text-transform:uppercase;cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--ink);color:var(--paper)}
+.stampnote{font-family:var(--f-mono);font-size:.64em;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin-top:.5em}
+.s-stamp .stampbadge{color:var(--hazard);visibility:hidden}
+.s-stamp[data-on="1"] .stampbadge{visibility:visible}
+
+/* why slides */
+.scale{display:grid;grid-template-columns:1fr auto 1fr;gap:28px;align-items:stretch}
+.pan{border:4px solid var(--ink);padding:1em 1.2em;display:grid;gap:.6em;align-content:start}
+.pan.l{border-color:var(--glass);background:var(--glass-soft)}
+.pan.r{border-color:var(--hazard)}
+.pan h3{margin:0}
+.fulcrum{display:grid;place-items:center;font-family:var(--f-display);font-weight:900;font-size:3.2em;color:var(--hazard)}
+.risk{display:grid;grid-template-columns:repeat(4,1fr);gap:18px}
+.risk>div{border:3px solid var(--danger);padding:.8em .9em;display:grid;gap:.4em;align-content:start;min-width:0}
+.risk .mono{color:var(--danger);font-size:.7em;letter-spacing:.06em;text-transform:uppercase}
+.risk p{font-size:.84em;color:var(--muted)}
+.risk b{color:var(--ink)}
+
+/* omnisess */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:18px}
+.stat{border-top:5px solid var(--glass);padding-top:.5em}
+.stat b{display:block;font-family:var(--f-display);font-weight:900;font-size:2.6em;line-height:.95}
+.stat span{font-family:var(--f-mono);font-size:.62em;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+
+/* hero */
+.hero{display:grid;grid-template-columns:1.05fr 1fr;gap:40px;align-items:center;flex:1;min-height:0}
+.hero h1{font-size:8.4em;line-height:.82;font-weight:900;letter-spacing:-.005em}
+.hero h1 span{display:block;color:var(--glass)}
+.hero .gb{width:100%;height:auto;display:block}
+.hero .lead{margin-top:1.1em;color:var(--ink)}
+.hero .stripline{margin-top:1.2em}
+.big-close{font-size:5.2em;line-height:.88;font-weight:900}
+.big-close span{color:var(--glass)}
+.map{display:grid;gap:.4em;margin-top:1em}
+.map div{display:grid;grid-template-columns:7.5em 1fr;gap:1em;align-items:baseline;border-top:2px solid var(--rule);padding-top:.4em;font-size:.86em}
+.map b{font-family:var(--f-mono);font-size:.74em;letter-spacing:.1em;text-transform:uppercase;color:var(--glass);font-weight:500}
+.map span{color:var(--muted)}
+
+/* glovebox diagram */
+.gb .t{font-family:var(--f-mono);font-size:12px;fill:var(--muted);letter-spacing:.05em}
+.mini .t{display:none}
+.gb [class^="p-"]{transition:opacity .3s}
+.gb[data-hl]:not([data-hl="all"]) [class^="p-"]{opacity:.2}
+.gb[data-hl="order"] .p-order,.gb[data-hl="walls"] .p-walls,.gb[data-hl="glass"] .p-glass,.gb[data-hl="glass"] .p-walls,
+.gb[data-hl="port"] .p-port,.gb[data-hl="stamp"] .p-stamp,.gb[data-hl="stamp"] .p-port,.gb[data-hl="log"] .p-log{opacity:1}
+
+.nav{display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap;font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.nav button{background:var(--paper);border:2px solid var(--ink);padding:.5em .9em;cursor:pointer;letter-spacing:.06em;text-transform:uppercase}
+.nav button:hover{background:var(--hazard);color:#0F1E26}
+.dots{display:flex;gap:6px}
+.dots button{padding:0;width:12px;height:12px;border:2px solid var(--ink);background:transparent}
+.dots button[aria-current="true"]{background:var(--hazard)}
+.count{min-width:4.5em;text-align:center}
+
+@media (prefers-reduced-motion:reduce){.slide.on{animation:none}.gb [class^="p-"]{transition:none}}
+
+@media (max-width:760px){
+  body{overflow:auto;height:auto}html{height:auto}
+  .deck{height:auto;padding:16px}
+  .view{overflow:visible}
+  .frame{position:static;transform:none;width:auto!important;height:auto!important}
+  .stage{position:static;width:auto;height:auto;transform:none!important;font-size:16px;border:0;background:none;display:flex;flex-direction:column;gap:20px;overflow:visible}
+  .slide,.slide.on{position:relative;display:flex;padding:22px 18px 34px;background:var(--paper);border:1px solid var(--rule);animation:none;gap:18px}
+  h2{font-size:2.4em}
+  .hero{grid-template-columns:1fr;gap:20px}
+  .hero h1{font-size:4.6em}
+  .big-close{font-size:3.2em}
+  .cols2,.cols3,.scale,.risk,.stats{grid-template-columns:1fr}
+  .stats{grid-template-columns:1fr 1fr}
+  .fulcrum{font-size:2em}
+  .main{gap:22px}
+  .mini{width:6em}
+  .flow{flex-direction:column}
+  .arr{width:auto;height:1.6em}.arr::before{content:"\2193"}
+  .lockers{flex-direction:column}
+  .map div{grid-template-columns:1fr;gap:.1em}
+  .term{font-size:.7em}
+  .nav{display:none}
+}
+</style>
+</head><body>
+
+<template id="gb-tpl">
+<svg class="gb" viewBox="0 0 480 300" role="img" aria-label="A glovebox: a work order on the left, a glass box with two gloved hands, a pass-through chamber with a stamp on the right, and a logbook under the bench">
+  <g class="p-order">
+    <rect x="12" y="136" width="62" height="88" fill="var(--paper)" stroke="var(--ink)" stroke-width="3"/>
+    <rect x="30" y="128" width="26" height="14" fill="var(--ink)"/>
+    <path d="M24 162h38M24 176h38M24 190h24" stroke="var(--ink)" stroke-width="3"/>
+    <path d="M78 180h30m-9-7 9 7-9 7" fill="none" stroke="var(--ink)" stroke-width="3"/>
+    <text class="t" x="43" y="244" text-anchor="middle">varda</text>
+  </g>
+  <g class="p-walls">
+    <rect x="112" y="46" width="252" height="216" rx="10" fill="var(--glass-soft)" stroke="var(--glass)" stroke-width="6"/>
+    <text class="t" x="238" y="36" text-anchor="middle">vsh box</text>
+    <text class="t" x="238" y="248" text-anchor="middle">one project + toolchain</text>
+  </g>
+  <rect class="p-glass" x="123" y="57" width="230" height="194" rx="5" fill="none" stroke="var(--glass)" stroke-width="3"/>
+  <g>
+    <circle cx="174" cy="206" r="20" fill="var(--paper)" stroke="var(--glass)" stroke-width="5"/>
+    <circle cx="252" cy="206" r="20" fill="var(--paper)" stroke="var(--glass)" stroke-width="5"/>
+    <path d="M162 206V150q0-20 12-20t12 20v56z" fill="var(--hazard)" stroke="var(--ink)" stroke-width="3"/>
+    <path d="M240 206V150q0-20 12-20t12 20v56z" fill="var(--hazard)" stroke="var(--ink)" stroke-width="3"/>
+    <text class="t" x="213" y="112" text-anchor="middle">agent</text>
+  </g>
+  <g class="p-port">
+    <rect x="364" y="152" width="88" height="66" fill="var(--paper)" stroke="var(--ink)" stroke-width="4"/>
+    <path d="M364 152v66M452 152v66" stroke="var(--ink)" stroke-width="8"/>
+    <path d="M378 186h62m-9-7 9 7-9 7" fill="none" stroke="var(--ink)" stroke-width="3"/>
+    <text class="t" x="408" y="238" text-anchor="middle">broker</text>
+  </g>
+  <g class="p-stamp">
+    <circle cx="408" cy="82" r="13" fill="var(--ink)"/>
+    <rect x="403" y="90" width="10" height="26" fill="var(--ink)"/>
+    <rect x="384" y="114" width="48" height="12" fill="var(--hazard)" stroke="var(--ink)" stroke-width="3"/>
+    <path d="M408 132v10" stroke="var(--hazard)" stroke-width="4" stroke-dasharray="3 4"/>
+    <text class="t" x="408" y="64" text-anchor="middle">stamp</text>
+  </g>
+  <rect x="0" y="262" width="480" height="14" fill="var(--ink)"/>
+  <line x1="0" y1="269" x2="480" y2="269" stroke="var(--hazard)" stroke-width="6" stroke-dasharray="14 10"/>
+  <g class="p-log">
+    <rect x="196" y="280" width="88" height="18" fill="var(--paper)" stroke="var(--glass)" stroke-width="3"/>
+    <path d="M206 289h68" stroke="var(--glass)" stroke-width="2" stroke-dasharray="6 4"/>
+    <text class="t" x="330" y="294" text-anchor="middle">logbook</text>
+  </g>
+</svg>
+</template>
+
+<div class="deck">
+ <div class="view"><div class="frame"><div class="stage" id="stage">
+
+  <!-- 1 -->
+  <section class="slide" aria-label="Title">
+    <div class="head"><div class="kicker">Lightning talk &middot; <b>nillebco</b></div></div>
+    <div class="hero">
+      <div>
+        <h1>The<span>Glovebox</span></h1>
+        <p class="lead">How a freelancer lets AI agents do real work on customer projects without handing them the keys, and still knows what they did.</p>
+        <div class="stripline"><span>varda</span><span>vsh</span><span>docker &middot; msb &middot; windows</span><span>brokers</span><span>secret injector</span><span>omnisess</span></div>
+      </div>
+      <div data-gb="all"></div>
+    </div>
+  </section>
+
+  <!-- 2 -->
+  <section class="slide" aria-label="Why: AI is necessary">
+    <div class="head"><div class="kicker">Why &middot; <b>1 of 3</b></div><div class="mini" data-gb="all"></div></div>
+    <h2>Working without AI is no longer an option.</h2>
+    <div class="main cols3">
+      <div class="col"><span class="tag">speed</span><h3>The baseline moved</h3><p>Customers now expect in days what used to take weeks. The agent writes the first draft, runs the tests and opens the PR.</p></div>
+      <div class="col"><span class="tag">breadth</span><h3>One person, many stacks</h3><p>Terraform on Azure in the morning, a Rust CLI after lunch, a LumApps widget at night. Agents carry the context switches.</p></div>
+      <div class="col"><span class="tag">scale</span><h3>Work while I sleep</h3><p>Tasks queue up, run in parallel and wait for review. My job shifts from typing to deciding and checking.</p></div>
+    </div>
+  </section>
+
+  <!-- 3 -->
+  <section class="slide" aria-label="Why: the risks are real">
+    <div class="head"><div class="kicker">Why &middot; <b>2 of 3</b></div><div class="mini" data-gb="glass"></div></div>
+    <h2>The risks show up in the news every day, and they are real.</h2>
+    <div class="risk">
+      <div><span class="mono">prompt injection</span><p><b>Text is instructions.</b> A README, an issue or a web page can tell the agent to do something else.</p></div>
+      <div><span class="mono">secret leaks</span><p><b>One <code>env</code> away.</b> A token in the environment ends up in the model context, a transcript or a log.</p></div>
+      <div><span class="mono">destructive actions</span><p><b>Full permissions, full blast radius.</b> A wrong <code>rm</code>, a forced push, an apply on production.</p></div>
+      <div><span class="mono">cross-customer bleed</span><p><b>Shared history.</b> One agent home with every customer's sessions and credentials in reach.</p></div>
+    </div>
+    <p class="lead">An agent with every tool allowed is a junior with root on every customer at once. Asking it to be careful is not a control.</p>
+  </section>
+
+  <!-- 4 -->
+  <section class="slide" aria-label="Why: freelance">
+    <div class="head"><div class="kicker">Why &middot; <b>3 of 3</b></div><div class="mini" data-gb="all"></div></div>
+    <h2>A freelancer has to do both.</h2>
+    <div class="scale">
+      <div class="pan l"><span class="tag">to stay competitive</span><h3>Use AI. A lot.</h3>
+        <ul class="list tight"><li>Same rate, more output: that is the market now.</li><li>No team to delegate to. The agents are the team.</li></ul></div>
+      <div class="fulcrum" aria-hidden="true">&amp;</div>
+      <div class="pan r"><span class="tag">to stay trusted</span><h3>Know what it does.</h3>
+        <ul class="list tight"><li>My name is on every commit and every invoice.</li><li>Each customer's data and keys are mine to protect, alone.</li></ul></div>
+    </div>
+    <div class="main cols2">
+      <div class="col"><span class="tag">control</span><p><b style="color:var(--ink)">The glovebox:</b> boxes, brokers and a stamp limit what an agent can touch and do.</p></div>
+      <div class="col good"><span class="tag" style="color:var(--ok)">visibility</span><p><b style="color:var(--ink)">The logbook:</b> every session from every agent, indexed and searchable.</p></div>
+    </div>
+  </section>
+
+  <!-- 5 -->
+  <section class="slide" aria-label="The idea">
+    <div class="head"><div class="kicker">The idea &middot; <b>whole box</b></div><div class="mini" data-gb="all"></div></div>
+    <h2>Hands inside the box. Keys outside.</h2>
+    <p class="lead">I run agents with every tool allowed. That only makes sense behind glass, so each task is handled like material you would not touch bare-handed.</p>
+    <div class="main cols3">
+      <div class="col"><span class="tag">box + glass</span><h3>What is inside stays inside</h3><p>The agent sees one project and a toolchain. Files and network are fenced.</p></div>
+      <div class="col warn"><span class="tag">ports</span><h3>What crosses goes through a port</h3><p>Applying infrastructure, reading tickets and pushing to git happen on the host, behind a gate.</p></div>
+      <div class="col bad"><span class="tag">stamp</span><h3>The master key never goes in</h3><p>Credentials are added to requests outside the glass, for one destination only.</p></div>
+    </div>
+  </section>
+
+  <!-- 6 -->
+  <section class="slide" aria-label="varda">
+    <div class="head"><div class="kicker">The bench &middot; <b>varda</b></div><div class="mini" data-gb="order"></div></div>
+    <h2>A work order goes in. A recap comes out.</h2>
+    <div class="main cols2">
+      <pre class="term"><span class="dim">$</span> varda task add
+<span class="dim">  # a markdown file: what to do, where</span>
+<span class="dim">$</span> varda task run task.md
+
+ready <span class="dim">&rarr;</span> running
+      <span class="dim">&rarr;</span> pending | needs_user | failed
+
+<span class="good">recap.md</span>
+  ## Files touched
+  /abs/path/one.py</pre>
+      <ul class="list">
+        <li><b>One CLI, many agents.</b> Routes a task by path glob to Claude Code, Codex, Copilot or OpenCode.</li>
+        <li><b>A recap is mandatory.</b> The agent lists the files it touched, with absolute paths.</li>
+        <li><b>Everything is versioned.</b> Tasks, recaps and run logs live in a git repo at <code>~/.varda</code>.</li>
+        <li><b>The route picks the glass.</b> Local, docker, microsandbox or a Windows process container.</li>
+        <li><b>Blocked? It tells me.</b> A <code>needs_user</code> agent pings me on Telegram.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- 7 -->
+  <section class="slide" aria-label="vsh">
+    <div class="head"><div class="kicker">The box &middot; <b>vsh</b></div><div class="mini" data-gb="walls"></div></div>
+    <h2>One box per customer.</h2>
+    <div class="main cols2">
+      <ul class="list">
+        <li><b>One recipe, one fork per customer.</b> A wrapper starts a session from an image with the toolchain preinstalled.</li>
+        <li><b>Only the project is mounted.</b> Extra folders arrive read-only. Credential folders are refused outright.</li>
+        <li><b>Own keys, own scope.</b> Keys come from the customer's own vault and never cross to another box.</li>
+        <li><b>Parallel workers don't collide.</b> Each orchestrated worker gets its own checkout; a second agent reviews before merge.</li>
+      </ul>
+      <div>
+        <div class="lockers">
+          <div class="locker"><span>customer A</span><i style="--w:70%"></i><span>vault A</span></div>
+          <div class="locker"><span>customer B</span><i style="--w:45%"></i><span>vault B</span></div>
+          <div class="locker"><span>customer C</span><i style="--w:85%"></i><span>vault C</span></div>
+        </div>
+        <p class="stampnote">Same image. Separate boxes, mounts and keys.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 8 -->
+  <section class="slide" aria-label="The glass">
+    <div class="head"><div class="kicker">The glass &middot; <b>three primitives</b></div><div class="mini" data-gb="glass"></div></div>
+    <h2>Three kinds of glass.</h2>
+    <div class="main cols3">
+      <div class="col"><span class="tag">docker</span><h3>A container</h3><p>Fast and familiar. Runs inside a Colima VM and reaches the network only through an allow-list proxy sidecar.</p></div>
+      <div class="col warn"><span class="tag">microsandbox</span><h3>A micro-VM</h3><p>Its own kernel. Egress rules are enforced by msb itself, per host.</p></div>
+      <div class="col good"><span class="tag" style="color:var(--ok)">windows &middot; tested live</span><h3>A process container</h3><p>No admin rights, no Hyper-V, no WSL: works on a managed corporate laptop. Files and network fenced; keystrokes and clipboard can't reach other windows.</p></div>
+    </div>
+    <div class="stripline"><span>no docker socket</span><span>no ~/.varda</span><span>no varda binary inside</span><span>no --privileged</span><span>extra mounts read-only</span></div>
+    <p class="lead" style="font-size:.88em">Windows caveat: screen capture still sees the desktop, and it needs a recent Windows build. <code>docs/isolation.md</code> marks every claim tested, implied by the code, or unverified.</p>
+  </section>
+
+  <!-- 9 -->
+  <section class="slide" aria-label="Brokers">
+    <div class="head"><div class="kicker">The ports &middot; <b>brokers</b></div><div class="mini" data-gb="port"></div></div>
+    <h2>The agent asks. The host decides.</h2>
+    <div class="flow">
+      <div class="node glassy"><span class="tag">inside the box</span><p>Agent calls a tool over MCP</p><span class="mono">apply(plan_id)</span></div>
+      <div class="arr" aria-hidden="true"></div>
+      <div class="node haz"><span class="tag">on the host</span><p>Broker checks policy, holds the real credential</p><span class="mono">gate &middot; log &middot; revoke</span></div>
+      <div class="arr" aria-hidden="true"></div>
+      <div class="node"><span class="tag">the real thing</span><p>Terraform Cloud, ticketing, GitHub, cloud APIs</p></div>
+    </div>
+    <div class="main cols2">
+      <ul class="list">
+        <li><b>Plans are free, applies are gated.</b> The agent never holds the Terraform Cloud token.</li>
+        <li><b>Push without a push token.</b> A per-session git broker opens the PR from the host.</li>
+        <li><b>Spawn without a docker socket.</b> An orchestrator asks varda's broker for workers, within caps.</li>
+      </ul>
+      <p class="lead" style="font-size:.95em;color:var(--ink)">A sandbox limits what the agent can touch. A broker limits what it can do. They cover different blast radii, so I use both.</p>
+    </div>
+  </section>
+
+  <!-- 10 -->
+  <section class="slide" aria-label="The leak">
+    <div class="head"><div class="kicker">The glass had a leak &middot; <b>mostly sealed now</b></div><div class="mini" data-gb="glass"></div></div>
+    <h2>Even a sealed box held some keys.</h2>
+    <div class="main cols2">
+      <div>
+        <pre class="term"><span class="dim">$</span> env | grep -E 'TOKEN|KEY|PASSWORD'
+<span class="bad">PROTON_PASS_PERSONAL_ACCESS_TOKEN=pst_&bull;&bull;&bull;&bull;&bull;&bull;</span>
+<span class="bad">CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-&bull;&bull;&bull;&bull;&bull;&bull;</span>
+<span class="bad">UV_INDEX_FEED_PASSWORD=&bull;&bull;&bull;&bull;&bull;&bull;</span></pre>
+        <p class="stampnote">Before. Illustration, real values masked. Now the Claude line reads <code>sk-ant-oat01-&lt;placeholder&gt;</code>.</p>
+      </div>
+      <ul class="list">
+        <li><b>The LLM login: gone from every box.</b> A placeholder in the env; the stamp adds the real token on the API host only. Even the orchestrator and its workers.</li>
+        <li><b>The vault-wide token: gone from my own box.</b> Personal and one customer box still carry theirs, until vault reads go through a broker.</li>
+        <li><b>The package-feed password</b> is still there: next in line for the stamp.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- 11 -->
+  <section class="slide s-stamp" id="s-stamp" data-on="1" aria-label="The stamp">
+    <div class="head"><div class="kicker">The stamp &middot; <b>shipped, live on a customer box</b></div><div class="mini" data-gb="stamp"></div></div>
+    <h2>Put the key on the request, outside the glass.</h2>
+    <div class="flow">
+      <div class="node glassy"><span class="tag">box</span><p>Sends the request with a placeholder</p><span class="mono">x-api-key: vplaceholder_&hellip;</span></div>
+      <div class="arr" aria-hidden="true"></div>
+      <div class="node haz"><span class="tag">injector &middot; host</span><p>Swaps the placeholder for the real key, for this one host</p><span class="mono stampbadge">placeholder &rarr; key</span></div>
+      <div class="arr" aria-hidden="true"></div>
+      <div class="node"><span class="tag">upstream API</span><p>Sees a normal authenticated call</p></div>
+    </div>
+    <div class="seg" role="group" aria-label="Show the box environment">
+      <button type="button" id="b-with" aria-pressed="true">With the stamp</button>
+      <button type="button" id="b-without" aria-pressed="false">Without</button>
+    </div>
+    <pre class="term" id="t-with"><span class="dim">$</span> env | grep -E 'KEY|TOKEN|PASS'
+<span class="good">ACME_API_KEY=vplaceholder_7k2q9x</span>
+<span class="dim"># a placeholder. no fnox, no pass-cli, no Proton session</span></pre>
+    <pre class="term" id="t-without" hidden><span class="dim">$</span> env | grep -E 'KEY|TOKEN|PASS'
+<span class="bad">ACME_API_KEY=sk_&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</span>
+<span class="dim"># one prompt injection away from leaving</span></pre>
+  </section>
+
+  <!-- 12 -->
+  <section class="slide" aria-label="Stamp rules">
+    <div class="head"><div class="kicker">The stamp &middot; <b>how a task uses it</b></div><div class="mini" data-gb="stamp"></div></div>
+    <h2>A task picks its keys. The stamp fits one door.</h2>
+    <div class="main cols2">
+      <pre class="term"><span class="dim"># trusted central config, once</span>
+[sandboxes.box.secrets.ACME]
+fnox   = "ACME_API_KEY"
+hosts  = ["api.example.com"]
+header = "x-api-key"
+mode   = "mitm"   <span class="dim"># or "reverse"</span>
+
+<span class="dim"># per task</span>
+<span class="dim">$</span> varda task add fix-etl.md <span class="good">--secret ACME</span></pre>
+      <ul class="list">
+        <li><b>Resolved on the host</b> when first used, cached for the task, wiped at the end.</li>
+        <li><b>Bound to a host.</b> A placeholder sent anywhere else gets a 403.</li>
+        <li><b>No bypass.</b> The secret's hosts leave the box's direct egress.</li>
+        <li><b>Repo config can only narrow.</b> It can never add a secret.</li>
+        <li><b>Audited without values.</b> Each line logs the secret name, host and status.</li>
+      </ul>
+    </div>
+    <p class="lead" style="font-size:.88em"><b>reverse:</b> the box gets a base URL. <b>mitm:</b> the box gets a placeholder and a per-task CA, and only hosts with a secret are opened. Every other connection stays a blind tunnel.</p>
+  </section>
+
+  <!-- 13 -->
+  <section class="slide" aria-label="omnisess">
+    <div class="head"><div class="kicker">The logbook &middot; <b>omnisess</b></div><div class="mini" data-gb="log"></div></div>
+    <h2>One logbook for every agent.</h2>
+    <div class="stats">
+      <div class="stat"><b>1,588</b><span>sessions indexed</span></div>
+      <div class="stat"><b>81k</b><span>tool calls</span></div>
+      <div class="stat"><b>5</b><span>agents</span></div>
+      <div class="stat"><b>15 min</b><span>index refresh</span></div>
+    </div>
+    <div class="main cols2">
+      <pre class="term"><span class="dim">$</span> omnisess sql "select tool, count(*),
+    sum(tool_call_count) from sessions
+    group by tool"
+<span class="good">copilot   1100  56422</span>
+<span class="good">claude     369  15431</span>
+<span class="good">opencode    85   7036</span>
+<span class="dim">$</span> omnisess digest --date 2026-12-12</pre>
+      <ul class="list">
+        <li><b>Scrapes each agent's own store</b> (JSONL, SQLite) into one index.</li>
+        <li><b>Raw logs, not summaries.</b> Full-text search and SQL over every message and tool call.</li>
+        <li><b>Audit:</b> what ran, what failed, where.</li>
+        <li><b>Time tracking:</b> a daily digest per customer feeds my timesheets.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- 14 -->
+  <section class="slide" aria-label="Status">
+    <div class="head"><div class="kicker">Where it stands &middot; <b>honestly</b></div><div class="mini" data-gb="all"></div></div>
+    <h2>What runs, what is next, what is open.</h2>
+    <div class="main cols3">
+      <div class="col good"><span class="tag" style="color:var(--ok)">running</span>
+        <ul class="list tight"><li>varda tasks, recaps, brokers</li><li>docker, msb and <b>Windows, tested live</b></li><li><b>The injector</b> on all three: customer keys and every box's LLM login</li><li>omnisess over five agents</li></ul></div>
+      <div class="col warn"><span class="tag" style="color:var(--muted)">next</span>
+        <ul class="list tight"><li><code>pass-cli</code> shim: each vault read asks a host broker, allow-listed and notified</li><li>Then: no vault-wide token in any box</li><li>Package-feed password through the stamp</li></ul></div>
+      <div class="col bad"><span class="tag" style="color:var(--danger)">open</span>
+        <ul class="list tight"><li>Native Linux docker untested</li><li>HTTP/2, WebSocket, gRPC</li><li>SSH keys, DB passwords</li></ul></div>
+    </div>
+    <p class="lead" style="font-size:.84em">The injector shipped as fourteen changes in a day, each written by an agent in its own clone and reviewed by another.</p>
+  </section>
+
+  <!-- 15 -->
+  <section class="slide" aria-label="Closing">
+    <div class="head"><div class="kicker">Take it with you &middot; <b>six parts</b></div></div>
+    <div class="hero">
+      <div>
+        <h1 class="big-close">Hands inside.<br><span>Keys outside.</span></h1>
+        <div class="map">
+          <div><b>bench</b><span>varda: work orders in, recaps out</span></div>
+          <div><b>box</b><span>vsh: one per customer, one project</span></div>
+          <div><b>glass</b><span>docker, microsandbox or Windows</span></div>
+          <div><b>ports</b><span>brokers: the agent asks, the host decides</span></div>
+          <div><b>stamp</b><span>injector: the key joins the request outside</span></div>
+          <div><b>logbook</b><span>omnisess: I can see what every agent did</span></div>
+        </div>
+      </div>
+      <div>
+        <div data-gb="all"></div>
+        <p class="stampnote">github.com/nillebco/varda &middot; github.com/psacc/omnisess</p>
+      </div>
+    </div>
+  </section>
+
+ </div></div></div>
+
+ <nav class="nav" aria-label="Slides">
+   <button type="button" id="prev" aria-label="Previous slide">&larr; Prev</button>
+   <div class="dots" id="dots"></div>
+   <span class="count" id="count"></span>
+   <button type="button" id="next" aria-label="Next slide">Next &rarr;</button>
+   <button type="button" id="full" aria-label="Toggle fullscreen">Fullscreen</button>
+ </nav>
+</div>
+
+<script>
+(function(){
+  var tpl=document.getElementById('gb-tpl');
+  document.querySelectorAll('[data-gb]').forEach(function(h){
+    var svg=tpl.content.firstElementChild.cloneNode(true);
+    svg.setAttribute('data-hl',h.getAttribute('data-gb'));
+    h.appendChild(svg);
+  });
+
+  var stage=document.getElementById('stage'), frame=stage.parentNode, view=frame.parentNode;
+  var slides=[].slice.call(stage.querySelectorAll('.slide'));
+  var dots=document.getElementById('dots'), count=document.getElementById('count');
+  var mq=window.matchMedia('(max-width:760px)');
+  var cur=0;
+
+  slides.forEach(function(s,i){
+    var b=document.createElement('button');
+    b.type='button'; b.setAttribute('aria-label','Go to slide '+(i+1));
+    b.addEventListener('click',function(){go(i)});
+    dots.appendChild(b);
+  });
+
+  function fit(){
+    if(mq.matches){frame.style.width='';frame.style.height='';stage.style.transform='';return}
+    var r=view.getBoundingClientRect();
+    var s=Math.min(r.width/1280,r.height/720);
+    frame.style.width=(1280*s)+'px'; frame.style.height=(720*s)+'px';
+    stage.style.transform='scale('+s+')';
+  }
+
+  function go(n){
+    cur=Math.max(0,Math.min(slides.length-1,n));
+    slides.forEach(function(s,i){s.classList.toggle('on',i===cur)});
+    [].forEach.call(dots.children,function(d,i){
+      if(i===cur) d.setAttribute('aria-current','true'); else d.removeAttribute('aria-current');
+    });
+    count.textContent=(cur+1)+' / '+slides.length;
+    try{history.replaceState(null,'','#s'+(cur+1))}catch(e){}
+  }
+
+  function fromHash(){
+    var m=/^#s(\d+)$/.exec(location.hash||'');
+    go(m?parseInt(m[1],10)-1:0);
+  }
+
+  document.getElementById('prev').addEventListener('click',function(){go(cur-1)});
+  document.getElementById('next').addEventListener('click',function(){go(cur+1)});
+  document.getElementById('full').addEventListener('click',function(){
+    try{
+      if(document.fullscreenElement) document.exitFullscreen();
+      else document.documentElement.requestFullscreen().catch(function(){});
+    }catch(e){}
+  });
+  stage.addEventListener('click',function(e){
+    if(mq.matches||e.target.closest('a,button,pre')) return;
+    go(cur+1);
+  });
+  document.addEventListener('keydown',function(e){
+    var onBtn=e.target&&e.target.closest&&e.target.closest('button');
+    var k=e.key;
+    if(k==='ArrowRight'||k==='PageDown'||(k===' '&&!onBtn)){e.preventDefault();go(cur+1)}
+    else if(k==='ArrowLeft'||k==='PageUp'){e.preventDefault();go(cur-1)}
+    else if(k==='Home'){go(0)} else if(k==='End'){go(slides.length-1)}
+    else if(k==='f'||k==='F'){document.getElementById('full').click()}
+  });
+
+  var ss=document.getElementById('s-stamp'), bW=document.getElementById('b-with'), bN=document.getElementById('b-without');
+  var tW=document.getElementById('t-with'), tN=document.getElementById('t-without');
+  function stamp(on){
+    ss.setAttribute('data-on',on?'1':'0');
+    bW.setAttribute('aria-pressed',on?'true':'false'); bN.setAttribute('aria-pressed',on?'false':'true');
+    tW.hidden=!on; tN.hidden=on;
+  }
+  bW.addEventListener('click',function(){stamp(true)});
+  bN.addEventListener('click',function(){stamp(false)});
+
+  window.addEventListener('resize',fit);
+  window.addEventListener('hashchange',fromHash);
+  if(mq.addEventListener) mq.addEventListener('change',fit);
+  fit(); fromHash();
+})();
+</script>
+</body></html>
