@@ -66,6 +66,11 @@ worktree copy does not exist.
 - Either commit your work yourself or leave it unstaged in the working tree,
   and list every changed file (one path per line) under a `## Files touched`
   heading in your recap. Varda stages and commits exactly those paths.
+- Committing is local and harmless: the only way to a remote is gcp-broker's
+  `git_push`, which refuses protected branches. So a brief should NOT forbid
+  `git commit`. The local `claude` agent runs `acceptEdits` with `git add`/`commit`
+  and the build/test gate commands allow-listed; `rebase`, `merge` and `push` still
+  need a prompt, which a headless run cannot answer, so they stay refused.
 
 ## File ownership & disjoint footprints
 
@@ -112,6 +117,22 @@ worktree copy does not exist.
   and re-runs the gate.
 - A resident role performs the post-merge check: it verifies the integrated
   tree still builds and passes tests before the mother branch advances.
+
+## Host-session orchestrator
+
+The operator may drive the loop from an interactive agent session on the HOST instead of
+`varda orchestrate`. It follows the same loop (prioritize → author → cross-review by a
+DIFFERENT agent → fix → gate → integrate) with the `varda` CLI in place of the broker tools
+(`varda task add … --ready`, `varda task run <id> --background`, `varda task show`,
+`varda task set-status <status> <id>`). The box-only limits below (G1–G3, "must not build",
+"no `varda` CLI") do not apply to it:
+
+- It runs the gates itself on the host, including builds a Linux worker box cannot do
+  (Xcode/macOS apps).
+- It may commit, and push a feature branch / open a PR. Merging into `main` stays the
+  human's, and `review → done` is the human's gate.
+- G4 and G5 still apply: decide from the diff plus an independent verdict, and call out
+  dependency-manifest changes.
 
 ## Resident orchestrator contract
 
@@ -383,25 +404,14 @@ state during diff review before any host-side push.
 - Task DEFINITIONS reference secret NAMES only (per M11) — never resolved secret
   values. Never commit secrets or runtime state into the repo.
 
-### Sandboxed reviewer briefs: git is NOT available in a worker box
+### Git in a worker box (task #665)
 
-A spawned worker runs on a git worktree whose `.git` is a FILE containing
-`gitdir: <mother>/.git/worktrees/<slug>`. The mother repo's `.git` is never mounted into
-the box, so that pointer resolves to nothing and git is non-functional inside: no
-`status`, `diff`, `log`, `rev-parse`, or `apply`. (Tracked as task #665.)
-
-When writing a review brief, therefore:
-
-- Embed the patch in the brief (`subtask_diff` gives you the diff host-side).
-- Instruct the reviewer to apply it with `patch -p1 < /tmp/<id>.patch`, NEVER `git apply`.
-  `patch` needs no repository.
-- Do not use `git log` / `git apply --check` as pre-flight guards; they cannot run.
-- Say plainly in the brief that git is unavailable in the box, so the reviewer does not
-  burn its budget retrying. `cargo check` / `cargo test` work fine without git, so build +
-  test verification is still fully available.
-
-This cost two review cycles on #653: one reviewer failed loudly in 35s, the next burned its
-entire 1800s budget silently without ever applying the patch or compiling anything.
+A spawned worker runs on a git worktree whose `.git` is a FILE pointing at
+`<mother>/.git/worktrees/<slug>`. Before #665 that pointer resolved to nothing in the box
+and reviewers burned whole budgets retrying git (#653). Since #665 a launch fails loudly
+when the worktree's git metadata is not reachable, so a worker that started has working
+git (re-checked 2026-12-13: `git status` in a `worker` box). Review briefs may use
+`git diff`/`git log`; `subtask_diff` is still the quickest way to embed the patch.
 
 ## Driving a work session on this repo (operator recipe)
 
@@ -485,7 +495,7 @@ yet.
 ### Write briefs that name the trap
 
 The briefs that worked said plainly: you get ONE turn with no continuation; run verification
-in the FOREGROUND; git is unavailable in your box; you are inside the bug you are fixing so
+in the FOREGROUND; you are inside the bug you are fixing so
 cargo will fail for you too and that is the symptom, not your mistake. Each of those
 sentences exists because its absence cost a run.
 
@@ -513,11 +523,13 @@ exposed as `varda task doctor <id>`.
 mechanism level. Both were closed with the evidence recorded, in favour of detection and
 mitigation. That is a better outcome than a speculative fix.
 
-### Record in the SAME turn, in BOTH places
+### Record in the SAME turn
 
-`.varda/tasks/<id>.md` and `~/.varda/operations/.../<slug>.md` do NOT auto-sync, and the
-runner reads the home copy. An intention announced and not executed is worse than one never
-stated: it reads as done, so nobody redoes it.
+Edit the DEFINITION (`.varda/tasks/<id>.md`): the body is read live (#710) and the
+definition-owned fields are re-synced onto the operations record at every dispatch (#1024).
+Status lives only in `~/.varda/operations/`, and `requires_user` is still operations-owned
+(see "Task definitions vs. runtime state"). An intention announced and not executed is worse
+than one never stated: it reads as done, so nobody redoes it.
 
 ### The supervision loop — two wake signals, because silence is the failure mode
 
