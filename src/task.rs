@@ -4045,7 +4045,7 @@ requires_user: false
             .join(format!("varda-mother-project-list-{}", std::process::id()));
         let operations_dir = root.join("operations");
         let mother = root.join("mother-repo");
-        let worker_checkout = root.join(".varda/worktrees/wip-task-661-dad41c7c");
+        let worker_checkout = root.join(".local/state/varda/worktrees/wip-task-661-dad41c7c");
         fs::create_dir_all(&mother).expect("mother project dir should be created");
         fs::create_dir_all(&worker_checkout).expect("worker checkout dir should be created");
         // Canonicalize the fixture paths before they are written into the state file.

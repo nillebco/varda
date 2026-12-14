@@ -536,6 +536,15 @@ pub struct Defaults {
     pub git_user_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_user_email: Option<String>,
+    /// Host directory under which each spawned worker's isolated checkout
+    /// (`wip-<slug>/`) is created. Supports `~` and `${env:NAME}`; must be
+    /// absolute. Unset ⇒ [`default_worktree_root`]
+    /// (`$XDG_STATE_HOME/varda/worktrees`, else `~/.local/state/varda/worktrees`).
+    /// Refused at load when it overlaps the control plane (`~/.varda`,
+    /// `$VARDA_HOME`) or a credential store: the checkout is mounted rw into
+    /// the worker's sandbox, and the mount denylist would refuse it anyway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<String>,
 }
 
 /// serde `skip_serializing_if` helper: omit `false` booleans so the default
@@ -2805,6 +2814,71 @@ pub fn control_plane_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Default root for spawned workers' isolated checkouts:
+/// `$XDG_STATE_HOME/varda/worktrees` (when set to an absolute path), else
+/// `$HOME/.local/state/varda/worktrees`. Deliberately OUTSIDE the Varda control
+/// plane: the checkout is mounted rw into the worker's sandbox, and the mount
+/// denylist refuses any source under `~/.varda` / `$VARDA_HOME`.
+pub fn default_worktree_root() -> Result<PathBuf> {
+    default_worktree_root_with(
+        std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+}
+
+/// [`default_worktree_root`] over explicit env values (pure for tests).
+fn default_worktree_root_with(
+    xdg_state_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf> {
+    // The XDG spec says a relative value is invalid and must be ignored.
+    let state = match xdg_state_home.filter(|p| p.is_absolute()) {
+        Some(state) => state,
+        None => home
+            .context("HOME is not set; cannot derive the default worker worktree root")?
+            .join(".local")
+            .join("state"),
+    };
+    Ok(state.join("varda").join("worktrees"))
+}
+
+/// Resolve the effective worker worktree root from `defaults.worktree_root`
+/// (expanded) or [`default_worktree_root`], then validate it with
+/// [`validate_worktree_root`].
+pub fn worktree_root(config: &Config) -> Result<PathBuf> {
+    let root = match config.defaults.worktree_root.as_deref() {
+        Some(raw) => PathBuf::from(
+            expand_env_and_home(raw)
+                .with_context(|| format!("invalid defaults.worktree_root '{raw}'"))?,
+        ),
+        None => default_worktree_root()?,
+    };
+    validate_worktree_root(&root)?;
+    Ok(root)
+}
+
+/// Refuse a worker worktree root that is relative, or that overlaps the Varda
+/// control plane or a credential store (inside it, or a folder above it).
+/// Reuses the sandbox mount denylist so the two can never drift: a root that
+/// passes here yields checkouts the sandbox will agree to mount.
+pub fn validate_worktree_root(root: &Path) -> Result<()> {
+    if !root.is_absolute() {
+        bail!(
+            "defaults.worktree_root '{}' must be an absolute path",
+            root.display()
+        );
+    }
+    crate::sandbox::check_credential_denylist(root).with_context(|| {
+        format!(
+            "refusing worker worktree root '{}': worker checkouts are mounted rw into their \
+             sandbox, so the root must live outside the varda control plane and every \
+             credential store (set defaults.worktree_root elsewhere, or unset it for the \
+             default $XDG_STATE_HOME/varda/worktrees)",
+            root.display()
+        )
+    })
+}
+
 /// The workspace `varda orchestrate` falls back to outside an orchestrated
 /// repo: `<varda_home>-orchestrate/workspace` (by default
 /// `~/.varda-orchestrate/workspace`). A SIBLING of the Varda home, never inside
@@ -4134,6 +4208,9 @@ fn parse_central_config(path: &Path) -> Result<Config> {
     validate_include_pin_formats(&config)?;
     validate_trackers(&config.trackers)?;
     validate_config_secrets(&mut config)?;
+    if config.defaults.worktree_root.is_some() {
+        worktree_root(&config)?;
+    }
 
     Ok(config)
 }
@@ -9194,5 +9271,95 @@ agents = ["frag_agent"]
         let err = config.resolve_sandbox_for(&proj, &root, None).unwrap_err();
         assert!(format!("{err:#}").contains("declares a tracker"), "{err:#}");
         fs::remove_dir_all(&root).ok();
+    }
+}
+
+#[cfg(test)]
+mod worktree_root_tests {
+    use super::*;
+
+    fn home() -> PathBuf {
+        PathBuf::from(std::env::var("HOME").expect("HOME is set for tests"))
+    }
+
+    #[test]
+    fn default_worktree_root_prefers_absolute_xdg_state_home() {
+        let home = PathBuf::from("/home/someone");
+        assert_eq!(
+            default_worktree_root_with(Some("/xdg/state".into()), Some(home.clone())).unwrap(),
+            PathBuf::from("/xdg/state/varda/worktrees")
+        );
+        // A relative XDG_STATE_HOME is invalid per the spec and ignored.
+        assert_eq!(
+            default_worktree_root_with(Some("relative/state".into()), Some(home.clone())).unwrap(),
+            home.join(".local/state/varda/worktrees")
+        );
+        assert_eq!(
+            default_worktree_root_with(None, Some(home.clone())).unwrap(),
+            home.join(".local/state/varda/worktrees")
+        );
+        assert!(default_worktree_root_with(None, None).is_err());
+    }
+
+    #[test]
+    fn default_worktree_root_passes_the_mount_denylist() {
+        // #1757: worker checkouts are mounted rw; the default root must never
+        // resolve into the control plane.
+        let root = default_worktree_root().expect("default root resolves");
+        crate::sandbox::check_control_plane_denylist(&root)
+            .expect("the default worktree root passes the control-plane denylist");
+        validate_worktree_root(&root).expect("the default worktree root validates");
+    }
+
+    #[test]
+    fn worktree_root_override_inside_control_plane_or_credential_store_is_refused() {
+        let home = home();
+        for bad in [
+            home.join(".varda/worktrees"),
+            home.join(".varda"),
+            home.join(".ssh/worktrees"),
+            home.clone(),
+            PathBuf::from("/"),
+        ] {
+            assert!(
+                validate_worktree_root(&bad).is_err(),
+                "{} must be refused as a worktree root",
+                bad.display()
+            );
+        }
+        assert!(validate_worktree_root(Path::new("relative/worktrees")).is_err());
+        let ok = std::env::temp_dir().join("varda-worktree-root-ok");
+        validate_worktree_root(&ok).expect("a temp dir outside the plane is accepted");
+    }
+
+    #[test]
+    fn config_load_rejects_a_worktree_root_inside_dot_varda() {
+        let dir =
+            std::env::temp_dir().join(format!("varda-worktree-root-load-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let base = "[defaults]\ntimeout_seconds = 600\noperations_dir = \"operations\"\n";
+
+        fs::write(
+            &path,
+            format!("{base}worktree_root = \"~/.varda/worktrees\"\n"),
+        )
+        .unwrap();
+        let error = load_config(&path).expect_err("a root inside ~/.varda must fail load");
+        assert!(
+            format!("{error:#}").contains("worker worktree root"),
+            "unexpected error: {error:#}"
+        );
+
+        let ok = dir.join("wt");
+        fs::write(
+            &path,
+            format!("{base}worktree_root = \"{}\"\n", ok.display()),
+        )
+        .unwrap();
+        let config = load_config(&path).expect("a root outside the plane loads");
+        assert_eq!(worktree_root(&config).unwrap(), ok);
+
+        let _ = fs::remove_dir_all(dir);
     }
 }
