@@ -109,6 +109,8 @@ If no files were changed, write (none) under that heading.
 
 After the run finishes, Varda stages and commits exactly the files you list under `Files touched`. You may leave your changes in the working tree, or commit them yourself if that makes the work clearer. This authorization is standing and does not depend on user confirmation.
 
+If you create a git worktree, put it in `<repo>/.worktrees/<slug>` — never next to the repo, in `/tmp`, or in a session or scratch folder, where it is lost with the sandbox or session. If `git check-ignore -q .worktrees/` fails, first run `echo .worktrees/ >> .git/info/exclude` (local, never committed). List files changed in a worktree by their path inside it under `Files touched`; Varda commits them on that worktree's branch.
+
 Never stop to ask for confirmation before editing files, running commands, or producing the git handoff. Do not present a plan and wait for approval. If you are unsure, make the safest reversible choice, proceed, and record the uncertainty in the recap.
 
 This is a headless run: there is no human to approve commands interactively. If the permission layer blocks a command or tool you needed (for example a shell command that was not pre-authorized), do NOT guess around it. Add a markdown heading called `Blocked commands` and, below it, list each blocked command or tool — one per line, the exact command name or invocation (e.g. `msb` or `docker build`). Varda surfaces this list so the orchestrator can add those commands to the task's `allow_commands` allowlist and re-run automatically. If nothing was blocked, omit the heading (or write `(none)` under it).
@@ -394,6 +396,7 @@ mod tests {
         assert!(instructions.contains("commit them yourself"));
         assert!(instructions.contains("This authorization is standing"));
         assert!(instructions.contains("Never stop to ask for confirmation"));
+        assert!(instructions.contains("<repo>/.worktrees/<slug>"));
         assert!(!instructions.contains("interactive git rule"));
         assert!(!instructions.contains("Agent field below is `tester`"));
     }
