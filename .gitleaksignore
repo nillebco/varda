@@ -1,0 +1,16 @@
+# Test fixtures (fake credentials) in redaction and credential-proxy tests.
+# git-history fingerprints (stable):
+7de0616bab4c1c15c6ee87640398c82866c59cd2:src/sandbox/credential_proxy/tests.rs:generic-api-key:397
+f52b0e09438cba99590be3a0cf752e4a41a2334a:src/redact.rs:jwt:495
+f52b0e09438cba99590be3a0cf752e4a41a2334a:src/redact.rs:private-key:471
+f52b0e09438cba99590be3a0cf752e4a41a2334a:src/redact.rs:private-key:483
+d792bde56aba4f0492ea2f71ee309ff6b773886a:src/redact.rs:curl-auth-header:305
+d792bde56aba4f0492ea2f71ee309ff6b773886a:src/redact.rs:aws-access-token:275
+# working-tree fingerprints (gitleaks dir; line-based, refresh if the tests move):
+src/redact.rs:private-key:557
+src/redact.rs:private-key:592
+src/redact.rs:private-key:604
+src/redact.rs:jwt:721
+src/redact.rs:aws-access-token:514
+src/redact.rs:curl-auth-header:544
+src/sandbox/credential_proxy/tests.rs:generic-api-key:443
