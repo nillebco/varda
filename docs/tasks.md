@@ -168,7 +168,8 @@ varda task add --reuse --exec --interactive --egress new.example.com "dev-shell"
 
 Only an invocation with an explicit `--egress` override skips the captured-session
 confirmation; plain `--reuse --exec` retains the confirmation prompt. If the task
-was waiting for user input, Varda still offers to open the editor before resuming.
+was waiting for user input, a non-interactive resume still offers to open the editor first; an `--interactive`
+one goes straight to the session, where you answer the agent directly.
 
 On Docker and microsandbox, the relaunched sandbox does not retain the previous
 sandbox's HOME or filesystem state. Here, “resume” means re-invoking the captured
