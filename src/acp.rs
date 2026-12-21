@@ -1338,9 +1338,12 @@ impl AcpSubprocessClient {
 }
 
 /// Fill a `resume_command_template` with the agent's session id and the
-/// project path, both shell-single-quoted.
+/// project path, both shell-single-quoted. `{varda_project}`/`{varda_home}` stay
+/// placeholders: `resume_args_for_command` expands them at replay, so a stored
+/// command does not pin the source dir of the varda build that captured it (a
+/// rebuild elsewhere left a stale `--add-dir` the sandbox drop pass missed).
 pub(crate) fn expand_resume_template(template: &str, session_id: &str, project: &str) -> String {
-    expand_varda_project(template)
+    template
         .replace(
             "{external_session_id}",
             &crate::capability::shell_single_quote(session_id),
@@ -1914,7 +1917,14 @@ fn drop_unreachable_varda_add_dirs(
     spec: &mut CommandSpec,
     mount_targets: &[PathBuf],
 ) -> Vec<String> {
-    let candidates = [env!("CARGO_MANIFEST_DIR").to_owned(), default_varda_home()];
+    let mut candidates = vec![env!("CARGO_MANIFEST_DIR").to_owned(), default_varda_home()];
+    // Resume commands captured before placeholders were kept carry the source dir
+    // of whichever varda build recorded them (e.g. a worktree build); drop those too.
+    for path in stale_varda_checkout_add_dirs(spec) {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
     let mut dropped = Vec::new();
 
     for path in candidates {
@@ -1968,6 +1978,42 @@ fn drop_unreachable_varda_add_dirs(
     }
 
     dropped
+}
+
+/// `--add-dir` values in `spec` (argv pairs or shell-embedded) that are a varda
+/// source checkout on the host: a directory whose `Cargo.toml` declares the
+/// `varda` package.
+fn stale_varda_checkout_add_dirs(spec: &CommandSpec) -> Vec<String> {
+    let mut values = Vec::new();
+    for pair in spec.args.windows(2) {
+        if pair[0] == "--add-dir" {
+            values.push(pair[1].clone());
+        }
+    }
+    for arg in &spec.args {
+        let mut words = arg.split_whitespace();
+        while let Some(word) = words.next() {
+            if word == "--add-dir"
+                && let Some(value) = words.next()
+            {
+                values.push(value.to_owned());
+            }
+        }
+    }
+    values.retain(|value| is_varda_checkout(Path::new(value)));
+    values.sort();
+    values.dedup();
+    values
+}
+
+fn is_varda_checkout(path: &Path) -> bool {
+    path.is_absolute()
+        && std::fs::read_to_string(path.join("Cargo.toml")).is_ok_and(|manifest| {
+            manifest
+                .lines()
+                .take_while(|line| !line.starts_with('[') || line.trim() == "[package]")
+                .any(|line| line.trim().replace(' ', "") == "name=\"varda\"")
+        })
 }
 
 /// Host `$HOME` as the session-store root for un-sandboxed (interactive) runs,
@@ -2234,6 +2280,54 @@ mod tests {
         assert_eq!(
             spec.args[1],
             "copilot -p \"$(cat $VARDA_PROMPT_FILE)\" --allow-all-tools"
+        );
+    }
+
+    /// A stored resume command pinning another varda build's source dir (a
+    /// worktree build) is stripped in a sandbox where that dir is not mounted;
+    /// copilot otherwise exits 1 on the unknown `--add-dir` and the resume
+    /// silently falls back to a fresh session.
+    #[test]
+    fn stale_varda_checkout_add_dir_is_dropped_in_sandbox() {
+        let other_build =
+            std::env::temp_dir().join(format!("varda-build-{}", std::process::id()));
+        std::fs::create_dir_all(&other_build).unwrap();
+        std::fs::write(
+            other_build.join("Cargo.toml"),
+            "[package]\nname = \"varda\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let other = other_build.display().to_string();
+        let stored = format!(
+            "exec copilot --resume='abc' --add-dir '/proj' --allow-all-tools --add-dir {other}"
+        );
+        let mut spec = CommandSpec {
+            program: "sh".to_owned(),
+            args: resume_args_for_command("sh", &stored),
+            env: BTreeMap::new(),
+            cwd: None,
+        };
+        let dropped = drop_unreachable_varda_add_dirs(&mut spec, &[PathBuf::from("/proj")]);
+        std::fs::remove_dir_all(&other_build).unwrap();
+        assert_eq!(dropped, vec![other]);
+        assert_eq!(
+            spec.args[1],
+            "exec copilot --resume='abc' --add-dir '/proj' --allow-all-tools"
+        );
+    }
+
+    #[test]
+    fn expand_resume_template_keeps_varda_dir_placeholders() {
+        let command = expand_resume_template(
+            "copilot --resume={external_session_id} --add-dir {project} \
+             --add-dir {varda_project} --add-dir {varda_home}",
+            "abc",
+            "/proj",
+        );
+        assert_eq!(
+            command,
+            "copilot --resume='abc' --add-dir '/proj' \
+             --add-dir {varda_project} --add-dir {varda_home}"
         );
     }
 
