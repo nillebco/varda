@@ -166,10 +166,11 @@ network rules), and automatically invokes the captured agent resume command:
 varda task add --reuse --exec --interactive --egress new.example.com "dev-shell"
 ```
 
-Only an invocation with an explicit `--egress` override skips the captured-session
-confirmation; plain `--reuse --exec` retains the confirmation prompt. If the task
-was waiting for user input, a non-interactive resume still offers to open the editor first; an `--interactive`
-one goes straight to the session, where you answer the agent directly.
+An `--interactive` resume (`task resume --interactive`, or `--reuse --exec --interactive`)
+continues the captured session without asking, even when the task was waiting for user input: you answer the agent
+in the session itself. Pass `--fresh` to start a new session instead. A non-interactive resume asks before reusing
+the captured session (unless an explicit `--egress` override relaunched it) and, for a task waiting for user input,
+offers to open the editor first.
 
 On Docker and microsandbox, the relaunched sandbox does not retain the previous
 sandbox's HOME or filesystem state. Here, “resume” means re-invoking the captured

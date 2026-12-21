@@ -7744,14 +7744,15 @@ async fn resume_task_command(
 
 /// Keep the needs-user editor offer independent from the egress relaunch's
 /// captured-session confirmation bypass. An interactive resume puts the operator
-/// in the agent's session, which is where they answer, so it skips the editor
-/// offer (it stalled the vadbdev/vadbinfra launchers on a buried prompt).
+/// in the agent's session, which is where they answer, so it skips both prompts
+/// (they stalled the vadbdev/vadbinfra launchers, buried under the sandbox
+/// output); `--fresh` remains the way to start a new session instead.
 fn resume_prompt_policy(
     was_needs_user: bool,
     interactive: bool,
     confirmed_resume: bool,
 ) -> (bool, bool) {
-    (was_needs_user && !interactive, !confirmed_resume)
+    (was_needs_user && !interactive, !confirmed_resume && !interactive)
 }
 
 fn latest_agent_resume_command(task_document: &task::TaskDocument) -> Option<String> {
@@ -8595,9 +8596,10 @@ mod tests {
     }
 
     #[test]
-    fn interactive_resume_skips_needs_user_editor_offer() {
+    fn interactive_resume_skips_both_prompts() {
         assert_eq!(resume_prompt_policy(true, true, true), (false, false));
-        assert_eq!(resume_prompt_policy(true, true, false), (false, true));
+        assert_eq!(resume_prompt_policy(true, true, false), (false, false));
+        assert_eq!(resume_prompt_policy(false, true, false), (false, false));
     }
 
     #[test]
